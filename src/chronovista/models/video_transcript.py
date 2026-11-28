@@ -8,6 +8,7 @@ quality indicators, and validation.
 from __future__ import annotations
 
 from datetime import UTC, datetime
+from enum import StrEnum
 from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
@@ -397,3 +398,64 @@ class TranscriptSourceComparison(BaseModel):
         validate_assignment=True,
         use_enum_values=True,
     )
+
+
+# ---------------------------------------------------------------------------
+# Derived transcript metadata (Feature 120): what the finalizer writes and the repair
+# reports. A transcript key is ``(video_id, language_code)`` as stored.
+# ---------------------------------------------------------------------------
+
+
+class MetadataField(StrEnum):
+    """A transcript column derived from its segments."""
+
+    HAS_CORRECTIONS = "has_corrections"
+    CORRECTION_COUNT = "correction_count"
+    TRANSCRIPT_TEXT = "transcript_text"
+
+
+#: Every derived field: what the finalizer writes by default.
+ALL_METADATA_FIELDS: frozenset[MetadataField] = frozenset(MetadataField)
+
+
+class FinalizeResult(BaseModel):
+    """The transcripts whose stored value the finalizer changed, per field."""
+
+    model_config = ConfigDict(frozen=True)
+
+    changed: dict[MetadataField, frozenset[tuple[str, str]]]
+
+    def keys_changed(self, field: MetadataField) -> frozenset[tuple[str, str]]:
+        """The keys whose ``field`` was rewritten (empty when not requested)."""
+        return self.changed.get(field, frozenset())
+
+
+class TranscriptMetadataDrift(BaseModel):
+    """The keys each audit check reports: the repair's plan (register T1, T7)."""
+
+    model_config = ConfigDict(frozen=True)
+
+    flag: frozenset[tuple[str, str]]
+    count: frozenset[tuple[str, str]]
+    full_text: frozenset[tuple[str, str]]
+
+    @property
+    def union(self) -> frozenset[tuple[str, str]]:
+        """Every drifted transcript, each once."""
+        return self.flag | self.count | self.full_text
+
+
+class MetadataRepairReport(BaseModel):
+    """What the repair found or wrote: counts only, never keys (FR-020)."""
+
+    model_config = ConfigDict(frozen=True)
+
+    examined: int
+    flag: int
+    count: int
+    full_text: int
+    dry_run: bool
+    #: Transcripts that got any write (a dry run writes none).
+    written: int = 0
+    #: False when a chunk failed: the counts are what was committed before it.
+    completed: bool = True

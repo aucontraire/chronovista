@@ -25,7 +25,13 @@ from chronovista.api.schemas.transcript_corrections import (
     CorrectionSubmitResponse,
     SegmentCorrectionState,
 )
-from chronovista.exceptions import APIValidationError, NotFoundError
+from chronovista.db.transcript_rules import segment_effective_text
+from chronovista.exceptions import (
+    APIValidationError,
+    NotFoundError,
+    SegmentTranscriptMismatchError,
+    SegmentTranscriptMissingError,
+)
 from chronovista.models.correction_actors import ACTOR_USER_LOCAL
 from chronovista.repositories.transcript_correction_repository import (
     TranscriptCorrectionRepository,
@@ -65,6 +71,20 @@ def _map_correction_error(error: ValueError) -> APIValidationError:
     return exc
 
 
+def _mismatch_error(error: SegmentTranscriptMismatchError) -> APIValidationError:
+    """A request named a video or language the segment isn't in (Feature 120 FR-003a)."""
+    exc = APIValidationError(message=str(error))
+    exc._error_code_value = "SEGMENT_TRANSCRIPT_MISMATCH"
+    return exc
+
+
+def _transcript_not_found(error: SegmentTranscriptMissingError) -> NotFoundError:
+    """The segment's transcript is missing: an integrity violation (FR-003)."""
+    return NotFoundError(
+        resource_type="Transcript", identifier=f"segment {error.segment_id}"
+    )
+
+
 async def _segment_state(
     segment_repo: TranscriptSegmentRepository,
     session: AsyncSession,
@@ -78,9 +98,9 @@ async def _segment_state(
     segment = await segment_repo.get(session, segment_id)
     assert segment is not None  # present after a successful apply/revert
 
-    effective_text = (
-        segment.corrected_text if segment.has_correction else segment.text
-    ) or segment.text
+    effective_text = segment_effective_text(
+        segment.text, segment.corrected_text, segment.has_correction
+    )
     return SegmentCorrectionState(
         has_correction=segment.has_correction,
         effective_text=effective_text,
@@ -96,7 +116,10 @@ async def _segment_state(
 async def submit_correction(
     video_id: str = Path(..., description="YouTube video ID"),
     segment_id: int = Path(..., description="Transcript segment primary key"),
-    language_code: str = Query(..., description="BCP-47 language code"),
+    language_code: str = Query(
+        ...,
+        description="BCP-47 language code, matched against the segment's ignoring case",
+    ),
     body: CorrectionSubmitRequest = Body(...),
     service: TranscriptCorrectionService = Depends(get_transcript_correction_service),
     video_repo: VideoRepository = Depends(get_video_repository),
@@ -138,10 +161,12 @@ async def submit_correction(
     Raises
     ------
     NotFoundError
-        If the video does not exist (404).
+        If the video does not exist, or the segment's transcript can't be found (404).
     APIValidationError
         If the segment is not found, the corrected text is identical
         to the current effective text, or the correction type is invalid (422).
+        If the segment doesn't belong to ``video_id`` / ``language_code``, with the
+        code ``SEGMENT_TRANSCRIPT_MISMATCH`` (422); nothing is written.
     """
     if not await video_repo.exists(session, video_id):
         raise NotFoundError(resource_type="Video", identifier=video_id)
@@ -157,6 +182,10 @@ async def submit_correction(
             correction_note=body.correction_note,
             corrected_by_user_id=body.corrected_by_user_id or ACTOR_USER_LOCAL,
         )
+    except SegmentTranscriptMismatchError as e:
+        raise _mismatch_error(e) from e
+    except SegmentTranscriptMissingError as e:
+        raise _transcript_not_found(e) from e
     except ValueError as e:
         raise _map_correction_error(e) from e
 
@@ -176,7 +205,10 @@ async def submit_correction(
 async def revert_correction(
     video_id: str = Path(..., description="YouTube video ID"),
     segment_id: int = Path(..., description="Transcript segment primary key"),
-    language_code: str = Query(..., description="BCP-47 language code"),
+    language_code: str = Query(
+        ...,
+        description="BCP-47 language code, matched against the segment's ignoring case",
+    ),
     service: TranscriptCorrectionService = Depends(get_transcript_correction_service),
     video_repo: VideoRepository = Depends(get_video_repository),
     segment_repo: TranscriptSegmentRepository = Depends(
@@ -214,15 +246,26 @@ async def revert_correction(
     Raises
     ------
     NotFoundError
-        If the video does not exist (404).
+        If the video does not exist, or the segment's transcript can't be found (404).
     APIValidationError
         If no active correction exists to revert (422).
+        If the segment doesn't belong to ``video_id`` / ``language_code``, with the
+        code ``SEGMENT_TRANSCRIPT_MISMATCH`` (422); nothing is written.
     """
     if not await video_repo.exists(session, video_id):
         raise NotFoundError(resource_type="Video", identifier=video_id)
 
     try:
-        correction_db = await service.revert_correction(session, segment_id=segment_id)
+        correction_db = await service.revert_correction(
+            session,
+            segment_id=segment_id,
+            video_id=video_id,
+            language_code=language_code,
+        )
+    except SegmentTranscriptMismatchError as e:
+        raise _mismatch_error(e) from e
+    except SegmentTranscriptMissingError as e:
+        raise _transcript_not_found(e) from e
     except ValueError as e:
         raise _map_correction_error(e) from e
 
@@ -242,7 +285,10 @@ async def revert_correction(
 async def get_correction_history(
     video_id: str = Path(..., description="YouTube video ID"),
     segment_id: int = Path(..., description="Transcript segment primary key"),
-    language_code: str = Query(..., description="BCP-47 language code"),
+    language_code: str = Query(
+        ...,
+        description="BCP-47 language code, matched against the segment's ignoring case",
+    ),
     limit: int = Query(default=50, ge=1, le=100, description="Items per page"),
     offset: int = Query(default=0, ge=0, description="Pagination offset"),
     correction_repo: TranscriptCorrectionRepository = Depends(

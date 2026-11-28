@@ -17,11 +17,18 @@ import uuid
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Literal
 
-from sqlalchemy import exists, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from chronovista.db.models import TranscriptCorrection as TranscriptCorrectionDB
 from chronovista.db.models import TranscriptSegment as TranscriptSegmentDB
+from chronovista.db.transcript_rules import (
+    language_codes_equal,
+    segment_effective_text,
+)
+from chronovista.exceptions import (
+    SegmentTranscriptMismatchError,
+    SegmentTranscriptMissingError,
+)
 from chronovista.models.enums import SCAN_DETECTION_METHODS, CorrectionType
 from chronovista.models.transcript_correction import TranscriptCorrectionCreate
 from chronovista.repositories.entity_mention_repository import (
@@ -95,6 +102,7 @@ class TranscriptCorrectionService:
         correction_note: str | None = None,
         corrected_by_user_id: str | None = None,
         batch_id: uuid.UUID | None = None,
+        finalize: bool = True,
     ) -> TranscriptCorrectionDB:
         """
         Apply a correction to a transcript segment.
@@ -123,6 +131,10 @@ class TranscriptCorrectionService:
             Identifier of the user who made the correction.
         batch_id : uuid.UUID or None, optional
             UUIDv7 batch identifier for provenance tracking.
+        finalize : bool, optional
+            Recompute the transcript's flag, count and full text now (default). A
+            batch passes ``False`` and finalizes once per chunk, after marking its
+            proximity scopes stale and before committing (Feature 120 FR-006b).
 
         Returns
         -------
@@ -136,16 +148,31 @@ class TranscriptCorrectionService:
         ValueError
             If ``corrected_text`` is identical to the segment's current
             effective text (no-op prevention).
+        SegmentTranscriptMismatchError
+            If the segment is not in ``video_id`` / ``language_code`` (Feature 120
+            FR-003a). The language is compared ignoring case.
+        SegmentTranscriptMissingError
+            If the segment's transcript is missing (FR-003).
+
+        Notes
+        -----
+        Every check runs before the first write. The correction record, the mention
+        rebase and the metadata use the segment's **stored** language, not the
+        request's spelling (register T2).
         """
         # Step 1: Get segment — raise ValueError if not found
         segment = await self._segment_repo.get(session, segment_id)
         if segment is None:
             raise ValueError(f"Transcript segment with id={segment_id} not found")
+        await self._checked_transcript(
+            session, segment, video_id=video_id, language_code=language_code
+        )
+        language_code = segment.language_code
 
         # Step 2: Determine effective text
-        effective_text: str = (
-            segment.corrected_text if segment.has_correction else segment.text
-        ) or ""
+        effective_text = segment_effective_text(
+            segment.text, segment.corrected_text, segment.has_correction
+        )
 
         # Step 3: No-op prevention
         if corrected_text == effective_text:
@@ -192,13 +219,13 @@ class TranscriptCorrectionService:
             new_text=corrected_text,
         )
 
-        # Step 8-9: Update transcript metadata
-        transcript = await self._transcript_repo.get(session, (video_id, language_code))
-        if transcript is not None:
-            transcript.has_corrections = True
-            transcript.correction_count = transcript.correction_count + 1
-            transcript.last_corrected_at = datetime.now(tz=UTC)
-            await session.flush()
+        # Step 8-9: Recompute the transcript's metadata from its segments (T1, T7)
+        if finalize:
+            await self._segment_repo.finalize_transcripts(
+                session,
+                [(segment.video_id, segment.language_code)],
+                corrected_at=datetime.now(tz=UTC),
+            )
 
         # Step 10: Emit structured INFO log (NFR-006)
         logger.info(
@@ -233,6 +260,9 @@ class TranscriptCorrectionService:
         session: AsyncSession,
         *,
         segment_id: int,
+        video_id: str | None = None,
+        language_code: str | None = None,
+        finalize: bool = True,
     ) -> TranscriptCorrectionDB:
         """
         Revert the latest correction applied to a transcript segment.
@@ -249,12 +279,11 @@ class TranscriptCorrectionService:
           (the text immediately prior to that correction), has_correction=True.
         - In both cases create a new audit record with correction_type='revert'.
 
-        Transcript metadata is updated per the revert type:
-        - Revert-to-original: decrement correction_count, recompute
-          has_corrections via EXISTS scan (FR-014a, FR-014b).
-        - Revert-to-prior-version: correction_count unchanged,
-          has_corrections remains True.
-        - last_corrected_at is always updated (FR-014c).
+        The transcript's flag, count and full text are then recomputed from its
+        segments (Feature 120): the count is the segments corrected now, so a
+        revert to the original lowers it and a revert to the prior correction
+        leaves it (FR-014a, FR-014b). ``last_corrected_at`` is always updated
+        (FR-014c).
 
         Parameters
         ----------
@@ -262,6 +291,14 @@ class TranscriptCorrectionService:
             Database session (caller manages transaction).
         segment_id : int
             Primary key of the transcript segment to revert.
+        video_id : str | None, optional
+            The video the caller names (the API path). When given, the segment must
+            belong to it (Feature 120 FR-003a).
+        language_code : str | None, optional
+            The language the caller names, compared ignoring case. When given, the
+            segment must be in it.
+        finalize : bool, optional
+            As for :meth:`apply_correction`.
 
         Returns
         -------
@@ -273,11 +310,25 @@ class TranscriptCorrectionService:
         ValueError
             If the segment does not exist or has no active correction
             (segment.has_correction is False).
+        SegmentTranscriptMismatchError
+            If a given ``video_id`` / ``language_code`` is not the segment's.
+        SegmentTranscriptMissingError
+            If the segment's transcript is missing (FR-003).
         """
         # Step 1: Get segment — raise ValueError if not found or has_correction=False
         segment = await self._segment_repo.get(session, segment_id)
         if segment is None:
             raise ValueError(f"Transcript segment with id={segment_id} not found")
+        # FR-003a first: a caller naming another transcript learns nothing about
+        # this segment's state.
+        await self._checked_transcript(
+            session,
+            segment,
+            video_id=segment.video_id if video_id is None else video_id,
+            language_code=(
+                segment.language_code if language_code is None else language_code
+            ),
+        )
         if not segment.has_correction:
             raise ValueError(
                 f"Transcript segment with id={segment_id} has no active "
@@ -324,9 +375,9 @@ class TranscriptCorrectionService:
         )
 
         # Step 4 / 5: Update segment based on revert type
-        text_before_revert: str = (
-            segment.corrected_text if segment.has_correction else segment.text
-        ) or ""
+        text_before_revert: str = segment_effective_text(
+            segment.text, segment.corrected_text, segment.has_correction
+        )
         if is_revert_to_original:
             # Full revert: segment returns to its original uncorrected state
             segment.corrected_text = None
@@ -343,38 +394,20 @@ class TranscriptCorrectionService:
             video_id=segment.video_id,
             language_code=segment.language_code,
             old_text=text_before_revert,
-            new_text=(
-                segment.corrected_text if segment.has_correction else segment.text
+            new_text=segment_effective_text(
+                segment.text, segment.corrected_text, segment.has_correction
+            ),
+        )
+
+        # Step 6: Recompute the transcript's metadata from its segments (T1, T7).
+        # A revert is always a correction event (FR-014c), and the count is the
+        # segments corrected now (FR-014a), whichever revert this was.
+        if finalize:
+            await self._segment_repo.finalize_transcripts(
+                session,
+                [(segment.video_id, segment.language_code)],
+                corrected_at=datetime.now(tz=UTC),
             )
-            or "",
-        )
-
-        # Step 6: Update transcript metadata
-        transcript = await self._transcript_repo.get(
-            session, (segment.video_id, segment.language_code)
-        )
-        if transcript is not None:
-            # FR-014c: a revert is always a correction event
-            transcript.last_corrected_at = datetime.now(tz=UTC)
-
-            if is_revert_to_original:
-                # FR-014a: decrement correction_count (one fewer active correction)
-                transcript.correction_count = max(0, transcript.correction_count - 1)
-
-                # FR-014b: recompute has_corrections by scanning remaining segments
-                # Uses EXISTS so we stop at the first corrected segment (efficient)
-                exists_stmt = select(
-                    exists().where(
-                        TranscriptSegmentDB.video_id == segment.video_id,
-                        TranscriptSegmentDB.language_code == segment.language_code,
-                        TranscriptSegmentDB.has_correction.is_(True),
-                    )
-                )
-                result = await session.execute(exists_stmt)
-                transcript.has_corrections = bool(result.scalar_one())
-            # else: revert-to-prior — correction_count and has_corrections unchanged
-
-            await session.flush()
 
         # Step 7: Emit structured INFO log (NFR-006)
         logger.info(
@@ -391,6 +424,34 @@ class TranscriptCorrectionService:
 
         # Step 8: Return the revert audit record
         return revert_record
+
+    async def _checked_transcript(
+        self,
+        session: AsyncSession,
+        segment: TranscriptSegmentDB,
+        *,
+        video_id: str,
+        language_code: str,
+    ) -> None:
+        """Check the caller named the segment's transcript, and that it exists (FR-003a).
+
+        Runs before any write. The transcript is looked up by the segment's stored
+        key, exactly (:meth:`VideoTranscriptRepository.get_by_stored_key`), which the composite foreign
+        key guarantees exists; a miss is an integrity violation, raised rather than
+        skipped (FR-003). The folding lookup is for codes from outside, and would
+        raise on two case-variant transcripts even though the segment's is
+        unambiguous.
+        """
+        if segment.video_id != video_id or not language_codes_equal(
+            segment.language_code, language_code
+        ):
+            raise SegmentTranscriptMismatchError(segment.id)
+        # The segment's own key, compared exactly: no case folding below a lookup (T2).
+        transcript = await self._transcript_repo.get_by_stored_key(
+            session, (segment.video_id, segment.language_code)
+        )
+        if transcript is None:
+            raise SegmentTranscriptMissingError(segment.id)
 
     async def _rebase_segment_mentions(
         self,

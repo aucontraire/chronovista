@@ -685,6 +685,68 @@ class ValidationError(ChronovistaError):
         super().__init__(message)
 
 
+class SegmentTranscriptMissingError(ChronovistaError):
+    """
+    Exception raised when a segment's transcript cannot be found.
+
+    The composite foreign key makes this an integrity violation, so a correction or
+    revert that meets it changes nothing (Feature 120 FR-003). It is deliberately not
+    a ``ValueError``: the batch loops treat ``ValueError`` as a harmless skip, and an
+    integrity violation must be counted as a failure.
+
+    Attributes
+    ----------
+    message : str
+        Human-readable error message, naming only the segment's row id.
+    segment_id : int
+        The segment whose transcript is missing.
+    """
+
+    def __init__(self, segment_id: int) -> None:
+        """
+        Initialize SegmentTranscriptMissingError.
+
+        Parameters
+        ----------
+        segment_id : int
+            The segment whose transcript is missing.
+        """
+        self.segment_id: int = segment_id
+        super().__init__(f"No transcript found for segment {segment_id}")
+
+
+class SegmentTranscriptMismatchError(ChronovistaError):
+    """
+    Exception raised when a request names a video or language a segment isn't in.
+
+    A correction or revert takes its video and language from the segment it changes
+    (Feature 120 FR-003a); a request that names another is refused with nothing
+    written. Not a ``ValueError``, for the same reason as
+    :class:`SegmentTranscriptMissingError`. The message names no video or language.
+
+    Attributes
+    ----------
+    message : str
+        Human-readable error message.
+    segment_id : int
+        The segment the request named.
+    """
+
+    def __init__(self, segment_id: int) -> None:
+        """
+        Initialize SegmentTranscriptMismatchError.
+
+        Parameters
+        ----------
+        segment_id : int
+            The segment the request named.
+        """
+        self.segment_id: int = segment_id
+        super().__init__(
+            f"Segment {segment_id} does not belong to the requested video and language"
+        )
+
+
 class RepositoryError(ChronovistaError):
     """
     Exception raised for repository/database operation failures.

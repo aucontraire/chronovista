@@ -47,6 +47,7 @@ class ErrorCode(str, Enum):
     SEGMENT_NOT_FOUND = "SEGMENT_NOT_FOUND"
     NO_CHANGE_DETECTED = "NO_CHANGE_DETECTED"
     NO_ACTIVE_CORRECTION = "NO_ACTIVE_CORRECTION"
+    SEGMENT_TRANSCRIPT_MISMATCH = "SEGMENT_TRANSCRIPT_MISMATCH"
     INVALID_CORRECTION_TYPE = "INVALID_CORRECTION_TYPE"
 
     # 5xx Server Errors
@@ -101,6 +102,7 @@ ERROR_TITLES: dict[ErrorCode, str] = {
     ErrorCode.SEGMENT_NOT_FOUND: "Segment Not Found",
     ErrorCode.NO_CHANGE_DETECTED: "No Change Detected",
     ErrorCode.NO_ACTIVE_CORRECTION: "No Active Correction",
+    ErrorCode.SEGMENT_TRANSCRIPT_MISMATCH: "Segment Not In Transcript",
     ErrorCode.INVALID_CORRECTION_TYPE: "Invalid Correction Type",
     ErrorCode.QUERY_TIMEOUT: "Query Timeout",
 }

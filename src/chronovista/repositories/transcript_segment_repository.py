@@ -11,12 +11,14 @@ User Story 6: Repository Methods and Tests (T019-T025).
 from __future__ import annotations
 
 import re
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncIterator, Iterable, Sequence
+from datetime import datetime
 
 from sqlalchemy import (
     ColumnElement,
+    SQLColumnExpression,
+    String,
     and_,
-    case,
     delete,
     distinct,
     func,
@@ -25,16 +27,29 @@ from sqlalchemy import (
     select,
     tuple_,
 )
-from sqlalchemy.dialects.postgresql import aggregate_order_by
+from sqlalchemy.dialects.postgresql import ARRAY, aggregate_order_by
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
+from sqlalchemy.sql.selectable import Subquery
 
 from chronovista.db.models import Channel as ChannelDB
 from chronovista.db.models import TranscriptSegment as TranscriptSegmentDB
 from chronovista.db.models import Video as VideoDB
 from chronovista.db.models import VideoTranscript as TranscriptDB
+from chronovista.db.transcript_rules import (
+    effective_text_ilike_sql,
+    effective_text_sql,
+    language_code_matches,
+)
+from chronovista.exceptions import RepositoryError
 from chronovista.models.enums import AvailabilityStatus
 from chronovista.models.transcript_segment import TranscriptSegmentCreate
+from chronovista.models.video_transcript import (
+    ALL_METADATA_FIELDS,
+    FinalizeResult,
+    MetadataField,
+    TranscriptMetadataDrift,
+)
 from chronovista.models.youtube_types import VideoId
 from chronovista.repositories.base import (
     BaseSQLAlchemyRepository,
@@ -108,6 +123,11 @@ def translate_python_regex_to_posix(pattern: str) -> str:
         i += 1
 
     return "".join(result)
+
+
+#: Two bind parameters per key in ``(video_id, language_code) IN keys``; asyncpg
+#: allows 32,767 per statement, so a call stays well under it.
+MAX_KEYS_PER_CALL = 5000
 
 
 class TranscriptSegmentRepository(
@@ -527,9 +547,9 @@ class TranscriptSegmentRepository(
         """
         Find segments whose effective text matches a pattern.
 
-        Effective text is defined as: corrected_text if has_correction is True,
-        otherwise the original text. Filtering is done database-side using SQL
-        CASE expressions for efficiency.
+        Effective text is the shared rule (``effective_text_sql``, M4): the
+        correction when the segment is corrected and the correction is not
+        missing, otherwise the original text. Filtering is done database-side.
 
         Parameters
         ----------
@@ -572,9 +592,10 @@ class TranscriptSegmentRepository(
         sql_pattern = translate_python_regex_to_posix(pattern) if regex else pattern
 
         # Build the effective text expression using SQL CASE
-        effective_text = case(
-            (TranscriptSegmentDB.has_correction, TranscriptSegmentDB.corrected_text),
-            else_=TranscriptSegmentDB.text,
+        effective_text = effective_text_sql(
+            TranscriptSegmentDB.text,
+            TranscriptSegmentDB.corrected_text,
+            TranscriptSegmentDB.has_correction,
         )
 
         # Build pattern matching condition
@@ -595,7 +616,9 @@ class TranscriptSegmentRepository(
         conditions: list[ColumnElement[bool]] = [text_condition]
 
         if language is not None:
-            conditions.append(TranscriptSegmentDB.language_code == language)
+            conditions.append(
+                language_code_matches(TranscriptSegmentDB.language_code, language)
+            )
 
         if video_ids is not None:
             conditions.append(TranscriptSegmentDB.video_id.in_(video_ids))
@@ -666,9 +689,10 @@ class TranscriptSegmentRepository(
         int
             Number of matching segments, capped at ``cap``.
         """
-        effective_text = case(
-            (TranscriptSegmentDB.has_correction, TranscriptSegmentDB.corrected_text),
-            else_=TranscriptSegmentDB.text,
+        effective_text = effective_text_sql(
+            TranscriptSegmentDB.text,
+            TranscriptSegmentDB.corrected_text,
+            TranscriptSegmentDB.has_correction,
         )
         matching_rows = (
             select(literal(1))
@@ -730,7 +754,9 @@ class TranscriptSegmentRepository(
         conditions: list[ColumnElement[bool]] = []
 
         if language is not None:
-            conditions.append(TranscriptSegmentDB.language_code == language)
+            conditions.append(
+                language_code_matches(TranscriptSegmentDB.language_code, language)
+            )
 
         if video_ids is not None:
             conditions.append(TranscriptSegmentDB.video_id.in_(video_ids))
@@ -796,9 +822,10 @@ class TranscriptSegmentRepository(
             return []
 
         # Build effective-text expression (mirrors find_by_text_pattern)
-        effective_text = case(
-            (TranscriptSegmentDB.has_correction, TranscriptSegmentDB.corrected_text),
-            else_=TranscriptSegmentDB.text,
+        effective_text = effective_text_sql(
+            TranscriptSegmentDB.text,
+            TranscriptSegmentDB.corrected_text,
+            TranscriptSegmentDB.has_correction,
         )
 
         # OR together a LIKE/ILIKE condition for every token
@@ -815,7 +842,9 @@ class TranscriptSegmentRepository(
         # Optional scope filters
         scope_conditions: list[ColumnElement[bool]] = [token_condition]
         if language is not None:
-            scope_conditions.append(TranscriptSegmentDB.language_code == language)
+            scope_conditions.append(
+                language_code_matches(TranscriptSegmentDB.language_code, language)
+            )
 
         if channel is not None:
             stmt = (
@@ -872,7 +901,9 @@ class TranscriptSegmentRepository(
         conditions: list[ColumnElement[bool]] = []
 
         if language is not None:
-            conditions.append(TranscriptSegmentDB.language_code == language)
+            conditions.append(
+                language_code_matches(TranscriptSegmentDB.language_code, language)
+            )
 
         if video_ids is not None:
             conditions.append(TranscriptSegmentDB.video_id.in_(video_ids))
@@ -901,6 +932,21 @@ class TranscriptSegmentRepository(
         result = await session.execute(stmt)
         return result.scalars().all()
 
+    @staticmethod
+    def _segment_text_matches(query_text: str) -> ColumnElement[bool]:
+        """A segment matches when its effective text contains the phrase (M4).
+
+        The planner-estimable form of the rule: each side's plain ``ILIKE`` uses that
+        column's trigram index (a BitmapOr), and the estimate stays close to the real
+        match count, as before Feature 120.
+        """
+        return effective_text_ilike_sql(
+            TranscriptSegmentDB.text,
+            TranscriptSegmentDB.corrected_text,
+            TranscriptSegmentDB.has_correction,
+            f"%{escape_like_pattern(query_text)}%",
+        )
+
     async def search_segments(
         self,
         session: AsyncSession,
@@ -917,9 +963,9 @@ class TranscriptSegmentRepository(
     ]:
         """Search transcript segments by literal text, with paginated results.
 
-        Case-insensitive substring (ILIKE) match against both the original
-        ``text`` and the ``corrected_text`` so corrections are findable. The
-        query is escaped for literal matching. Joins the transcript (for the
+        Case-insensitive substring (ILIKE) match against each segment's effective
+        text (M4), so a correction is findable and a word it corrected away is not.
+        The query is escaped for literal matching. Joins the transcript (for the
         language row), the video (for title / upload date / availability), and
         left-joins the channel (for display title — ``None`` when absent).
 
@@ -956,11 +1002,7 @@ class TranscriptSegmentRepository(
         segments sharing an ``(upload_date, start_time)`` could be silently
         repeated or skipped across pages of this paginated endpoint.
         """
-        escaped = escape_like_pattern(query_text)
-        text_match = or_(
-            TranscriptSegmentDB.text.ilike(f"%{escaped}%"),
-            TranscriptSegmentDB.corrected_text.ilike(f"%{escaped}%"),
-        )
+        text_match = self._segment_text_matches(query_text)
 
         query = (
             select(TranscriptSegmentDB, TranscriptDB, VideoDB, ChannelDB)
@@ -987,7 +1029,7 @@ class TranscriptSegmentRepository(
 
         if language:
             query = query.where(
-                func.lower(TranscriptSegmentDB.language_code) == func.lower(language)
+                language_code_matches(TranscriptSegmentDB.language_code, language)
             )
 
         count_query = select(func.count()).select_from(query.subquery())
@@ -1038,7 +1080,6 @@ class TranscriptSegmentRepository(
         list[str]
             Distinct matching language codes, sorted ascending.
         """
-        escaped = escape_like_pattern(query_text)
         query = select(TranscriptSegmentDB.language_code).join(
             VideoDB, TranscriptSegmentDB.video_id == VideoDB.video_id
         )
@@ -1048,12 +1089,7 @@ class TranscriptSegmentRepository(
                 VideoDB.availability_status == AvailabilityStatus.AVAILABLE
             )
 
-        query = query.where(
-            or_(
-                TranscriptSegmentDB.text.ilike(f"%{escaped}%"),
-                TranscriptSegmentDB.corrected_text.ilike(f"%{escaped}%"),
-            )
-        )
+        query = query.where(self._segment_text_matches(query_text))
 
         if video_id:
             query = query.where(TranscriptSegmentDB.video_id == video_id)
@@ -1101,8 +1137,10 @@ class TranscriptSegmentRepository(
 
         partition = [TranscriptSegmentDB.video_id, TranscriptSegmentDB.language_code]
         order = TranscriptSegmentDB.start_time.asc()
-        display_text = func.coalesce(
-            TranscriptSegmentDB.corrected_text, TranscriptSegmentDB.text
+        display_text = effective_text_sql(
+            TranscriptSegmentDB.text,
+            TranscriptSegmentDB.corrected_text,
+            TranscriptSegmentDB.has_correction,
         )
 
         context_cte = (
@@ -1233,51 +1271,227 @@ class TranscriptSegmentRepository(
         )
         return {f"{video_id}/{language}" for video_id, language in result.all()}
 
-    async def stale_full_texts(self, session: AsyncSession) -> set[str]:
-        """T7: corrected transcripts whose stored full text is not their segments'.
+    @staticmethod
+    def _full_texts(scope: ColumnElement[bool]) -> Subquery:
+        """Each in-scope transcript's full text, rebuilt from its segments (T7).
 
-        The expected text is the full-text rebuild's own rule
-        (``BatchCorrectionService.rebuild_text``): each segment's correction if it is
-        corrected, otherwise its text, a missing value read as empty, joined with one
-        space. Segments are in sequence order. Only transcripts with a corrected
-        segment are in scope: uncorrected text is built at download by another rule.
+        The one full-text rule: every segment's effective text (``effective_text_sql``),
+        in ``sequence_number`` order, joined with one space. ``scope`` filters the
+        segments **before** grouping, so a few keys read only their own segments. The
+        finalizer and the T7 check both build from here, so they cannot disagree.
         """
-        effective = func.coalesce(
-            case(
-                (
-                    TranscriptSegmentDB.has_correction.is_(True),
-                    TranscriptSegmentDB.corrected_text,
-                ),
-                else_=TranscriptSegmentDB.text,
-            ),
-            "",
-        )
-        corrected = aliased(TranscriptSegmentDB)
-        rebuilt = (
+        return (
             select(
                 TranscriptSegmentDB.video_id,
                 TranscriptSegmentDB.language_code,
                 func.string_agg(
-                    effective,
+                    effective_text_sql(
+                        TranscriptSegmentDB.text,
+                        TranscriptSegmentDB.corrected_text,
+                        TranscriptSegmentDB.has_correction,
+                    ),
                     aggregate_order_by(
                         literal(" "), TranscriptSegmentDB.sequence_number
                     ),
                 ).label("text"),
+                # For rebuilt_full_texts' segment totals (rebuild-text's report).
+                func.count().label("segments"),
             )
-            # Only transcripts with a corrected segment are in scope. The planner turns
-            # this into a hash join; it still reads every segment once (about 3 s on
-            # production), which is acceptable for an audit.
-            .where(
-                tuple_(
-                    TranscriptSegmentDB.video_id, TranscriptSegmentDB.language_code
-                ).in_(
-                    select(corrected.video_id, corrected.language_code)
-                    .where(corrected.has_correction.is_(True))
-                    .distinct()
-                )
-            )
+            .where(scope)
             .group_by(TranscriptSegmentDB.video_id, TranscriptSegmentDB.language_code)
             .subquery()
+        )
+
+    @staticmethod
+    def _keys_filter(
+        video_id: SQLColumnExpression[str],
+        language_code: SQLColumnExpression[str],
+        keys: Sequence[tuple[str, str]],
+    ) -> ColumnElement[bool]:
+        """``(video_id, language_code) IN (SELECT * FROM unnest(:videos, :languages))``.
+
+        The keys go in as two array parameters, whatever their number. A literal row
+        list (``IN ((v1, l1), …)``) becomes one bitmap arm per key, and every heap row
+        is then rechecked against all of them: on a production copy, 500 keys took
+        3.8 s and the whole library minutes. The unnested set is joined as a hashed
+        semi-join instead.
+        """
+        ordered = list(keys)
+        wanted = (
+            func.unnest(
+                literal([v for v, _ in ordered], ARRAY(String())),
+                literal([lang for _, lang in ordered], ARRAY(String())),
+            )
+            .table_valued("video_id", "language_code")
+            .render_derived(name="wanted_keys")
+        )
+        return tuple_(video_id, language_code).in_(
+            select(wanted.c.video_id, wanted.c.language_code)
+        )
+
+    async def transcript_keys_of(
+        self, session: AsyncSession, segment_ids: Sequence[int]
+    ) -> set[tuple[str, str]]:
+        """The stored ``(video_id, language_code)`` keys of these segments.
+
+        Parameters
+        ----------
+        session : AsyncSession
+            The session.
+        segment_ids : Sequence[int]
+            Segment ids, from one video in practice (the whitespace backfill).
+
+        Returns
+        -------
+        set[tuple[str, str]]
+            Each distinct transcript key the segments belong to.
+        """
+        if not segment_ids:
+            return set()
+        result = await session.execute(
+            select(TranscriptSegmentDB.video_id, TranscriptSegmentDB.language_code)
+            .where(TranscriptSegmentDB.id.in_(list(segment_ids)))
+            .distinct()
+        )
+        return {(video_id, language) for video_id, language in result.all()}
+
+    async def blank_corrected_segments(
+        self, session: AsyncSession, *, video_ids: Sequence[str] | None = None
+    ) -> list[int]:
+        """Corrected segments that now read as nothing but whitespace (M4).
+
+        Parameters
+        ----------
+        session : AsyncSession
+            The session.
+        video_ids : Sequence[str] | None, optional
+            Only these videos.
+
+        Returns
+        -------
+        list[int]
+            The segments' ids.
+        """
+        stmt = select(TranscriptSegmentDB.id).where(
+            TranscriptSegmentDB.has_correction.is_(True),
+            func.btrim(
+                effective_text_sql(
+                    TranscriptSegmentDB.text,
+                    TranscriptSegmentDB.corrected_text,
+                    TranscriptSegmentDB.has_correction,
+                )
+            )
+            == "",
+        )
+        if video_ids:
+            stmt = stmt.where(TranscriptSegmentDB.video_id.in_(list(video_ids)))
+        return list((await session.execute(stmt)).scalars().all())
+
+    async def transcripts_in_text_scope(
+        self,
+        session: AsyncSession,
+        *,
+        video_ids: Sequence[str] | None = None,
+        language: str | None = None,
+    ) -> list[tuple[str, str, int]]:
+        """Transcripts whose full text follows their segments, with its current length.
+
+        FR-010: a transcript is selected when it has a corrected segment, or when its
+        stored flag says so (its last correction was just reverted); never by the
+        stored flag alone, which can be wrong (T1). The corrected keys are one
+        non-correlated set, so the database computes it once rather than per row.
+
+        Parameters
+        ----------
+        session : AsyncSession
+            The session.
+        video_ids : Sequence[str] | None, optional
+            Only these videos.
+        language : str | None, optional
+            Only this language, matched ignoring case (T2).
+
+        Returns
+        -------
+        list[tuple[str, str, int]]
+            ``(video_id, language_code, current text length)`` per transcript.
+        """
+        corrected = (
+            select(TranscriptSegmentDB.video_id, TranscriptSegmentDB.language_code)
+            .where(TranscriptSegmentDB.has_correction.is_(True))
+            .distinct()
+        )
+        conditions: list[ColumnElement[bool]] = [
+            or_(
+                tuple_(TranscriptDB.video_id, TranscriptDB.language_code).in_(
+                    corrected
+                ),
+                TranscriptDB.has_corrections.is_(True),
+            )
+        ]
+        if video_ids is not None:
+            conditions.append(TranscriptDB.video_id.in_(list(video_ids)))
+        if language is not None:
+            conditions.append(
+                language_code_matches(TranscriptDB.language_code, language)
+            )
+        result = await session.execute(
+            select(
+                TranscriptDB.video_id,
+                TranscriptDB.language_code,
+                func.coalesce(func.length(TranscriptDB.transcript_text), 0),
+            ).where(*conditions)
+        )
+        return [
+            (video_id, language, length) for video_id, language, length in result.all()
+        ]
+
+    async def rebuilt_full_texts(
+        self, session: AsyncSession, keys: Iterable[tuple[str, str]]
+    ) -> dict[tuple[str, str], tuple[str, int]]:
+        """Each key's full text by the one rule, and its segment count; read-only.
+
+        The text :meth:`finalize_transcripts` would write, for a dry run to preview.
+        A key with no segments is absent.
+        """
+        ordered = sorted(set(keys))
+        if not ordered:
+            return {}
+        rebuilt = self._full_texts(
+            self._keys_filter(
+                TranscriptSegmentDB.video_id,
+                TranscriptSegmentDB.language_code,
+                ordered,
+            )
+        )
+        rows = await session.execute(
+            select(
+                rebuilt.c.video_id,
+                rebuilt.c.language_code,
+                rebuilt.c.text,
+                rebuilt.c.segments,
+            )
+        )
+        return {
+            (video_id, language): (text, segments)
+            for video_id, language, text, segments in rows.all()
+        }
+
+    async def stale_full_texts(self, session: AsyncSession) -> set[str]:
+        """T7: corrected transcripts whose stored full text is not their segments'.
+
+        The expected text is :meth:`_full_texts`, the rule the finalizer writes. Only
+        transcripts with a corrected segment are in scope: uncorrected text is built
+        at download by another rule.
+        """
+        corrected = aliased(TranscriptSegmentDB)
+        # The planner turns this into a hash join; it still reads every segment once
+        # (about 3 s on production), which is acceptable for an audit.
+        rebuilt = self._full_texts(
+            tuple_(TranscriptSegmentDB.video_id, TranscriptSegmentDB.language_code).in_(
+                select(corrected.video_id, corrected.language_code)
+                .where(corrected.has_correction.is_(True))
+                .distinct()
+            )
         )
         result = await session.execute(
             select(TranscriptDB.video_id, TranscriptDB.language_code)
@@ -1295,6 +1509,220 @@ class TranscriptSegmentRepository(
             )
         )
         return {f"{video_id}/{language}" for video_id, language in result.all()}
+
+    async def metadata_drift(self, session: AsyncSession) -> TranscriptMetadataDrift:
+        """The T1 and T7 checks' keys, as ``(video_id, language_code)`` tuples.
+
+        The repair's plan, computed by the audit's own queries so the two cannot
+        disagree. An audit key is ``video_id/language_code``; neither part contains a
+        ``/``, so it splits on the first one.
+        """
+
+        def keys(found: set[str]) -> frozenset[tuple[str, str]]:
+            return frozenset(
+                (video_id, language)
+                for video_id, _, language in (key.partition("/") for key in found)
+            )
+
+        return TranscriptMetadataDrift(
+            flag=keys(await self.correction_flag_mismatches(session)),
+            count=keys(await self.correction_count_mismatches(session)),
+            full_text=keys(await self.stale_full_texts(session)),
+        )
+
+    async def stale_texts_behind_a_clearing_flag(
+        self, session: AsyncSession, keys: Iterable[tuple[str, str]]
+    ) -> set[tuple[str, str]]:
+        """Keys whose stored flag is true, with no segment corrected now, and whose
+        stored full text differs from the one rule's text.
+
+        Recomputing such a transcript's flag clears it, and the flag was the only
+        thing keeping its text in T7's scope (FR-010). So the repair rebuilds these
+        texts first, while the flag still marks them (Phase 5 review, finding 2b).
+        """
+        ordered = sorted(set(keys))
+        stale: set[tuple[str, str]] = set()
+        for start in range(0, len(ordered), MAX_KEYS_PER_CALL):
+            stale |= await self._stale_texts(
+                session, ordered[start : start + MAX_KEYS_PER_CALL]
+            )
+        return stale
+
+    async def _stale_texts(
+        self, session: AsyncSession, ordered: Sequence[tuple[str, str]]
+    ) -> set[tuple[str, str]]:
+        stored = {
+            (video_id, language): text
+            for video_id, language, text in (
+                await session.execute(
+                    select(
+                        TranscriptDB.video_id,
+                        TranscriptDB.language_code,
+                        TranscriptDB.transcript_text,
+                    ).where(
+                        self._keys_filter(
+                            TranscriptDB.video_id, TranscriptDB.language_code, ordered
+                        ),
+                        TranscriptDB.has_corrections.is_(True),
+                        self._corrected_segment_count() == 0,
+                    )
+                )
+            ).all()
+        }
+        rebuilt = await self.rebuilt_full_texts(session, sorted(stored))
+        return {
+            key
+            for key, text in stored.items()
+            if key in rebuilt and rebuilt[key][0] != text
+        }
+
+    async def finalize_transcripts(
+        self,
+        session: AsyncSession,
+        keys: Iterable[tuple[str, str]],
+        *,
+        fields: frozenset[MetadataField] = ALL_METADATA_FIELDS,
+        corrected_at: datetime | None = None,
+    ) -> FinalizeResult:
+        """Recompute transcripts' derived metadata from their segments (T1, T7).
+
+        The only writer of ``has_corrections``, ``correction_count`` and
+        ``transcript_text`` outside the download (Feature 120;
+        ``test_transcript_finalizer_fitness.py`` pins it). For each key:
+
+        - the correction count is the number of segments corrected now (Feature 033
+          FR-014a), by :meth:`_corrected_segment_count`, the T1 check's own rule; the
+          flag is "that count is above zero";
+        - the full text is :meth:`_full_texts`, the T7 check's own rule. It is
+          written only for a transcript that is corrected now or was until this call
+          (its stored flag is true), so a never-corrected transcript keeps its
+          download-time text (FR-010). A transcript with no segments keeps its text.
+
+        The rows are locked first, in the database's ``ORDER BY`` (which decides the
+        lock order, not Python's sort), as their own statement, so a
+        concurrent writer that committed while this one waited is seen by the
+        computation that follows. Callers mark proximity scopes stale **before**
+        calling this: the global lock order is scope, then transcript (FR-006b).
+        Only values that differ are assigned, among ``fields``; ``last_corrected_at``
+        is set when ``corrected_at`` is given (a correction event, FR-008).
+
+        Parameters
+        ----------
+        session : AsyncSession
+            The caller's transaction; this flushes and never commits.
+        keys : Iterable[tuple[str, str]]
+            ``(video_id, language_code)`` keys, as stored.
+        fields : frozenset[MetadataField]
+            Which derived fields to write (default: all three).
+        corrected_at : datetime | None
+            The correction event's time, or ``None`` to leave ``last_corrected_at``.
+
+        Returns
+        -------
+        FinalizeResult
+            The keys whose stored value changed, per requested field.
+
+        Raises
+        ------
+        RepositoryError
+            If a key has no transcript row. Callers take keys from stored rows, so a
+            missing one is an integrity problem: raised, so the caller's transaction
+            rolls back, never skipped (the T2 bug class: a silent skip is how 80
+            flags drifted).
+        """
+        ordered = sorted(set(keys))
+        if len(ordered) > MAX_KEYS_PER_CALL:
+            raise RepositoryError(
+                f"finalize_transcripts takes at most {MAX_KEYS_PER_CALL} keys per call "
+                f"(got {len(ordered)}); chunk them",
+                operation="finalize_transcripts",
+            )
+        changed: dict[MetadataField, set[tuple[str, str]]] = {f: set() for f in fields}
+        if not ordered:
+            return FinalizeResult(changed={f: frozenset() for f in fields})
+
+        transcripts = (
+            (
+                await session.execute(
+                    select(TranscriptDB)
+                    .where(
+                        self._keys_filter(
+                            TranscriptDB.video_id, TranscriptDB.language_code, ordered
+                        )
+                    )
+                    .order_by(TranscriptDB.video_id, TranscriptDB.language_code)
+                    # FOR NO KEY UPDATE: it serializes finalizers but not the
+                    # foreign-key KEY SHARE each correction's insert takes on this
+                    # row; FOR UPDATE would deadlock two writers that both inserted.
+                    .with_for_update(key_share=True)
+                    .execution_options(populate_existing=True)
+                )
+            )
+            .scalars()
+            .all()
+        )
+        counts = {
+            (video_id, language): count
+            for video_id, language, count in (
+                await session.execute(
+                    select(
+                        TranscriptDB.video_id,
+                        TranscriptDB.language_code,
+                        self._corrected_segment_count(),
+                    ).where(
+                        self._keys_filter(
+                            TranscriptDB.video_id, TranscriptDB.language_code, ordered
+                        )
+                    )
+                )
+            ).all()
+        }
+        texts: dict[tuple[str, str], str] = {}
+        if MetadataField.TRANSCRIPT_TEXT in fields:
+            texts = {
+                key: text
+                for key, (text, _segments) in (
+                    await self.rebuilt_full_texts(session, ordered)
+                ).items()
+            }
+
+        missing = set(ordered) - {(t.video_id, t.language_code) for t in transcripts}
+        if missing:
+            raise RepositoryError(
+                f"{len(missing)} transcript key(s) to finalize have no transcript row",
+                operation="finalize_transcripts",
+                entity_type="VideoTranscript",
+            )
+        for transcript in transcripts:
+            key = (transcript.video_id, transcript.language_code)
+            count = counts.get(key, 0)
+            # Read before the flag is reassigned: "was corrected until this call".
+            in_text_scope = count > 0 or transcript.has_corrections
+            if (
+                MetadataField.HAS_CORRECTIONS in fields
+                and transcript.has_corrections != (count > 0)
+            ):
+                transcript.has_corrections = count > 0
+                changed[MetadataField.HAS_CORRECTIONS].add(key)
+            if (
+                MetadataField.CORRECTION_COUNT in fields
+                and transcript.correction_count != count
+            ):
+                transcript.correction_count = count
+                changed[MetadataField.CORRECTION_COUNT].add(key)
+            text = texts.get(key)
+            if (
+                MetadataField.TRANSCRIPT_TEXT in fields
+                and text is not None
+                and in_text_scope
+                and transcript.transcript_text != text
+            ):
+                transcript.transcript_text = text
+                changed[MetadataField.TRANSCRIPT_TEXT].add(key)
+            if corrected_at is not None:
+                transcript.last_corrected_at = corrected_at
+        await session.flush()
+        return FinalizeResult(changed={f: frozenset(v) for f, v in changed.items()})
 
     async def list_segments_page(
         self,
@@ -1336,7 +1764,7 @@ class TranscriptSegmentRepository(
         base_query = (
             select(TranscriptSegmentDB)
             .where(TranscriptSegmentDB.video_id == video_id)
-            .where(func.lower(TranscriptSegmentDB.language_code) == language.lower())
+            .where(language_code_matches(TranscriptSegmentDB.language_code, language))
         )
         if start_time is not None:
             base_query = base_query.where(TranscriptSegmentDB.start_time >= start_time)

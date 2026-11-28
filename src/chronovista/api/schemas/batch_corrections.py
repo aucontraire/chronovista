@@ -209,7 +209,7 @@ class BatchApplyRequest(BaseModel):
     correction_note : str | None
         Optional note explaining the correction (max 500 chars).
     auto_rebuild : bool
-        Whether to automatically rebuild full text after applying.
+        Deprecated and ignored: the full text is always rebuilt (Feature 120).
     entity_id : UUID | None
         Optional named-entity ID to associate corrections with.
     """
@@ -239,7 +239,14 @@ class BatchApplyRequest(BaseModel):
         default=None, max_length=500, description="Optional correction note"
     )
     auto_rebuild: bool = Field(
-        default=True, description="Auto-rebuild full text after applying"
+        default=True,
+        description=(
+            "Deprecated and ignored: every correction path rebuilds the full text, "
+            "so it always matches the segments"
+        ),
+        # Marks it deprecated in OpenAPI only; Field(deprecated=True) would warn on
+        # every read, and the router still reads it.
+        json_schema_extra={"deprecated": True},
     )
     entity_id: CoercedUUID | None = Field(
         default=None, description="Optional entity ID to associate corrections with"
@@ -288,7 +295,7 @@ class BatchApplyResult(BaseModel):
     affected_video_ids : list[str]
         Video IDs that had corrections applied.
     rebuild_triggered : bool
-        Whether auto-rebuild was triggered for affected videos.
+        Whether any affected transcript's full text changed (Feature 120).
     """
 
     model_config = ConfigDict(strict=True, from_attributes=True)
@@ -298,7 +305,11 @@ class BatchApplyResult(BaseModel):
     total_failed: int
     failed_segment_ids: list[int]
     affected_video_ids: list[str]
-    rebuild_triggered: bool
+    rebuild_triggered: bool = Field(
+        description=(
+            "True when the full text of at least one affected transcript changed"
+        )
+    )
 
 
 class BatchRebuildRequest(BaseModel):

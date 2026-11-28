@@ -18,6 +18,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from chronovista.models.enums import CorrectionType
+from chronovista.models.video_transcript import FinalizeResult
 from chronovista.services.batch_correction_service import BatchCorrectionService
 
 pytestmark = pytest.mark.asyncio
@@ -67,7 +68,7 @@ def _service_with_mocks(
         correction_repo=MagicMock(),
     )
     find_mock = AsyncMock(return_value=cross_found)
-    apply_mock = AsyncMock(return_value=(2, 0, 0, 0))
+    apply_mock = AsyncMock(return_value=(2, 0, 0, 0, False))
     svc._find_cross_segment_matches = find_mock  # type: ignore[method-assign]
     svc._apply_cross_segment_corrections = apply_mock  # type: ignore[method-assign]
     svc._record_asr_alias_for_batch_replacement = AsyncMock()  # type: ignore[method-assign]
@@ -76,6 +77,10 @@ def _service_with_mocks(
         return_value=SimpleNamespace(id=uuid.uuid4())
     )
     svc._create_entity_mentions_for_segment = AsyncMock()  # type: ignore[method-assign]
+    # Feature 120: the single-segment commit point finalizes the transcripts.
+    svc._segment_repo.finalize_transcripts = AsyncMock(  # type: ignore[attr-defined]
+        return_value=FinalizeResult(changed={})
+    )
 
     entity_result = MagicMock()
     entity_result.scalar_one_or_none.return_value = entity
@@ -84,8 +89,19 @@ def _service_with_mocks(
 
     session = AsyncMock()
     session.execute.side_effect = [entity_result, segs_result]
+    session.begin_nested = MagicMock(return_value=_Savepoint())
     svc._session = session  # type: ignore[attr-defined]
     return svc, find_mock, apply_mock
+
+
+class _Savepoint:
+    """A no-op stand-in for ``AsyncSession.begin_nested()``'s context manager."""
+
+    async def __aenter__(self) -> _Savepoint:
+        return self
+
+    async def __aexit__(self, *exc: object) -> bool:
+        return False
 
 
 async def _run(
@@ -143,13 +159,10 @@ class TestCrossSegmentRouting:
         await _run(svc, segment_ids=[100], entity_id=entity.id, mark_dirty=mark_dirty)
 
         apply_mock.assert_awaited_once()
-        # The applied span's (video, language) scope is invalidated for proximity.
-        mark_dirty.assert_awaited_once_with(
-            svc._session,  # type: ignore[attr-defined]
-            video_id=VID,
-            language_code="en",
-            reason="correction",
-        )
+        # The span's scope is marked stale by the span applier at its own commit point,
+        # before its transcripts (Feature 120 FR-006b; real-database coverage in
+        # test_proximity_producers.py). apply_to_segments no longer marks it again.
+        mark_dirty.assert_not_awaited()
         _args, kwargs = apply_mock.await_args
         assert kwargs["entity"] is entity
         assert kwargs["replacement"] == "Alfa Bravo"

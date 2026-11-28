@@ -24,6 +24,8 @@ from chronovista.exceptions import (
     PrerequisiteError,
     QuotaExceededException,
     RepositoryError,
+    SegmentTranscriptMismatchError,
+    SegmentTranscriptMissingError,
     ValidationError,
     YouTubeAPIError,
 )
@@ -414,3 +416,25 @@ class TestExceptionHierarchy:
         for exc in exceptions_to_raise:
             with pytest.raises(ChronovistaError):
                 raise exc
+
+
+class TestCorrectionIntegrityErrors:
+    """Feature 120 FR-003 / FR-003a: typed, and never mistaken for a skip."""
+
+    @pytest.mark.parametrize(
+        "error_class", [SegmentTranscriptMissingError, SegmentTranscriptMismatchError]
+    )
+    def test_is_a_chronovista_error_and_not_a_value_error(
+        self,
+        error_class: (
+            type[SegmentTranscriptMissingError] | type[SegmentTranscriptMismatchError]
+        ),
+    ) -> None:
+        """The batch loops count ``ValueError`` as a skipped item; these must fail.
+
+        Mutation: make either class subclass ``ValueError`` and this goes red.
+        """
+        error = error_class(7)
+        assert isinstance(error, ChronovistaError)
+        assert not isinstance(error, ValueError)
+        assert "7" in str(error)

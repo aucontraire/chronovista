@@ -588,15 +588,24 @@ class TestVideoTranscriptRepositoryEdgeCases:
     async def test_language_code_normalization(
         self, repository: VideoTranscriptRepository, mock_session: AsyncMock
     ):
-        """Test that language codes are properly normalized to lowercase."""
+        """The lookup folds BOTH sides of the language comparison (register T2).
+
+        A transcript stored as ``en-US`` must be found by ``EN-US``, so the stored
+        column is lowercased too, not just the request. The compiled WHERE clause is
+        inspected because a mocked session can't run the comparison.
+
+        Mutation: compare ``language_code == code.lower()`` (one side only), as before
+        Feature 120; the stored column is then not lowercased and this goes red.
+        """
         mock_result = MagicMock()
         mock_result.scalar_one_or_none.return_value = None
         mock_session.execute.return_value = mock_result
 
         await repository.get_by_composite_key(mock_session, "dQw4w9WgXcQ", "EN-US")
 
-        # Verify the query used lowercase language code
-        mock_session.execute.assert_called_once()
+        statement = mock_session.execute.call_args.args[0]
+        compiled = statement.compile(compile_kwargs={"literal_binds": True})
+        assert "lower(video_transcripts.language_code) = 'en-us'" in str(compiled)
 
     @pytest.mark.asyncio
     async def test_get_video_transcripts_no_results(

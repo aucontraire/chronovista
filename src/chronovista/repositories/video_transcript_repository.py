@@ -18,6 +18,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..db.models import TranscriptSegment as TranscriptSegmentDB
 from ..db.models import VideoTranscript as VideoTranscriptDB
+from ..db.transcript_rules import language_code_matches
 from ..models.enums import DownloadReason, LanguageCode, TrackKind, TranscriptType
 from ..models.video_transcript import (
     VideoTranscriptCreate,
@@ -73,7 +74,9 @@ class VideoTranscriptRepository(
             select(VideoTranscriptDB).where(
                 and_(
                     VideoTranscriptDB.video_id == video_id,
-                    VideoTranscriptDB.language_code == language_code.lower(),
+                    language_code_matches(
+                        VideoTranscriptDB.language_code, language_code
+                    ),
                 )
             )
         )
@@ -100,6 +103,32 @@ class VideoTranscriptRepository(
             Video transcript if found, None otherwise
         """
         return await self.get(session, (video_id, language_code))
+
+    async def get_by_stored_key(
+        self, session: AsyncSession, key: tuple[str, str]
+    ) -> VideoTranscriptDB | None:
+        """The transcript with exactly this stored ``(video_id, language_code)`` key.
+
+        For a key read from a stored row (a segment's, a correction's): below a lookup
+        codes compare exactly (register T2), and the folding :meth:`get` would raise on
+        two transcripts whose codes differ only in case, though this key names one.
+        """
+        return await session.get(VideoTranscriptDB, key)
+
+    async def case_duplicate_codes(self, session: AsyncSession) -> set[str]:
+        """T2: videos with two transcripts whose language codes differ only in case.
+
+        A lookup by a code from outside folds case (register T2), so two such codes
+        on one video would be indistinguishable: the lookup refuses to guess between
+        them. Keyed ``video_id/lowercased language code``; nothing here writes.
+        """
+        folded = func.lower(VideoTranscriptDB.language_code)
+        result = await session.execute(
+            select(VideoTranscriptDB.video_id, folded)
+            .group_by(VideoTranscriptDB.video_id, folded)
+            .having(func.count() > 1)
+        )
+        return {f"{video_id}/{language}" for video_id, language in result.all()}
 
     async def get_transcript_by_language(
         self,
@@ -128,8 +157,9 @@ class VideoTranscriptRepository(
             select(VideoTranscriptDB).where(
                 and_(
                     VideoTranscriptDB.video_id == video_id,
-                    func.lower(VideoTranscriptDB.language_code)
-                    == language_code.lower(),
+                    language_code_matches(
+                        VideoTranscriptDB.language_code, language_code
+                    ),
                 )
             )
         )
@@ -156,7 +186,9 @@ class VideoTranscriptRepository(
             select(VideoTranscriptDB.video_id).where(
                 and_(
                     VideoTranscriptDB.video_id == video_id,
-                    VideoTranscriptDB.language_code == language_code.lower(),
+                    language_code_matches(
+                        VideoTranscriptDB.language_code, language_code
+                    ),
                 )
             )
         )
@@ -273,7 +305,7 @@ class VideoTranscriptRepository(
         query = select(VideoTranscriptDB).where(VideoTranscriptDB.video_id == video_id)
         if language:
             query = query.where(
-                func.lower(VideoTranscriptDB.language_code) == language.lower()
+                language_code_matches(VideoTranscriptDB.language_code, language)
             )
         else:
             query = query.order_by(
@@ -305,7 +337,9 @@ class VideoTranscriptRepository(
         """
         query = (
             select(VideoTranscriptDB)
-            .where(VideoTranscriptDB.language_code == language_code.lower())
+            .where(
+                language_code_matches(VideoTranscriptDB.language_code, language_code)
+            )
             .order_by(VideoTranscriptDB.downloaded_at.desc())
         )
 
@@ -489,12 +523,18 @@ class VideoTranscriptRepository(
         -------
         bool
             True if transcript was deleted, False if not found
+
+        Notes
+        -----
+        The code is compared **exactly**, not ignoring case (register T2): a folded
+        delete would remove both transcripts of a video whose codes differ only in
+        case, cascading their segments, instead of the one named.
         """
         result = await session.execute(
             delete(VideoTranscriptDB).where(
                 and_(
                     VideoTranscriptDB.video_id == video_id,
-                    VideoTranscriptDB.language_code == language_code.lower(),
+                    VideoTranscriptDB.language_code == language_code,
                 )
             )
         )
@@ -838,10 +878,15 @@ class VideoTranscriptRepository(
             await session.flush()
             await session.refresh(db_obj)
 
-        # Create segments from raw_transcript_data if provided
+        # Create segments from raw_transcript_data if provided. An existing transcript
+        # was found ignoring case (register T2), so its segments are rewritten under
+        # its stored code, which the segments' foreign key holds.
         if raw_transcript_data is not None:
             await self._create_segments_from_raw_data(
-                session, video_id, language_code, raw_transcript_data
+                session,
+                video_id,
+                existing.language_code if existing else language_code,
+                raw_transcript_data,
             )
 
         return db_obj

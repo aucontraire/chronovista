@@ -14,9 +14,12 @@ from typing import Annotated
 import typer
 from rich.console import Console
 from rich.panel import Panel
+from sqlalchemy.exc import MultipleResultsFound
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from chronovista.cli.sync.base import run_sync_operation
 from chronovista.config.database import db_manager
+from chronovista.db.models import VideoTranscript as VideoTranscriptDB
 from chronovista.models.youtube_types import VideoId
 from chronovista.repositories.transcript_segment_repository import (
     TranscriptSegmentRepository,
@@ -50,6 +53,31 @@ EXIT_NO_TRANSCRIPT = 1
 EXIT_INVALID_TIMESTAMP = 2
 EXIT_NO_SEGMENT = 3
 EXIT_INVALID_RANGE = 4
+
+
+async def _resolve_transcript(
+    transcript_repo: VideoTranscriptRepository,
+    session: AsyncSession,
+    video_id: str,
+    language: str,
+) -> VideoTranscriptDB | None:
+    """Find the transcript for ``--language`` ignoring case (register T2).
+
+    The segment queries that follow use the transcript's **stored** code. Two stored
+    codes on one video that differ only in case are a conflict this refuses to
+    guess between (Feature 120 FR-001).
+    """
+    try:
+        return await transcript_repo.get_by_composite_key(
+            session, VideoId(video_id), language
+        )
+    except MultipleResultsFound as e:
+        err_console.print(
+            f"[red]Error:[/red] video {video_id} has more than one transcript whose "
+            f"language matches '{language}' ignoring case. Name it exactly."
+        )
+        raise typer.Exit(EXIT_NO_TRANSCRIPT) from e
+
 
 # Constants
 DEFAULT_WINDOW = 30.0
@@ -91,8 +119,8 @@ def segment_command(
         async with db_manager.session() as session:
             # Check transcript exists
             transcript_repo = VideoTranscriptRepository()
-            transcript = await transcript_repo.get_by_composite_key(
-                session, VideoId(video_id), language
+            transcript = await _resolve_transcript(
+                transcript_repo, session, video_id, language
             )
 
             if not transcript:
@@ -118,7 +146,7 @@ def segment_command(
             # Query segment
             segment_repo = TranscriptSegmentRepository()
             segment = await segment_repo.get_segment_at_time(
-                session, VideoId(video_id), language, time_seconds
+                session, VideoId(video_id), transcript.language_code, time_seconds
             )
 
             if not segment:
@@ -193,8 +221,8 @@ def context_command(
         async with db_manager.session() as session:
             # Check transcript exists
             transcript_repo = VideoTranscriptRepository()
-            transcript = await transcript_repo.get_by_composite_key(
-                session, VideoId(video_id), language
+            transcript = await _resolve_transcript(
+                transcript_repo, session, video_id, language
             )
 
             if not transcript:
@@ -217,7 +245,11 @@ def context_command(
             # Query segments
             segment_repo = TranscriptSegmentRepository()
             segments = await segment_repo.get_context_window(
-                session, VideoId(video_id), language, time_seconds, actual_window
+                session,
+                VideoId(video_id),
+                transcript.language_code,
+                time_seconds,
+                actual_window,
             )
 
             if not segments:
@@ -300,8 +332,8 @@ def range_command(
         async with db_manager.session() as session:
             # Check transcript exists
             transcript_repo = VideoTranscriptRepository()
-            transcript = await transcript_repo.get_by_composite_key(
-                session, VideoId(video_id), language
+            transcript = await _resolve_transcript(
+                transcript_repo, session, video_id, language
             )
 
             if not transcript:
@@ -324,7 +356,11 @@ def range_command(
             # Query segments
             segment_repo = TranscriptSegmentRepository()
             segments = await segment_repo.get_segments_in_range(
-                session, VideoId(video_id), language, start_seconds, end_seconds
+                session,
+                VideoId(video_id),
+                transcript.language_code,
+                start_seconds,
+                end_seconds,
             )
 
             if not segments:
@@ -391,13 +427,6 @@ def normalize_whitespace_command(
     resumable (per-video commit). Iterates candidate videos, so a full run reads
     broadly — use --limit / --video-id for staged runs. Run on dev first.
     """
-    from chronovista.repositories.transcript_correction_repository import (
-        TranscriptCorrectionRepository,
-    )
-    from chronovista.services.batch_correction_service import BatchCorrectionService
-    from chronovista.services.transcript_correction_service import (
-        TranscriptCorrectionService,
-    )
     from chronovista.services.transcript_whitespace_service import (
         TranscriptWhitespaceBackfillService,
     )
@@ -405,29 +434,9 @@ def normalize_whitespace_command(
     async def _run() -> int:
         session_factory = db_manager.get_session_factory()
 
-        segment_repo = TranscriptSegmentRepository()
-        correction_repo = TranscriptCorrectionRepository()
-        transcript_repo = VideoTranscriptRepository()
-        batch = BatchCorrectionService(
-            correction_service=TranscriptCorrectionService(
-                correction_repo=correction_repo,
-                segment_repo=segment_repo,
-                transcript_repo=transcript_repo,
-            ),
-            segment_repo=segment_repo,
-            correction_repo=correction_repo,
-        )
-
-        async def _rebuild(vid: str) -> None:
-            # Keep the corrected-transcript concatenation consistent with the
-            # normalized segments (no-op for videos without corrections).
-            async with session_factory() as s:
-                await batch.rebuild_text(s, video_ids=[vid])
-                await s.commit()
-
-        service = TranscriptWhitespaceBackfillService(
-            session_factory, rebuild_text=_rebuild
-        )
+        # The service rebuilds corrected transcripts' full text in the same
+        # transaction as the normalization (Feature 120).
+        service = TranscriptWhitespaceBackfillService(session_factory)
         summary = await service.run(apply=apply, video_id=video_id, limit=limit)
 
         title = "Whitespace Normalization" + ("" if apply else " (dry run)")

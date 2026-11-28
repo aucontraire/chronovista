@@ -9,10 +9,11 @@ re-scans with full_rescan=True; the UPDATE's SET touches `text` only.
 from __future__ import annotations
 
 from typing import Any
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from chronovista.models.video_transcript import MetadataField
 from chronovista.services.transcript_whitespace_service import (
     _ARTIFACT_CLASS,
     TranscriptWhitespaceBackfillService,
@@ -122,19 +123,28 @@ class TestDryRun:
         scan.scan.assert_not_called()
 
 
+@pytest.fixture(autouse=True)
+def _repositories(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The service's transcript lookups and finalizer, as async stubs: the fake
+    sessions here script only the normalization's own statements."""
+    from chronovista.services import transcript_whitespace_service as module
+
+    segments = MagicMock()
+    segments.return_value.transcript_keys_of = AsyncMock(
+        return_value={("v1", "en"), ("v1", "es-MX")}
+    )
+    segments.return_value.finalize_transcripts = AsyncMock()
+    monkeypatch.setattr(module, "TranscriptSegmentRepository", segments)
+
+
 class TestApply:
     async def test_apply_updates_only_changed_and_rescans(self) -> None:
         scan = AsyncMock()
         scan.scan.return_value = type("R", (), {"mentions_found": 5})()
-        rebuilt: list[str] = []
-
-        async def _rebuild(vid: str) -> None:
-            rebuilt.append(vid)
-
         cand = _FakeSession([_Result(rows=["v1"]), _Result(rows=[])])
         pv = _FakeSession([_Result(rows=[(1, "foo\nbar"), (2, "clean text")])])
         svc = TranscriptWhitespaceBackfillService(
-            _factory([cand, pv]), scan_service=scan, rebuild_text=_rebuild
+            _factory([cand, pv]), scan_service=scan
         )
         summary = await svc.run(apply=True)
 
@@ -149,7 +159,17 @@ class TestApply:
         assert scan.scan.await_args.kwargs["video_ids"] == ["v1"]
         assert scan.scan.await_args.kwargs["full_rescan"] is True
         assert summary.mentions_regenerated == 5
-        assert rebuilt == ["v1"]
+        # Feature 120: the video's full text is rebuilt inside the same transaction,
+        # before its commit, text field only.
+        finalize = svc._segment_repo.finalize_transcripts
+        finalize.assert_awaited_once()
+        assert finalize.await_args.args[0] is pv
+        # only the changed segments' transcripts (FR-004a "affected")
+        svc._segment_repo.transcript_keys_of.assert_awaited_once_with(pv, [1])
+        assert finalize.await_args.args[1] == {("v1", "en"), ("v1", "es-MX")}
+        assert finalize.await_args.kwargs["fields"] == frozenset(
+            {MetadataField.TRANSCRIPT_TEXT}
+        )
 
     async def test_update_set_touches_text_only(self) -> None:
         scan = AsyncMock()
@@ -179,3 +199,52 @@ class TestApply:
         assert summary.segments_normalized == 0
         assert pv.commits == 0
         scan.scan.assert_not_called()
+
+
+class TestFinalizeOrder:
+    async def test_scopes_then_finalize_then_commit(self) -> None:
+        """FR-006b on the backfill: scopes are marked stale, then the transcripts
+        are finalized, then the work commits. Mutation: finalize before marking the
+        scopes; this goes red."""
+        order: list[str] = []
+        scan = AsyncMock()
+        scan.scan.return_value = type("R", (), {"mentions_found": 0})()
+        cand = _FakeSession([_Result(rows=["v1"]), _Result(rows=[])])
+        pv = _FakeSession([_Result(rows=[(1, "a\nb")])])
+        real_commit = pv.commit
+
+        async def commit() -> None:
+            order.append("commit")
+            await real_commit()
+
+        svc = TranscriptWhitespaceBackfillService(
+            _factory([cand, pv]), scan_service=scan
+        )
+
+        async def scopes(*_a: object, **_k: object) -> int:
+            order.append("scopes")
+            return 1
+
+        async def finalize(*_a: object, **_k: object) -> None:
+            order.append("finalize")
+
+        with (
+            patch.object(pv, "commit", commit),
+            patch.object(svc._proximity_repo, "invalidate_proximity_scopes", scopes),
+            patch.object(svc._segment_repo, "finalize_transcripts", finalize),
+        ):
+            await svc.run(apply=True)
+
+        assert order == ["scopes", "finalize", "commit"]
+
+    async def test_a_dry_run_never_finalizes(self) -> None:
+        scan = AsyncMock()
+        cand = _FakeSession([_Result(rows=["v1"]), _Result(rows=[])])
+        pv = _FakeSession([_Result(rows=[(1, "a\nb")])])
+        svc = TranscriptWhitespaceBackfillService(
+            _factory([cand, pv]), scan_service=scan
+        )
+
+        await svc.run(apply=False)
+
+        svc._segment_repo.finalize_transcripts.assert_not_awaited()

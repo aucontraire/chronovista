@@ -111,6 +111,18 @@ def _make_correction_record(
     return rec
 
 
+def _assert_finalized(segment_repo: AsyncMock, key: tuple[str, str]) -> datetime:
+    """The service recomputed the transcript's metadata through the finalizer, once,
+    for ``key``, as a correction event (Feature 120 FR-006, FR-008). The values it
+    writes are covered against a real database in ``test_transcript_rules.py``."""
+    segment_repo.finalize_transcripts.assert_awaited_once()
+    call = segment_repo.finalize_transcripts.await_args
+    assert list(call.args[1]) == [key]
+    corrected_at = call.kwargs["corrected_at"]
+    assert isinstance(corrected_at, datetime) and corrected_at.tzinfo is not None
+    return corrected_at
+
+
 # ---------------------------------------------------------------------------
 # Fixtures
 # ---------------------------------------------------------------------------
@@ -142,8 +154,15 @@ def mock_segment_repo() -> AsyncMock:
 
 @pytest.fixture
 def mock_transcript_repo() -> AsyncMock:
-    """Provide a mock VideoTranscriptRepository with async method stubs."""
-    return AsyncMock()
+    """Provide a mock VideoTranscriptRepository with async method stubs.
+
+    The service looks a segment's transcript up by its stored key
+    (``get_by_stored_key``, Feature 120); it answers what ``get`` is set to answer, so
+    the tests that configure ``get`` keep their meaning.
+    """
+    repo = AsyncMock()
+    repo.get_by_stored_key = repo.get
+    return repo
 
 
 @pytest.fixture
@@ -395,12 +414,13 @@ class TestApplyCorrection:
         mock_session: AsyncMock,
     ) -> None:
         """
-        Constitution §Cross-Feature: apply_correction must set transcript.has_corrections=True,
-        increment transcript.correction_count, and set transcript.last_corrected_at to a
-        non-None datetime.
+        Constitution §Cross-Feature: apply_correction recomputes the transcript's
+        flag, count and full text from its segments, through the one finalizer, as a
+        correction event (Feature 120: no ``+1``; the count is the segments corrected
+        now, Feature 033 FR-014a).
 
-        These three fields are read by history queries, the REST API, and the
-        frontend display — any missing mutation would silently break downstream consumers.
+        These fields are read by history queries, the REST API, and the frontend
+        display. Mutation: drop the finalize call, and this goes red.
         """
         segment = _make_segment(
             text="original", corrected_text=None, has_correction=False
@@ -410,8 +430,6 @@ class TestApplyCorrection:
             correction_count=0,
             last_corrected_at=None,
         )
-        # Capture the initial correction_count so we can verify it was incremented
-        initial_count = transcript.correction_count
         created_record = _make_correction_record()
 
         mock_segment_repo.get.return_value = segment
@@ -428,16 +446,7 @@ class TestApplyCorrection:
             correction_type=CorrectionType.SPELLING,
         )
 
-        # Constitution §Cross-Feature: verify all three required transcript fields
-        assert (
-            transcript.has_corrections is True
-        ), "transcript.has_corrections must be set to True after apply_correction"
-        assert (
-            transcript.correction_count == initial_count + 1
-        ), "transcript.correction_count must be incremented by 1"
-        assert (
-            transcript.last_corrected_at is not None
-        ), "transcript.last_corrected_at must be set to a datetime after apply_correction"
+        _assert_finalized(mock_segment_repo, ("dQw4w9WgXcQ", "en"))
 
     async def test_last_corrected_at_is_datetime(
         self,
@@ -471,9 +480,7 @@ class TestApplyCorrection:
             correction_type=CorrectionType.FORMATTING,
         )
 
-        assert isinstance(
-            transcript.last_corrected_at, datetime
-        ), "transcript.last_corrected_at must be a datetime object"
+        _assert_finalized(mock_segment_repo, ("dQw4w9WgXcQ", "en"))
 
     async def test_raises_value_error_for_nonexistent_segment(
         self,
@@ -1031,8 +1038,8 @@ class TestRevertCorrection:
         mock_session: AsyncMock,
     ) -> None:
         """
-        FR-014a: When revert-to-original, transcript.correction_count must be
-        decremented by exactly 1.
+        FR-014a: a revert to the original recomputes the count from the segments
+        through the finalizer (Feature 120: no ``-1``).
 
         Constitution §Cross-Feature: the correction_count field is read by the
         REST API and frontend — an incorrect value would show stale data.
@@ -1067,10 +1074,7 @@ class TestRevertCorrection:
 
         await service.revert_correction(mock_session, segment_id=1)
 
-        assert transcript.correction_count == 2, (
-            "FR-014a: revert-to-original must decrement correction_count by 1 "
-            f"(was 3, expected 2, got {transcript.correction_count})"
-        )
+        _assert_finalized(mock_segment_repo, ("dQw4w9WgXcQ", "en"))
 
     async def test_revert_to_original_scans_has_corrections(
         self,
@@ -1122,10 +1126,8 @@ class TestRevertCorrection:
 
         await service.revert_correction(mock_session, segment_id=1)
 
-        assert transcript.has_corrections is False, (
-            "FR-014b: has_corrections must be recomputed to False when no "
-            "other segments have active corrections after revert-to-original"
-        )
+        # FR-014b: the flag is recomputed from the segments by the finalizer.
+        _assert_finalized(mock_segment_repo, ("dQw4w9WgXcQ", "en"))
 
     async def test_revert_to_original_has_corrections_remains_true_when_others_exist(
         self,
@@ -1464,13 +1466,8 @@ class TestRevertCorrection:
 
         await service.revert_correction(mock_session, segment_id=1)
 
-        assert isinstance(transcript.last_corrected_at, datetime), (
-            "FR-014c: transcript.last_corrected_at must be set to a datetime "
-            "after revert_correction"
-        )
-        assert (
-            transcript.last_corrected_at.tzinfo is not None
-        ), "FR-014c: transcript.last_corrected_at must be timezone-aware"
+        # FR-014c: a revert is a correction event, so it carries a tz-aware time.
+        _assert_finalized(mock_segment_repo, ("dQw4w9WgXcQ", "en"))
 
     async def test_session_flush_called_not_commit(
         self,
@@ -1571,3 +1568,172 @@ class TestRevertCorrection:
             "revert_correction must return the TranscriptCorrectionDB record "
             "returned by correction_repo.create()"
         )
+
+
+# ---------------------------------------------------------------------------
+# Feature 120: every check runs before the first write
+# ---------------------------------------------------------------------------
+
+
+class TestChecksBeforeWrites:
+    """FR-003 and FR-003a: a missing transcript or a mismatched request writes nothing.
+
+    The composite foreign key makes a missing transcript unreachable in real data, so
+    the lookup is forced to miss here. Mutation: move the check after
+    ``correction_repo.create``; ``create`` is then awaited and these go red.
+    """
+
+    async def test_a_missing_transcript_refuses_the_correction(
+        self,
+        service: Any,
+        mock_session: AsyncMock,
+        mock_segment_repo: AsyncMock,
+        mock_transcript_repo: AsyncMock,
+        mock_correction_repo: AsyncMock,
+    ) -> None:
+        from chronovista.exceptions import SegmentTranscriptMissingError
+
+        segment = _make_segment()
+        mock_segment_repo.get.return_value = segment
+        mock_transcript_repo.get.return_value = None
+
+        with pytest.raises(SegmentTranscriptMissingError):
+            await service.apply_correction(
+                mock_session,
+                video_id="dQw4w9WgXcQ",
+                language_code="en",
+                segment_id=1,
+                corrected_text="the quick brown fox",
+                correction_type=CorrectionType.SPELLING,
+            )
+
+        mock_correction_repo.create.assert_not_awaited()
+        assert (segment.corrected_text, segment.has_correction) == (None, False)
+
+    async def test_a_missing_transcript_refuses_the_revert(
+        self,
+        service: Any,
+        mock_session: AsyncMock,
+        mock_segment_repo: AsyncMock,
+        mock_transcript_repo: AsyncMock,
+        mock_correction_repo: AsyncMock,
+    ) -> None:
+        from chronovista.exceptions import SegmentTranscriptMissingError
+
+        segment = _make_segment(corrected_text="fixed", has_correction=True)
+        mock_segment_repo.get.return_value = segment
+        mock_transcript_repo.get.return_value = None
+
+        with pytest.raises(SegmentTranscriptMissingError):
+            await service.revert_correction(mock_session, segment_id=1)
+
+        mock_correction_repo.create.assert_not_awaited()
+        assert (segment.corrected_text, segment.has_correction) == ("fixed", True)
+
+    @pytest.mark.parametrize(
+        ("video_id", "language_code"),
+        [("dQw4w9WgXcQ", "fr"), ("9bZkp7q19f0", "en")],
+        ids=["other-language", "other-video"],
+    )
+    async def test_a_request_naming_another_transcript_is_refused(
+        self,
+        service: Any,
+        mock_session: AsyncMock,
+        mock_segment_repo: AsyncMock,
+        mock_transcript_repo: AsyncMock,
+        mock_correction_repo: AsyncMock,
+        video_id: str,
+        language_code: str,
+    ) -> None:
+        from chronovista.exceptions import SegmentTranscriptMismatchError
+
+        mock_segment_repo.get.return_value = _make_segment()
+        mock_transcript_repo.get.return_value = _make_transcript()
+
+        with pytest.raises(SegmentTranscriptMismatchError):
+            await service.apply_correction(
+                mock_session,
+                video_id=video_id,
+                language_code=language_code,
+                segment_id=1,
+                corrected_text="the quick brown fox",
+                correction_type=CorrectionType.SPELLING,
+            )
+
+        mock_correction_repo.create.assert_not_awaited()
+
+    async def test_a_differently_cased_language_is_the_segments(
+        self,
+        service: Any,
+        mock_session: AsyncMock,
+        mock_segment_repo: AsyncMock,
+        mock_transcript_repo: AsyncMock,
+        mock_correction_repo: AsyncMock,
+    ) -> None:
+        """The record stores the segment's code, not the request's spelling."""
+        mock_segment_repo.get.return_value = _make_segment(language_code="es-MX")
+        mock_transcript_repo.get.return_value = _make_transcript(language_code="es-MX")
+        mock_correction_repo.get_latest_version.return_value = 0
+        mock_correction_repo.create.return_value = _make_correction_record()
+
+        await service.apply_correction(
+            mock_session,
+            video_id="dQw4w9WgXcQ",
+            language_code="ES-mx",
+            segment_id=1,
+            corrected_text="the quick brown fox",
+            correction_type=CorrectionType.SPELLING,
+        )
+
+        created = mock_correction_repo.create.await_args.kwargs["obj_in"]
+        assert created.language_code == "es-MX"
+
+
+class TestFinalizeFlag:
+    """``finalize=False`` leaves the transcript to the caller's per-chunk finalize."""
+
+    async def test_finalize_false_does_not_finalize(
+        self,
+        service: Any,
+        mock_session: AsyncMock,
+        mock_segment_repo: AsyncMock,
+        mock_transcript_repo: AsyncMock,
+        mock_correction_repo: AsyncMock,
+    ) -> None:
+        mock_segment_repo.get.return_value = _make_segment()
+        mock_transcript_repo.get.return_value = _make_transcript()
+        mock_correction_repo.get_latest_version.return_value = 0
+        mock_correction_repo.create.return_value = _make_correction_record()
+
+        await service.apply_correction(
+            mock_session,
+            video_id="dQw4w9WgXcQ",
+            language_code="en",
+            segment_id=1,
+            corrected_text="the quick brown fox",
+            correction_type=CorrectionType.SPELLING,
+            finalize=False,
+        )
+
+        mock_segment_repo.finalize_transcripts.assert_not_awaited()
+
+    async def test_revert_with_finalize_false_does_not_finalize(
+        self,
+        service: Any,
+        mock_session: AsyncMock,
+        mock_segment_repo: AsyncMock,
+        mock_transcript_repo: AsyncMock,
+        mock_correction_repo: AsyncMock,
+    ) -> None:
+        mock_segment_repo.get.return_value = _make_segment(
+            corrected_text="fixed", has_correction=True
+        )
+        mock_transcript_repo.get.return_value = _make_transcript()
+        mock_correction_repo.get_by_segment.return_value = [
+            _make_correction_record(version_number=1)
+        ]
+        mock_correction_repo.create.return_value = _make_correction_record()
+
+        await service.revert_correction(mock_session, segment_id=1, finalize=False)
+
+        mock_segment_repo.finalize_transcripts.assert_not_awaited()

@@ -304,12 +304,9 @@ chronovista corrections rebuild-text --video-id VIDEO_ID --dry-run
 chronovista corrections find-replace \
   --regex --pattern '\brag\b' --replacement 'RAG' --dry-run
 
-# 2. Apply
+# 2. Apply. The full transcript text is updated as part of the correction.
 chronovista corrections find-replace \
   --regex --pattern '\brag\b' --replacement 'RAG'
-
-# 3. Rebuild transcript text
-chronovista corrections rebuild-text
 ```
 
 ### Fix an ASR-split name

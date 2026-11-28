@@ -85,18 +85,21 @@ ASR forms and longest-match-wins arbitration.
 
 ### M4: One definition of a segment's effective text
 
-A segment reads as its correction when it is corrected, and as its original text otherwise, by one definition.
+A segment reads as its correction when it is marked corrected and the correction is not missing, and as its original
+text otherwise. An empty or blank correction is still the correction.
 
-- **Status:** Not yet enforced. There are several copies, and they differ for a corrected segment whose correction is
-  missing or empty:
-  - `effective_text` (in `services/transcript_text_index.py`) treats an empty correction as a correction;
-  - the SQL twin in the evidence passages falls back to the original text;
-  - the full-text rebuild reads a missing correction as empty;
-  - about 15 inline copies repeat the rule.
-
-  They agree on today's data: no corrected segment has a missing or empty correction (measured 2026-11-27).
-- **Check:** none yet. Single-homing the rule, with a guard on access to the correction column, is planned.
-- **Receipt:** the 2026-11-26 invariant sweep.
+- **Home:** `db/transcript_rules.py`: `segment_effective_text` (Python) and `effective_text_sql` (SQL).
+- **Status:** Enforced (Feature 120).
+  - `tests/unit/architecture/test_effective_text_single_source_fitness.py` fails on any branch or fallback on the
+    correction column outside the home. It also lists every function that decides what a segment reads as, and pins
+    the home's call count per file.
+  - `tests/unit/db/test_transcript_rules.py` holds the rule's property test.
+  - `TestEffectiveTextEquivalence` in `tests/integration/services/test_transcript_rules.py` checks the Python and SQL
+    forms agree on a real database.
+- **Check:** none on data; the guards above.
+- **Receipt:** the 2026-11-26 invariant sweep. There were about twenty copies, and they differed for a corrected
+  segment whose correction was missing or empty: some fell back to the original text, some read it as empty. They
+  agreed on the data then, because no corrected segment had a missing or empty correction (measured 2026-11-27).
 
 ### M9: A mention's row shape matches its method and its segments
 
@@ -121,12 +124,39 @@ and bulk inserts bypass it, and the database has no matching constraints.
 - Its correction count is the number of segments currently corrected ("active corrections", Feature 033 FR-014a).
   Correcting an already corrected segment adds a version, not a count.
 
-- **Status:** Violated (measured 2026-11-27: 80 flags, 346 counts).
-  - Every flag mismatch is a transcript whose language code has a region (for example `es-MX`). The correction service
-    looks the transcript up by the lowercased code, misses it, and skips the update.
-  - The count increments on every correction, but decrements only on a revert to the original.
+- **Home:** `TranscriptSegmentRepository.finalize_transcripts`, the only writer of the flag and the count. It
+  recomputes both from the segments, by the check's own count.
+- **Status:** Violated on the data until the repair runs (measured 2026-11-27: 80 flags, 346 counts). The writers are
+  enforced (Feature 120).
+  - `tests/unit/architecture/test_transcript_finalizer_fitness.py` pins the finalizer as the sole writer. It also
+    checks that every batch commit point finalizes, after marking its scopes.
+  - `tests/integration/services/test_transcript_rules.py` drives every correction path, including the region-coded
+    matrix and concurrent corrections.
+  - `chronovista corrections repair-metadata` repairs the existing drift once.
 - **Check:** `T1-correction-flag` and `T1-correction-count`.
 - **Receipt:** the 2026-11-26 invariant sweep.
+  - Every flag mismatch was a transcript whose language code has a region (for example `es-MX`). The correction
+    service looked the transcript up by the lowercased code, missed it, and skipped the update (T2).
+  - The count incremented on every correction, but decremented only on a revert to the original.
+
+### T2: Language codes are compared by one rule
+
+A language code from outside a stored row (a user's, a request's, a command option's) matches a stored code
+ignoring case and nothing else: `es-mx` finds `es-MX`, `es_MX` finds nothing. Below a lookup, a row's stored code is
+compared exactly; the composite foreign keys make a segment's and a correction's code byte-equal to their
+transcript's.
+
+- **Home:** `db/transcript_rules.py`: `language_code_matches` (SQL) and `language_codes_equal` (Python).
+- **Status:** Enforced: `tests/unit/architecture/test_language_code_comparison_fitness.py` forbids folding a language
+  column outside the home, pins the home's call sites, and lists every surface that takes a language (command
+  options, router parameters and request-body fields). Each entry names the region-coded test that drives it, in
+  `tests/integration/services/test_transcript_rules.py`, or states why it needs none.
+- **Check:** `T2-case-duplicate-codes`. A video with two codes that differ only in case would make a folded lookup
+  ambiguous: the lookup raises rather than guess (the CLI names the conflict; elsewhere it is an error), and this
+  check finds the case first. Lookups by a row's own stored key stay exact, so corrections are unaffected.
+- **Receipt:** the 2026-11-26 invariant sweep. The transcript repository lowercased only the request, so every lookup
+  of a region-coded transcript missed and the correction service silently skipped its metadata: 80 transcripts with a
+  wrong correction flag.
 
 ### T3: Re-downloading a transcript keeps its corrections and its counts
 
@@ -135,6 +165,8 @@ and bulk inserts bypass it, and the database has no matching constraints.
     table's foreign key is `ON DELETE RESTRICT`.
   - Replacing a transcript deletes its mentions, which cascade, and recounts nothing.
   - The code meant to keep corrections across a re-download has no caller.
+  - A region-coded transcript is found by its stored code on re-download, so it is updated in place rather than
+    duplicated under a second spelling (Feature 120, T2).
 - **Check:** none on data; C3 catches a counter left stale.
 - **Design owner:** #126 (Transcript Refresh). It must reconcile corrections onto re-timed segments, including in videos
   edited after they were corrected.
@@ -145,13 +177,20 @@ and bulk inserts bypass it, and the database has no matching constraints.
 For every transcript with a corrected segment, the stored full text is its segments' effective text, joined with one
 space in segment order, by the rule the full-text rebuild uses.
 
-- **Status:** Violated (measured 2026-11-27: 133 transcripts).
-  - The rebuild runs only after batch corrections, never after a single-segment correction.
-  - It selects transcripts by the stored flag, so the 80 transcripts behind T1's flag mismatch are never rebuilt.
+- **Home:** `TranscriptSegmentRepository.finalize_transcripts`. It writes the text by the same builder the check uses,
+  and only for a transcript that is corrected now or was until that call, so a never-corrected transcript keeps its
+  download-time text.
+- **Status:** Violated on the data until the repair runs (measured 2026-11-27: 133 transcripts). The writers are
+  enforced (Feature 120).
+  - Every correction path finalizes the text: single and batch, apply and revert, cross-segment, `rebuild-text` and
+    the whitespace backfill. `TestFullTextEveryPath` and `TestBatchPathsKeepMetadata` cover them, and the finalizer
+    guard above pins the writer.
+  - `repair-metadata` repairs the existing drift once.
 - **Check:** `T7-stored-full-text`.
 - **Observation:** 392 uncorrected transcripts also differ from the rebuild rule (measured 2026-11-27). Their text was
   built at download by another rule, and some was later normalized. They are out of T7's scope.
-- **Receipt:** the 2026-11-26 invariant sweep.
+- **Receipt:** the 2026-11-26 invariant sweep. The rebuild ran only after batch corrections, and selected
+  transcripts by the stored flag, so the 80 transcripts behind T1's flag mismatch were never rebuilt.
 
 ## Counting
 
@@ -244,6 +283,9 @@ same transaction. Every correction path takes locks in this order, so a writer t
 - **Status:** Enforced: the producers are counted exactly in
   `tests/unit/architecture/test_proximity_single_source_fitness.py`.
 - **Check:** none on data; that guard.
+- **The global order** (Feature 120): scopes, then entity counters, then transcripts (the finalizer locks them in key
+  order), then commit. The finalizer guard checks that every batch commit point marks its scopes before it
+  finalizes.
 - **Receipt:** Feature 117 (proximity kept current). A review of the #426 repair found it writing in the opposite
   order.
 
@@ -278,8 +320,8 @@ production unannounced, with no dry run and no backup.
 ### D2: A dry run reports exactly what the real run does
 
 - **Status:** Partly enforced. It is enforced for `repair-mentions`
-  (`test_mention_repair.py::...::test_a_dry_run_report_equals_the_real_runs_field_by_field`) and for the tag merge
-  preview (`test_preview_equals_actual_merge`). For other bulk commands (scan, enrich, recover, seed, the whitespace
+  (`test_mention_repair.py::...::test_a_dry_run_report_equals_the_real_runs_field_by_field`), for `repair-metadata`
+  (`TestRepairMetadata`, in one chunk and several) and for the tag merge preview (`test_preview_equals_actual_merge`). For other bulk commands (scan, enrich, recover, seed, the whitespace
   backfill), tests show only that a dry run writes nothing.
 - **Check:** each command's own test.
 - **Receipt:** the #426 repair: its production dry run and real run agreed exactly. #293: a dry run projected 94,794
@@ -288,7 +330,7 @@ production unannounced, with no dry run and no backup.
 ### D3: A second run changes nothing
 
 - **Status:** Partly enforced: `repair-mentions` (`test_a_second_run_changes_nothing`, confirmed on production on
-  2026-11-24) and the whitespace backfill. Other bulk commands are not covered.
+  2026-11-24), `repair-metadata` (`TestRepairMetadata`) and the whitespace backfill. Other bulk commands are not covered.
 - **Check:** each command's own test.
 
 ### D4: Before production, compare what users see

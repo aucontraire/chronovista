@@ -7,6 +7,76 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.134.0] - 2026-11-27
+
+A transcript's correction flag, correction count and full text now always agree with its
+segments, whichever way it was corrected. Region-coded transcripts such as `es-MX` are found
+and updated by every path. Every part of the app reads a corrected segment by one rule. A new
+command repairs the drift that earlier versions left behind.
+
+### Added
+
+- **`chronovista corrections repair-metadata [--dry-run]`** recomputes the correction flag,
+  count and full text of every transcript the `T1` and `T7` audit checks report, from its
+  segments, and touches nothing else.
+  - **Dry run:** it reports exactly what the real run then writes, field by field, and a
+    second run changes nothing.
+  - **Output:** counts only, never video IDs.
+  - **Commits:** it works in chunks. If it stops on an error, it says how many transcripts
+    it had already written, and running it again finishes the rest.
+
+  Run it once after upgrading, bracketed by `audit-invariants --save` and `--compare`. See
+  [Repair transcript metadata](https://aucontraire.github.io/chronovista/user-guide/data-audit/#repair-transcript-metadata).
+- **A new audit check, `T2-case-duplicate-codes`,** finds videos with two language codes
+  that differ only in case. A lookup that ignores case would be ambiguous there.
+
+### Changed
+
+- **Every correction keeps the transcript's metadata current.** This covers single and
+  batch, apply and revert, cross-segment, `rebuild-text` and the whitespace backfill.
+  - The correction count is the number of segments corrected now. Correcting a segment
+    twice no longer adds to it.
+  - The full text is rebuilt in the same transaction, so running `rebuild-text` after a
+    correction is no longer needed.
+  - A transcript you never corrected keeps the text it was downloaded with.
+- **Language codes are compared ignoring case and nothing else** when they come from you:
+  `es-mx` finds `es-MX`, and `es_MX` finds nothing. This applies to the
+  `corrections find-replace` and `batch-revert` `--language` option, the batch API's
+  `language`, the transcript lookups (`transcript segment`, `context`, `range`), the
+  correction endpoints and language preferences. Before, a region-coded transcript was
+  missed, and its correction flag, count and text were silently skipped.
+- **Re-downloading a region-coded transcript** updates it in place, under its stored code.
+- **The correction endpoints**
+  (`POST /api/v1/videos/{video_id}/transcript/segments/{segment_id}/corrections` and
+  `.../corrections/revert`):
+  - a segment that doesn't belong to the given video and language is refused with **422**
+    and the new error code `SEGMENT_TRANSCRIPT_MISMATCH`, and nothing is written. Revert
+    checks this too; it used to ignore both parameters;
+  - a segment whose transcript can't be found is refused with **404**, and nothing is
+    written;
+  - the correction record stores the segment's language code, not the request's spelling.
+- **`POST /api/v1/corrections/batch/apply`:** `auto_rebuild` is deprecated and ignored,
+  because the full text is always rebuilt. `rebuild_triggered` now means "the full text of
+  at least one transcript changed".
+- **`rebuild-text`** selects transcripts by their segments, not by the stored flag. So it
+  also rebuilds transcripts whose flag was wrong, and one whose last correction was just
+  reverted. Segments are joined in sequence order. Its options and output are unchanged.
+- **Search** (`GET /api/v1/search/segments` and its language facet) reads each segment's
+  effective text. A word that a correction removed is no longer found, the corrected word
+  is, and the context lines around a result follow the same rule.
+- **One rule for what a corrected segment reads as.** A segment reads as its correction
+  when it is corrected and the correction isn't missing; an empty correction counts. About
+  twenty places spelled this out separately and disagreed in those two rare cases. The
+  library had neither case when measured. A guard test now keeps the rule in one place.
+- **The entity scan** no longer skips a segment corrected to empty. Rescanning it finds no
+  mention there, so a full rescan removes a stale one.
+
+### Fixed
+
+- **#420:** a single-segment revert no longer leaves behind the mention an entity-aware
+  batch correction created. This was fixed by #426 in 0.132.0; 0.134.0 adds the test that
+  guards it.
+
 ## [0.133.0] - 2026-11-27
 
 chronovista can now check its own data. A new read-only command, `chronovista

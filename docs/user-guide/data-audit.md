@@ -65,6 +65,38 @@ the change don't fail it, so a known problem doesn't block unrelated work.
 IDs from your library. `backups/` is ignored by git. The command refuses to save into a tracked folder unless you pass
 `--force`.
 
+## Repair transcript metadata
+
+Each transcript stores three facts derived from its segments: whether it has corrections, how many, and its full text.
+Before 0.134.0 some correction paths left them out of date, which the `T1` and `T7` checks report. Repair them once,
+bracketed by the audit:
+
+```bash
+# 1. Back up the database first, then save a run
+chronovista audit-invariants --save backups/audit-before-repair.json
+
+# 2. See what would change: counts only, nothing written
+chronovista corrections repair-metadata --dry-run
+
+# 3. Repair
+chronovista corrections repair-metadata
+
+# 4. Confirm: T1 and T7 resolved, nothing new
+chronovista audit-invariants --compare backups/audit-before-repair.json
+
+# 5. Optional: a second run reports nothing to repair
+chronovista corrections repair-metadata
+```
+
+The dry run reports exactly what the real run then writes, field by field. The repair touches only those three
+fields, and only where they disagree with the segments. A transcript you never corrected keeps the text it was
+downloaded with. The repair commits in chunks; if it stops on an error, it says how many transcripts it had already
+written, and running it again finishes the rest.
+
+**What the correction count means.** It is the number of segments corrected *now*, not the number of edits. Correcting
+a segment twice adds a version to its history but leaves the count the same, and reverting a segment to its original
+text lowers it by one.
+
 ## Read the result
 
 | Exit status | Meaning |

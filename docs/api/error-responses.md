@@ -104,10 +104,11 @@ The `code` field contains one of these application-specific error codes:
 | `CONFLICT` | 409 | Resource state conflict |
 | `MUTUALLY_EXCLUSIVE` | 400 | Incompatible parameters provided |
 | `RATE_LIMITED` | 429 | Too many requests |
-| `SEGMENT_NOT_FOUND` | 404 | Transcript segment does not exist |
+| `SEGMENT_NOT_FOUND` | 422 | Transcript segment does not exist |
 | `NO_CHANGE_DETECTED` | 422 | Submitted correction text matches current text |
 | `INVALID_CORRECTION_TYPE` | 422 | Invalid correction type (e.g., `revert` on submit) |
 | `NO_ACTIVE_CORRECTION` | 422 | Segment has no active correction to revert |
+| `SEGMENT_TRANSCRIPT_MISMATCH` | 422 | The segment is not in the video or language the request names (the language is compared ignoring case) |
 | `INVALID_PATTERN` | 422 | Batch correction regex pattern is malformed |
 | `PATTERN_TIMEOUT` | 422 | Batch correction regex pattern timed out during validation |
 | `INTERNAL_ERROR` | 500 | Unexpected server error |

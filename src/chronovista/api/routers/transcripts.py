@@ -40,6 +40,7 @@ from chronovista.api.schemas.transcripts import (
     TranscriptResponse,
     TranscriptSegment,
 )
+from chronovista.db.transcript_rules import segment_effective_text
 from chronovista.exceptions import (
     APIValidationError,
     ConflictError,
@@ -334,10 +335,8 @@ async def get_transcript_segments(
     items = [
         TranscriptSegment(
             id=seg.id,
-            text=(
-                seg.corrected_text
-                if seg.has_correction and seg.corrected_text
-                else seg.text
+            text=segment_effective_text(
+                seg.text, seg.corrected_text, seg.has_correction
             ),
             start_time=seg.start_time,
             end_time=seg.end_time,

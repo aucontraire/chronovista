@@ -1,8 +1,19 @@
 """Integration tests for search endpoint (US3)."""
 
+from collections.abc import AsyncGenerator
+from datetime import UTC, datetime
+from typing import Any
 from unittest.mock import patch
 
+import pytest
 from httpx import AsyncClient
+from sqlalchemy import delete
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+from chronovista.db.models import Channel as ChannelDB
+from chronovista.db.models import TranscriptSegment as TranscriptSegmentDB
+from chronovista.db.models import Video as VideoDB
+from chronovista.db.models import VideoTranscript as VideoTranscriptDB
 
 
 class TestSearchSegments:
@@ -692,3 +703,124 @@ class TestSearchDescriptions:
             )
             assert response.status_code == 200
             # Should not cause SQL errors
+
+
+_M4_CHANNEL = "UCsearch_m4_test01"
+_M4_VIDEO = "srchm4vid01"  # 11 chars: the video endpoints validate it
+
+
+@pytest.fixture
+async def corrected_away(
+    integration_session_factory: async_sessionmaker[AsyncSession],
+) -> AsyncGenerator[None, None]:
+    """One video:
+
+    - ``es``: a segment whose original word "zorblax" was corrected to "quintar", then
+      an uncorrected neighbour carrying a stale ``corrected_text`` (not flagged);
+    - ``fr``: an uncorrected segment that still says "zorblax";
+    - ``de``: a flagged segment whose correction is missing, so it reads as its
+      original "zorblax" (FR-016).
+    """
+
+    async def clean(session: AsyncSession) -> None:
+        for model in (TranscriptSegmentDB, VideoTranscriptDB, VideoDB):
+            await session.execute(delete(model).where(model.video_id == _M4_VIDEO))
+        await session.execute(
+            delete(ChannelDB).where(ChannelDB.channel_id == _M4_CHANNEL)
+        )
+        await session.commit()
+
+    async with integration_session_factory() as session:
+        await clean(session)  # a crashed earlier run may have left rows
+        session.add(ChannelDB(channel_id=_M4_CHANNEL, title="Search M4 channel"))
+        session.add(
+            VideoDB(
+                video_id=_M4_VIDEO,
+                channel_id=_M4_CHANNEL,
+                title="Search M4 video",
+                upload_date=datetime(2024, 1, 1, tzinfo=UTC),
+                duration=60,
+            )
+        )
+        for language in ("es", "fr", "de"):
+            session.add(
+                VideoTranscriptDB(
+                    video_id=_M4_VIDEO,
+                    language_code=language,
+                    transcript_text="placeholder",
+                    transcript_type="MANUAL",
+                    download_reason="USER_REQUEST",
+                    is_cc=False,
+                    is_auto_synced=False,
+                    track_kind="standard",
+                )
+            )
+        await session.flush()
+        rows = (
+            ("es", 0, "zorblax palabra", "quintar palabra", True),
+            ("es", 1, "vecino", "stale neighbour", False),
+            ("fr", 0, "zorblax palabra", None, False),
+            ("de", 0, "zorblax palabra", None, True),
+        )
+        for language, sequence, text, corrected, flagged in rows:
+            session.add(
+                TranscriptSegmentDB(
+                    video_id=_M4_VIDEO,
+                    language_code=language,
+                    text=text,
+                    corrected_text=corrected,
+                    has_correction=flagged,
+                    start_time=2.0 * sequence,
+                    duration=2.0,
+                    end_time=2.0 * sequence + 2.0,
+                    sequence_number=sequence,
+                )
+            )
+        await session.commit()
+
+        yield
+
+        await clean(session)
+
+
+class TestSearchUsesEffectiveText:
+    """US4 scenario 4 (M4): search reads each segment's effective text. A word that
+    was corrected away isn't found, in the results or in the language facet; the
+    corrected word is. Mutation: drop the effective-text recheck from
+    ``_segment_text_matches``; the ``es`` segment is then found by its old word."""
+
+    async def _search(self, client: AsyncClient, q: str) -> dict[str, Any]:
+        with patch("chronovista.api.deps.youtube_oauth") as mock_oauth:
+            mock_oauth.is_authenticated.return_value = True
+            response = await client.get(
+                "/api/v1/search/segments", params={"q": q, "video_id": _M4_VIDEO}
+            )
+        assert response.status_code == 200, response.text
+        body: dict[str, Any] = response.json()
+        return body
+
+    async def test_a_corrected_away_word_is_not_found(
+        self, async_client: AsyncClient, corrected_away: None
+    ) -> None:
+        body = await self._search(async_client, "zorblax")
+
+        assert sorted((s["language_code"], s["text"]) for s in body["data"]) == [
+            ("de", "zorblax palabra"),  # a missing correction reads as the original
+            ("fr", "zorblax palabra"),
+        ]
+        assert body["available_languages"] == ["de", "fr"]
+        assert body["pagination"]["total"] == 2
+
+    async def test_the_corrected_word_is_found(
+        self, async_client: AsyncClient, corrected_away: None
+    ) -> None:
+        body = await self._search(async_client, "quintar")
+
+        assert [(s["language_code"], s["text"]) for s in body["data"]] == [
+            ("es", "quintar palabra")
+        ]
+        assert body["available_languages"] == ["es"]
+        assert body["pagination"]["total"] == 1
+        # The context reads by the same rule: the unflagged neighbour's stale
+        # correction is not its text (Phase 7 review, finding 1).
+        assert body["data"][0]["context_after"] == "vecino"

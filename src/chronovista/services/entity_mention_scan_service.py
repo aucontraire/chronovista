@@ -21,7 +21,7 @@ from functools import cached_property
 from types import SimpleNamespace
 from typing import Any, NamedTuple
 
-from sqlalchemy import Select, func, literal_column, or_, select, text
+from sqlalchemy import Select, func, or_, select, text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from chronovista.db.models import EntityAlias as EntityAliasDB
@@ -30,6 +30,7 @@ from chronovista.db.models import NamedEntity as NamedEntityDB
 from chronovista.db.models import TranscriptSegment as TranscriptSegmentDB
 from chronovista.db.models import Video as VideoDB
 from chronovista.db.models import VideoTranscript as VideoTranscriptDB
+from chronovista.db.transcript_rules import effective_text_sql, language_code_matches
 from chronovista.models.entity_mention import EntityMentionCreate
 from chronovista.models.enums import (
     SCAN_DETECTION_METHODS,
@@ -1295,7 +1296,9 @@ class EntityMentionScanService:
         if video_ids is not None:
             stmt = stmt.where(VideoTranscriptDB.video_id.in_(video_ids))
         if language_code is not None:
-            stmt = stmt.where(VideoTranscriptDB.language_code == language_code)
+            stmt = stmt.where(
+                language_code_matches(VideoTranscriptDB.language_code, language_code)
+            )
         stmt = stmt.order_by(
             VideoTranscriptDB.video_id.asc(), VideoTranscriptDB.language_code.asc()
         )
@@ -2731,24 +2734,20 @@ class EntityMentionScanService:
             TranscriptSegmentDB.video_id,
             TranscriptSegmentDB.language_code,
             TranscriptSegmentDB.start_time,
-            literal_column(
-                "CASE WHEN transcript_segments.has_correction "
-                "THEN transcript_segments.corrected_text "
-                "ELSE transcript_segments.text END"
+            # M4: a segment corrected to empty reads as empty and matches nothing.
+            effective_text_sql(
+                TranscriptSegmentDB.text,
+                TranscriptSegmentDB.corrected_text,
+                TranscriptSegmentDB.has_correction,
             ).label("effective_text"),
-        ).where(
-            # Exclude segments with empty corrected text
-            text(
-                "NOT (transcript_segments.has_correction = TRUE "
-                "AND (transcript_segments.corrected_text IS NULL "
-                "OR transcript_segments.corrected_text = ''))"
-            )
         )
 
         if video_ids is not None:
             stmt = stmt.where(TranscriptSegmentDB.video_id.in_(video_ids))
         if language_code is not None:
-            stmt = stmt.where(TranscriptSegmentDB.language_code == language_code)
+            stmt = stmt.where(
+                language_code_matches(TranscriptSegmentDB.language_code, language_code)
+            )
 
         stmt = stmt.where(TranscriptSegmentDB.id > after_id)
         stmt = stmt.order_by(TranscriptSegmentDB.id.asc())

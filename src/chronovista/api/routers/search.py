@@ -25,6 +25,7 @@ from chronovista.api.schemas.search import (
     TitleSearchResult,
 )
 from chronovista.db.models import TranscriptSegment as SegmentDB
+from chronovista.db.transcript_rules import segment_effective_text
 from chronovista.exceptions import BadRequestError
 from chronovista.repositories.transcript_segment_repository import (
     TranscriptSegmentRepository,
@@ -41,10 +42,8 @@ SEARCH_ERRORS = {
 
 
 def _display_text(seg: "SegmentDB") -> str:
-    """Return corrected text if available, otherwise original."""
-    if seg.has_correction and seg.corrected_text:
-        return seg.corrected_text
-    return seg.text
+    """Return the text the segment reads as (M4)."""
+    return segment_effective_text(seg.text, seg.corrected_text, seg.has_correction)
 
 
 def count_query_matches(text: str, query_terms: list[str]) -> int:

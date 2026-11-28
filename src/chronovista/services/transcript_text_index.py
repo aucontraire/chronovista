@@ -2,7 +2,8 @@
 
 Single source of truth (FR-013/FR-014) for two things both mention-writing paths need:
 
-1. The "effective text" rule — ``corrected_text`` when a segment is corrected, else ``text``.
+1. The "effective text" rule — ``corrected_text`` when a segment is corrected and the
+   correction is not missing, else ``text`` (delegated to ``db/transcript_rules.py``, M4).
 2. Assembling a transcript's segments into one string (joined by a single, consistent
    separator) and mapping any character offset in that string back to the segment(s) it
    falls in, so a match that crosses a boundary resolves to one span anchored at its first
@@ -20,12 +21,14 @@ from collections.abc import Sequence
 
 from pydantic import BaseModel, ConfigDict
 
+from chronovista.db.transcript_rules import segment_effective_text
+
 #: The one separator inserted between segments when assembling transcript text (FR-014).
 SEGMENT_SEPARATOR = " "
 
 
 def effective_text(text: str, corrected_text: str | None, has_correction: bool) -> str:
-    """The single definition of a segment's effective text (FR-013).
+    """A segment's effective text, by the one rule in ``db/transcript_rules.py`` (M4).
 
     Parameters
     ----------
@@ -41,9 +44,7 @@ def effective_text(text: str, corrected_text: str | None, has_correction: bool) 
     str
         ``corrected_text`` when the segment is corrected and non-null, else ``text``.
     """
-    if has_correction and corrected_text is not None:
-        return corrected_text
-    return text
+    return segment_effective_text(text, corrected_text, has_correction)
 
 
 class SegmentInput(BaseModel):

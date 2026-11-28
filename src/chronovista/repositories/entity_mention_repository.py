@@ -76,6 +76,7 @@ from chronovista.db.models import (
 from chronovista.db.models import (
     VideoTag as VideoTagDB,
 )
+from chronovista.db.transcript_rules import effective_text_sql, language_code_matches
 from chronovista.exceptions import APIValidationError, ConflictError, NotFoundError
 from chronovista.models.connection_evidence import (
     DetectionMethod,
@@ -286,20 +287,13 @@ def co_positioned_scopes(
 
 
 def _effective_segment_text(segment: type[TranscriptSegmentDB]) -> ColumnElement[str]:
-    """A segment's display text: its correction when one exists and is non-empty, else the raw text.
+    """A segment's effective text, by the one rule (register M4).
 
-    The text the evidence panel's discussion passages show (Feature 118, research D4).
+    The text the evidence passages and the mention readers use (Feature 118, research
+    D4). Delegates to :func:`chronovista.db.transcript_rules.effective_text_sql`.
     """
-    return case(
-        (
-            and_(
-                segment.has_correction,
-                segment.corrected_text.isnot(None),
-                segment.corrected_text != "",
-            ),
-            segment.corrected_text,
-        ),
-        else_=segment.text,
+    return effective_text_sql(
+        segment.text, segment.corrected_text, segment.has_correction
     )
 
 
@@ -613,7 +607,9 @@ class EntityMentionRepository(
         if video_ids is not None:
             stmt = stmt.where(EntityMentionDB.video_id.in_(video_ids))
         if language_code is not None:
-            stmt = stmt.where(EntityMentionDB.language_code == language_code)
+            stmt = stmt.where(
+                language_code_matches(EntityMentionDB.language_code, language_code)
+            )
         if mention_source is not None:
             stmt = stmt.where(EntityMentionDB.mention_source == mention_source)
 
@@ -1956,7 +1952,7 @@ class EntityMentionRepository(
             # manual mentions (language_code=NULL) are always included.
             stmt = stmt.where(
                 or_(
-                    EntityMentionDB.language_code == language_code,
+                    language_code_matches(EntityMentionDB.language_code, language_code),
                     EntityMentionDB.detection_method == "manual",
                 )
             )
@@ -2085,7 +2081,7 @@ class EntityMentionRepository(
         # Language filter: manual mentions (language_code=NULL) always pass.
         lang_filter = (
             or_(
-                EntityMentionDB.language_code == language_code,
+                language_code_matches(EntityMentionDB.language_code, language_code),
                 EntityMentionDB.detection_method == "manual",
             )
             if language_code is not None
@@ -2418,7 +2414,7 @@ class EntityMentionRepository(
             )
             if language_code is not None:
                 preview_stmt = preview_stmt.where(
-                    EntityMentionDB.language_code == language_code
+                    language_code_matches(EntityMentionDB.language_code, language_code)
                 )
             preview_stmt = preview_stmt.order_by(
                 TranscriptSegmentDB.start_time.asc()
@@ -4173,7 +4169,7 @@ class EntityMentionRepository(
         if language_code is not None:
             stmt = stmt.where(
                 or_(
-                    EntityMentionDB.language_code == language_code,
+                    language_code_matches(EntityMentionDB.language_code, language_code),
                     EntityMentionDB.detection_method == "manual",
                 )
             )

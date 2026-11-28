@@ -3291,9 +3291,11 @@ class TestScanUsesCorrectedTranscriptText:
         assert "THEN transcript_segments.corrected_text" in sql
         assert "ELSE transcript_segments.text" in sql
 
-    async def test_query_skips_segments_whose_correction_is_empty(self) -> None:
-        # A correction flagged but blank would otherwise yield an empty
-        # effective_text, dropping real mentions rather than surfacing them.
+    async def test_query_reads_an_empty_correction_by_the_one_rule(self) -> None:
+        # Feature 120 (M4, FR-016): the scan reads each segment by the shared rule. A
+        # segment corrected to empty reads as empty and yields no mention (a mention
+        # there would not read as its text, M1), so it is no longer filtered out; a
+        # missing correction reads as the original text.
         captured: dict[str, object] = {}
 
         async def _capture(stmt: object) -> object:
@@ -3315,7 +3317,9 @@ class TestScanUsesCorrectedTranscriptText:
         )
 
         sql = str(captured["stmt"])
-        assert "corrected_text IS NULL" in sql or "corrected_text = ''" in sql
+        assert "transcript_segments.corrected_text IS NOT NULL" in sql
+        assert "corrected_text = ''" not in sql
+        assert "NOT (" not in sql
 
 
 class TestPerAliasCaseSensitivity:

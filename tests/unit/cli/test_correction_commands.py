@@ -11,10 +11,12 @@ Feature 036 — Batch Correction Tools (T012–T026)
 
 from __future__ import annotations
 
+from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from click.testing import Result
 from rich.console import Console
 from typer.testing import CliRunner
 
@@ -32,6 +34,7 @@ from chronovista.models.batch_correction_models import (
     VideoCount,
 )
 from chronovista.models.enums import CorrectionType
+from chronovista.models.video_transcript import MetadataRepairReport
 from chronovista.services.cross_segment_discovery import CrossSegmentCandidate
 
 
@@ -799,6 +802,124 @@ class TestRebuildTextCommand:
             )
             call_kwargs = mock_svc.rebuild_text.call_args[1]
             assert call_kwargs["video_ids"] == ["v1", "v2"]
+
+
+# ======================================================================
+# Feature 120 T052: repair-metadata command
+# ======================================================================
+
+
+def _report(**fields: object) -> MetadataRepairReport:
+    values: dict[str, object] = {
+        "examined": 6,
+        "flag": 3,
+        "count": 3,
+        "full_text": 2,
+        "dry_run": False,
+    }
+    values.update(fields)
+    return MetadataRepairReport.model_validate(values)
+
+
+class TestRepairMetadataCommand:
+    """The panel, "Nothing to repair." and the exit codes, with the service mocked."""
+
+    @pytest.fixture
+    def runner(self) -> CliRunner:
+        return CliRunner()
+
+    def _invoke(
+        self, runner: CliRunner, report: MetadataRepairReport, *args: str
+    ) -> tuple[Result, MagicMock]:
+        with (
+            patch("chronovista.cli.correction_commands.db_manager") as mock_db,
+            patch(
+                "chronovista.cli.correction_commands.BatchCorrectionService"
+            ) as mock_service_cls,
+        ):
+            self.session_kwargs: list[dict[str, object]] = []
+            session = AsyncMock()
+
+            @asynccontextmanager
+            async def recording(**kwargs: object) -> AsyncIterator[AsyncMock]:
+                self.session_kwargs.append(kwargs)
+                yield session
+
+            mock_db.session = recording
+            mock_svc = MagicMock()
+            mock_svc.repair_metadata = AsyncMock(return_value=report)
+            mock_service_cls.return_value = mock_svc
+            result = runner.invoke(correction_app, ["repair-metadata", *args])
+        return result, mock_svc
+
+    def test_dry_run_panel(self, runner: CliRunner) -> None:
+        result, svc = self._invoke(runner, _report(dry_run=True), "--dry-run")
+
+        assert result.exit_code == 0
+        out = result.stdout
+        assert "dry run — nothing written" in out
+        assert "Transcripts examined: 6" in out
+        assert "Correction flags fixed: 3" in out
+        assert "Correction counts fixed: 3" in out
+        assert "Full texts rebuilt: 2" in out
+        assert "audit-invariants --compare" not in out
+        assert svc.repair_metadata.await_args.kwargs == {"dry_run": True}
+        # The dry run's session is read-only, so it cannot write.
+        assert self.session_kwargs == [{"echo": False, "read_only": True}]
+
+    def test_real_run_points_to_the_audit(self, runner: CliRunner) -> None:
+        result, svc = self._invoke(runner, _report())
+
+        assert result.exit_code == 0
+        out = result.stdout
+        assert "Transcript metadata repair" in out
+        assert "dry run" not in out
+        assert "audit-invariants --compare <baseline>" in out
+        assert svc.repair_metadata.await_args.kwargs == {"dry_run": False}
+        assert self.session_kwargs == [{"echo": False, "read_only": False}]
+
+    def test_nothing_to_repair(self, runner: CliRunner) -> None:
+        result, _svc = self._invoke(
+            runner, _report(examined=0, flag=0, count=0, full_text=0)
+        )
+
+        assert result.exit_code == 0
+        assert "Nothing to repair." in result.stdout
+
+    def test_a_planning_error_exits_1_and_prints_no_traceback(
+        self, runner: CliRunner
+    ) -> None:
+        from sqlalchemy.exc import OperationalError
+
+        with (
+            patch("chronovista.cli.correction_commands.db_manager") as mock_db,
+            patch(
+                "chronovista.cli.correction_commands.BatchCorrectionService"
+            ) as mock_service_cls,
+        ):
+            mock_db.session = _mock_session_gen(AsyncMock())
+            mock_svc = MagicMock()
+            mock_svc.repair_metadata = AsyncMock(
+                side_effect=OperationalError("SELECT ...", {"k": "secret"}, Exception())
+            )
+            mock_service_cls.return_value = mock_svc
+            result = runner.invoke(correction_app, ["repair-metadata"])
+
+        assert result.exit_code == 1
+        assert "Nothing was written." in result.stdout
+        assert "secret" not in result.stdout
+        assert "Traceback" not in result.stdout
+
+    def test_a_failed_chunk_exits_1_with_the_committed_counts(
+        self, runner: CliRunner
+    ) -> None:
+        result, _svc = self._invoke(runner, _report(completed=False, flag=1, written=1))
+
+        assert result.exit_code == 1
+        out = result.stdout
+        assert "Correction flags fixed: 1" in out
+        assert "Transcripts written before it: 1" in out
+        assert "Run the command again" in out
 
 
 # ======================================================================

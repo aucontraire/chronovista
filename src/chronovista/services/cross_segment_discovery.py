@@ -23,11 +23,12 @@ from types import SimpleNamespace
 from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import and_, case, or_, select
+from sqlalchemy import and_, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from chronovista.db.models import TranscriptCorrection as TranscriptCorrectionDB
 from chronovista.db.models import TranscriptSegment as TranscriptSegmentDB
+from chronovista.db.transcript_rules import effective_text_sql, segment_effective_text
 from chronovista.models.batch_correction_models import CorrectionPattern
 from chronovista.repositories.entity_asr_error_repository import (
     EntityAsrErrorRepository,
@@ -281,10 +282,10 @@ def _is_too_short_split(prefix: str, suffix: str) -> bool:
 
 
 def _effective_text(segment: Any) -> str:
-    """Return the effective text for a segment (corrected if available)."""
-    if segment.has_correction and segment.corrected_text:
-        return str(segment.corrected_text)
-    return str(segment.text)
+    """Return the text the segment reads as (M4)."""
+    return segment_effective_text(
+        str(segment.text), segment.corrected_text, bool(segment.has_correction)
+    )
 
 
 def _generate_splits(text: str) -> list[tuple[str, str, bool]]:
@@ -1002,13 +1003,11 @@ class CrossSegmentDiscovery:
         seg_n1 = TranscriptSegmentDB.__table__.alias("seg_n1")
 
         # Build effective text expressions for both segments
-        eff_text_n = case(
-            (seg_n.c.has_correction, seg_n.c.corrected_text),
-            else_=seg_n.c.text,
+        eff_text_n = effective_text_sql(
+            seg_n.c.text, seg_n.c.corrected_text, seg_n.c.has_correction
         )
-        eff_text_n1 = case(
-            (seg_n1.c.has_correction, seg_n1.c.corrected_text),
-            else_=seg_n1.c.text,
+        eff_text_n1 = effective_text_sql(
+            seg_n1.c.text, seg_n1.c.corrected_text, seg_n1.c.has_correction
         )
 
         # Use LIKE patterns for suffix/prefix matching

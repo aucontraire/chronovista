@@ -144,6 +144,7 @@ All responses use a consistent envelope structure.
 | `NO_CHANGE_DETECTED` | 422 | Corrected text identical to current text |
 | `INVALID_CORRECTION_TYPE` | 422 | Invalid correction type (e.g., `revert` on submit endpoint) |
 | `NO_ACTIVE_CORRECTION` | 422 | No active correction to revert |
+| `SEGMENT_TRANSCRIPT_MISMATCH` | 422 | Segment is not in the requested video and language |
 
 ## Endpoints
 
@@ -460,12 +461,13 @@ curl -X POST "http://localhost:8000/api/v1/corrections/batch/preview" \
   -H "Content-Type: application/json" \
   -d '{"pattern": "rag", "replacement": "RAG", "is_regex": false, "case_insensitive": true}'
 
-# Apply to selected segments
+# Apply to selected segments. The full text, the correction flag and the count are
+# updated as part of the apply (0.134.0+); `auto_rebuild` is deprecated and ignored.
 curl -X POST "http://localhost:8000/api/v1/corrections/batch/apply" \
   -H "Content-Type: application/json" \
-  -d '{"pattern": "rag", "replacement": "RAG", "segment_ids": [1234, 1235], "correction_type": "proper_noun", "auto_rebuild": true}'
+  -d '{"pattern": "rag", "replacement": "RAG", "segment_ids": [1234, 1235], "correction_type": "proper_noun"}'
 
-# Rebuild transcript text for affected videos
+# Rebuild transcript text from its segments: for data from versions before 0.134.0
 curl -X POST "http://localhost:8000/api/v1/corrections/batch/rebuild-text" \
   -H "Content-Type: application/json" \
   -d '{"video_ids": ["dQw4w9WgXcQ"]}'

@@ -23,11 +23,12 @@ import time
 import uuid
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any, TypeVar
 from uuid import UUID
 
 from sqlalchemy import and_, select
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 from uuid_utils import uuid7
 
@@ -40,7 +41,10 @@ from chronovista.db.models import NamedEntity as NamedEntityDB
 from chronovista.db.models import TranscriptCorrection as TranscriptCorrectionDB
 from chronovista.db.models import TranscriptSegment as TranscriptSegmentDB
 from chronovista.db.models import Video as VideoDB
-from chronovista.db.models import VideoTranscript as VideoTranscriptDB
+from chronovista.db.transcript_rules import (
+    segment_effective_text,
+)
+from chronovista.exceptions import RepositoryError
 from chronovista.models.batch_correction_models import (
     BatchCorrectionResult,
     CorrectionExportRecord,
@@ -52,6 +56,11 @@ from chronovista.models.batch_correction_models import (
 from chronovista.models.correction_actors import ACTOR_CLI_BATCH
 from chronovista.models.entity_mention import EntityMentionCreate
 from chronovista.models.enums import CorrectionType, DetectionMethod
+from chronovista.models.video_transcript import (
+    ALL_METADATA_FIELDS,
+    MetadataField,
+    MetadataRepairReport,
+)
 from chronovista.repositories.entity_mention_repository import (
     EntityMentionRepository,
     MentionSpan,
@@ -63,6 +72,7 @@ from chronovista.repositories.transcript_correction_repository import (
     TranscriptCorrectionRepository,
 )
 from chronovista.repositories.transcript_segment_repository import (
+    MAX_KEYS_PER_CALL,
     TranscriptSegmentRepository,
 )
 from chronovista.services.mention_offset_rebase import TextEdit
@@ -76,6 +86,14 @@ from chronovista.services.transcript_text_index import (
 from chronovista.utils.text import normalize_segment_text
 
 logger = logging.getLogger(__name__)
+
+#: Transcripts per committed chunk of ``repair_metadata``.
+REPAIR_CHUNK_SIZE = 500
+
+
+def _segment_key(segment: TranscriptSegmentDB) -> tuple[str, str]:
+    """A segment's transcript key, as stored (the chunk loop finalizes it)."""
+    return (segment.video_id, segment.language_code)
 
 
 def _normalize_literal_pattern(pattern: str, *, regex: bool) -> str:
@@ -392,9 +410,9 @@ class BatchCorrectionService:
 
         # Single-segment matches
         for segment in matched_segments:
-            effective_text: str = (
-                segment.corrected_text if segment.has_correction else segment.text
-            ) or ""
+            effective_text: str = segment_effective_text(
+                segment.text, segment.corrected_text, segment.has_correction
+            )
 
             # T011: Regex timeout enforcement
             proposed_text = await self._compute_replacement_with_timeout(
@@ -458,12 +476,12 @@ class BatchCorrectionService:
             pair = csm.pair
             seg_a = pair.segment_a
             seg_b = pair.segment_b
-            eff_a: str = (
-                seg_a.corrected_text if seg_a.has_correction else seg_a.text
-            ) or ""
-            eff_b: str = (
-                seg_b.corrected_text if seg_b.has_correction else seg_b.text
-            ) or ""
+            eff_a: str = segment_effective_text(
+                seg_a.text, seg_a.corrected_text, seg_a.has_correction
+            )
+            eff_b: str = segment_effective_text(
+                seg_b.text, seg_b.corrected_text, seg_b.has_correction
+            )
 
             # T013: Skip no-op cross-segment matches
             if csm.text_for_seg_a == eff_a and csm.text_for_seg_b == eff_b:
@@ -589,8 +607,8 @@ class BatchCorrectionService:
 
         Fetches segments by the provided IDs, re-validates that the pattern
         still matches each segment's effective text, applies corrections
-        via ``TranscriptCorrectionService``, and optionally rebuilds full
-        transcript text for affected videos.
+        via ``TranscriptCorrectionService``, and recomputes each affected
+        transcript's correction metadata and full text (Feature 120).
 
         When *entity_id* is provided, entity mentions are created for each
         occurrence of the replacement text in the corrected segment text,
@@ -617,7 +635,8 @@ class BatchCorrectionService:
         correction_note : str or None, optional
             Human-readable explanation for the correction.
         auto_rebuild : bool, optional
-            If True, rebuild full text for affected videos (default True).
+            Deprecated and ignored (Feature 120): the full text is always rebuilt
+            at each commit point, because T7 must hold at every commit.
         corrected_by_user_id : str, optional
             Identifier of the user applying corrections.
         entity_id : UUID or None, optional
@@ -679,6 +698,9 @@ class BatchCorrectionService:
         )
         segments = list(segments_result.scalars().all())
         segment_map = {seg.id: seg for seg in segments}
+        # Read before the loop: a savepoint rollback expires the ORM rows it touched,
+        # and an expired attribute can't be loaded lazily under async (Step 3b).
+        scope_video_ids = sorted({seg.video_id for seg in segments})
 
         total_applied = 0
         total_skipped = 0
@@ -688,6 +710,7 @@ class BatchCorrectionService:
         # Feature 116 (T011): (video, language) scopes where a correction created an
         # entity mention, marked stale so proximity can be recomputed for them.
         affected_scopes: set[tuple[str, str]] = set()
+        corrected_keys: set[tuple[str, str]] = set()
         matched_form_counts: dict[str, int] = {}
         # Feature 081: segments the pattern matched on their own (excluded from
         # cross-segment pairing so a span never double-counts text already
@@ -707,9 +730,9 @@ class BatchCorrectionService:
                 )
                 continue
 
-            effective_text: str = (
-                segment.corrected_text if segment.has_correction else segment.text
-            ) or ""
+            effective_text: str = segment_effective_text(
+                segment.text, segment.corrected_text, segment.has_correction
+            )
 
             # Re-validate that pattern still matches
             if regex:
@@ -751,21 +774,38 @@ class BatchCorrectionService:
                 total_skipped += 1
                 continue
 
-            # Apply correction
+            # Apply correction. A savepoint per segment, because a failure is booked
+            # and the loop goes on: its partial writes must not reach the commit.
             try:
-                correction_record = await self._correction_service.apply_correction(
-                    session,
-                    video_id=segment.video_id,
-                    language_code=segment.language_code,
-                    segment_id=segment.id,
-                    corrected_text=new_text,
-                    correction_type=correction_type,
-                    correction_note=correction_note,
-                    corrected_by_user_id=corrected_by_user_id,
-                    batch_id=batch_id,
-                )
+                async with session.begin_nested():
+                    correction_record = await self._correction_service.apply_correction(
+                        session,
+                        video_id=segment.video_id,
+                        language_code=segment.language_code,
+                        segment_id=segment.id,
+                        corrected_text=new_text,
+                        correction_type=correction_type,
+                        correction_note=correction_note,
+                        corrected_by_user_id=corrected_by_user_id,
+                        batch_id=batch_id,
+                        finalize=False,
+                    )
+                    # T028/T029: Create entity mentions after correction
+                    if entity is not None and replacement:
+                        await self._create_entity_mentions_for_segment(
+                            session,
+                            entity=entity,
+                            segment=segment,
+                            corrected_text=new_text,
+                            replacement=replacement,
+                            correction_id=correction_record.id,
+                            previous_text=effective_text,
+                        )
                 total_applied += 1
+                if entity is not None and replacement:
+                    affected_scopes.add((segment.video_id, segment.language_code))
                 affected_video_ids.add(segment.video_id)
+                corrected_keys.add((segment.video_id, segment.language_code))
 
                 # Track matched forms for ASR alias registration
                 if regex:
@@ -775,19 +815,6 @@ class BatchCorrectionService:
                     matched_form_counts[pattern] = (
                         matched_form_counts.get(pattern, 0) + 1
                     )
-
-                # T028/T029: Create entity mentions after correction
-                if entity is not None and replacement:
-                    await self._create_entity_mentions_for_segment(
-                        session,
-                        entity=entity,
-                        segment=segment,
-                        corrected_text=new_text,
-                        replacement=replacement,
-                        correction_id=correction_record.id,
-                        previous_text=effective_text,
-                    )
-                    affected_scopes.add((segment.video_id, segment.language_code))
             except ValueError:
                 total_skipped += 1
             except Exception:
@@ -799,7 +826,31 @@ class BatchCorrectionService:
                     exc_info=True,
                 )
 
+        # Step 3a (Feature 120): the single-segment corrections commit here, before
+        # Step 3b, whose helper commits on its own; so they stay committed even if
+        # Step 3b then fails. The order is the correction service's own (P1,
+        # FR-006b): proximity scopes, then the entity's counters, then the
+        # transcripts' derived metadata, then commit.
+        proximity_repo = EntityPairProximityRepository()
+        for scope_video_id, scope_language in sorted(affected_scopes):
+            await proximity_repo.invalidate_proximity_scopes(
+                session,
+                video_id=scope_video_id,
+                language_code=scope_language,
+                reason="correction",
+            )
+        if entity is not None and total_applied > 0:
+            mention_repo = EntityMentionRepository()
+            await mention_repo.update_entity_counters(session, [entity.id])
+            await mention_repo.update_alias_counters(session, [entity.id])
+        finalized = await self._segment_repo.finalize_transcripts(
+            session, corrected_keys, corrected_at=datetime.now(tz=UTC)
+        )
+        await session.commit()
+        text_changed = bool(finalized.keys_changed(MetadataField.TRANSCRIPT_TEXT))
+
         # Step 3b (Feature 081): apply boundary-spanning corrections.
+        cross_applied = False
         #
         # A name split across a segment boundary is absent from every single
         # segment, so the per-segment loop above skips it. Detect spanning
@@ -810,7 +861,6 @@ class BatchCorrectionService:
         # spanning mention (T027). Runs before alias registration (Step 4) and
         # counter recompute (Step 5) so both account for the span.
         if cross_segment and replacement:
-            scope_video_ids = sorted({seg.video_id for seg in segments})
             if scope_video_ids:
                 cross_matches = await self._find_cross_segment_matches(
                     session,
@@ -832,19 +882,24 @@ class BatchCorrectionService:
                     m for m in cross_matches if m.pair.segment_a.id in requested_ids
                 ]
                 if cross_matches:
-                    cs_applied, _cs_skipped, cs_failed, _cs_failed_batches = (
-                        await self._apply_cross_segment_corrections(
-                            session,
-                            cross_matches,
-                            correction_type=correction_type,
-                            correction_note=correction_note,
-                            # One chunk → the apply is all-or-nothing (a hard
-                            # error rolls the whole chunk back).
-                            batch_size=len(cross_matches),
-                            entity=entity,
-                            replacement=replacement,
-                            batch_id=batch_id,
-                        )
+                    (
+                        cs_applied,
+                        _cs_skipped,
+                        cs_failed,
+                        _cs_failed_batches,
+                        cs_text_changed,
+                    ) = await self._apply_cross_segment_corrections(
+                        session,
+                        cross_matches,
+                        correction_type=correction_type,
+                        correction_note=correction_note,
+                        # One chunk → the spans are all-or-nothing (a hard
+                        # error rolls them all back; Step 3a already committed
+                        # the single-segment corrections).
+                        batch_size=len(cross_matches),
+                        entity=entity,
+                        replacement=replacement,
+                        batch_id=batch_id,
                     )
                     # Re-classify only the REQUESTED segments that take part in a
                     # span. The per-segment loop booked each as skipped (a
@@ -855,6 +910,7 @@ class BatchCorrectionService:
                     # doing so is what made applied+skipped+failed drift from
                     # len(segment_ids). Moving only the requested segments keeps
                     # that invariant.
+                    text_changed = text_changed or cs_text_changed
                     requested_span_segments = {
                         sid
                         for m in cross_matches
@@ -862,8 +918,8 @@ class BatchCorrectionService:
                         if sid in requested_ids
                     } & no_single_match_ids
                     if cs_failed > 0:
-                        # All-or-nothing rollback: nothing committed, so the
-                        # requested span segments genuinely failed.
+                        # The spans rolled back together, so the requested span
+                        # segments genuinely failed.
                         total_skipped -= len(requested_span_segments)
                         total_failed += len(requested_span_segments)
                     else:
@@ -874,17 +930,11 @@ class BatchCorrectionService:
                         moved = min(len(requested_span_segments), cs_applied)
                         total_skipped -= moved
                         total_applied += moved
+                        cross_applied = cs_applied > 0
                         # Register matched forms / mark videos for rebuild only
                         # for spans that actually applied (the commit succeeded).
                         for m in cross_matches:
                             affected_video_ids.add(m.pair.segment_a.video_id)
-                            if entity is not None:
-                                affected_scopes.add(
-                                    (
-                                        m.pair.segment_a.video_id,
-                                        m.pair.segment_a.language_code,
-                                    )
-                                )
                             combined = m.pair.combined_text
                             matched_text = combined[m.match_start : m.match_end]
                             matched_form_counts[matched_text] = (
@@ -901,29 +951,21 @@ class BatchCorrectionService:
                     total_applied=count,
                 )
 
-        # Step 5 (T031): Update entity counters after all mentions created
-        if entity is not None and total_applied > 0:
+        # Step 5 (T031): recount the entity after the spans' mentions (Step 3a counted
+        # the single-segment ones before its commit).
+        if entity is not None and cross_applied:
             mention_repo = EntityMentionRepository()
             await mention_repo.update_entity_counters(session, [entity.id])
             await mention_repo.update_alias_counters(session, [entity.id])
             await session.flush()
 
-            # Feature 116 (T011): mark the corrected (video, language) scopes stale so
-            # the new user_correction mentions are picked up by a proximity recompute.
-            proximity_repo = EntityPairProximityRepository()
-            for scope_video_id, scope_language in sorted(affected_scopes):
-                await proximity_repo.invalidate_proximity_scopes(
-                    session,
-                    video_id=scope_video_id,
-                    language_code=scope_language,
-                    reason="correction",
-                )
+            # Feature 116 (T011): the corrected scopes were marked stale at each commit
+            # point (Step 3a, and per chunk in Step 3b), before the transcripts.
 
-        # Step 6: Auto-rebuild
-        rebuild_triggered = False
-        if auto_rebuild and affected_video_ids:
-            await self.rebuild_text(session, video_ids=list(affected_video_ids))
-            rebuild_triggered = True
+        # Step 6: the full text was rebuilt at each commit point (Feature 120 FR-009).
+        # ``auto_rebuild`` is accepted and ignored (deprecated); ``rebuild_triggered``
+        # reports whether any transcript's full text changed (research R13).
+        rebuild_triggered = text_changed
 
         await session.commit()
 
@@ -1110,9 +1152,9 @@ class BatchCorrectionService:
 
         # Helper: compute the new text for a segment
         def _compute_new_text(segment: Any) -> str:
-            effective_text: str = (
-                segment.corrected_text if segment.has_correction else segment.text
-            ) or ""
+            effective_text: str = segment_effective_text(
+                segment.text, segment.corrected_text, segment.has_correction
+            )
             if regex:
                 return re.sub(pattern, replacement, effective_text, flags=re_flags)
             if case_insensitive:
@@ -1182,9 +1224,9 @@ class BatchCorrectionService:
         async def _apply_one(session: AsyncSession, segment: Any) -> str:
             # Capture effective text BEFORE apply_correction mutates the ORM object
             # (apply_correction sets segment.corrected_text and has_correction=True).
-            effective_text: str = (
-                segment.corrected_text if segment.has_correction else segment.text
-            ) or ""
+            effective_text: str = segment_effective_text(
+                segment.text, segment.corrected_text, segment.has_correction
+            )
 
             new_text = _compute_new_text(segment)
             try:
@@ -1198,6 +1240,7 @@ class BatchCorrectionService:
                     correction_note=correction_note,
                     corrected_by_user_id=ACTOR_CLI_BATCH,
                     batch_id=batch_id,
+                    finalize=False,
                 )
             except ValueError:
                 # No-op: corrected_text == effective text → skip
@@ -1217,6 +1260,7 @@ class BatchCorrectionService:
                 session,
                 list(matched_segments),
                 _apply_one,
+                transcript_key=_segment_key,
                 batch_size=batch_size,
                 progress_callback=progress_callback,
             )
@@ -1226,7 +1270,7 @@ class BatchCorrectionService:
         # Apply cross-segment corrections (T023-T025)
         # ------------------------------------------------------------------
         if cross_segment_matches:
-            cs_applied, cs_skipped, cs_failed, cs_failed_batches = (
+            cs_applied, cs_skipped, cs_failed, cs_failed_batches, _cs_text = (
                 await self._apply_cross_segment_corrections(
                     session,
                     cross_segment_matches,
@@ -1301,9 +1345,11 @@ class BatchCorrectionService:
         """
         Rebuild transcript_text from corrected segments.
 
-        For each transcript with ``has_corrections = True``, re-concatenates
-        the effective text of all segments (ordered by ``start_time``) and
-        updates ``transcript_text``.
+        Selects every transcript with a corrected segment, or a stored flag that
+        says it has one (Feature 120 FR-010), and rewrites its ``transcript_text``
+        through ``finalize_transcripts``: the segments' effective text in sequence
+        order, joined by one space, the rule the T7 audit checks. A transcript
+        with no segments keeps its text. The dry run previews the same rule.
 
         Parameters
         ----------
@@ -1316,7 +1362,7 @@ class BatchCorrectionService:
         dry_run : bool, optional
             If True, return preview dicts instead of mutating (default False).
         progress_callback : Callable[[int], None] or None, optional
-            Called with 1 after each transcript is processed.
+            Called with 1 per selected transcript, once its chunk is written.
 
         Returns
         -------
@@ -1324,7 +1370,9 @@ class BatchCorrectionService:
             When ``dry_run=True``: list of preview dicts with keys
             ``video_id``, ``language_code``, ``current_length``, ``new_length``.
         tuple[int, int]
-            When ``dry_run=False``: ``(total_transcripts_rebuilt, total_segments_processed)``.
+            When ``dry_run=False``: ``(transcripts_rebuilt, segments_processed)``,
+            counting selected transcripts with segments, whether or not their
+            text changed (the output kept from before Feature 120).
         """
         _start_time = time.monotonic()
         logger.info(
@@ -1334,71 +1382,41 @@ class BatchCorrectionService:
             dry_run,
         )
 
-        # Query transcripts with has_corrections = True
-        conditions: list[Any] = [VideoTranscriptDB.has_corrections.is_(True)]
-        if video_ids is not None:
-            conditions.append(VideoTranscriptDB.video_id.in_(video_ids))
-        if language is not None:
-            conditions.append(VideoTranscriptDB.language_code == language)
-
-        stmt = select(VideoTranscriptDB).where(and_(*conditions))
-        result = await session.execute(stmt)
-        transcripts = list(result.scalars().all())
+        selected = await self._segment_repo.transcripts_in_text_scope(
+            session, video_ids=video_ids, language=language
+        )
 
         previews: list[dict[str, Any]] = []
         total_rebuilt = 0
         total_segments = 0
-
-        for transcript in transcripts:
-            # Get segments ordered by start_time
-            seg_stmt = (
-                select(TranscriptSegmentDB)
-                .where(
-                    and_(
-                        TranscriptSegmentDB.video_id == transcript.video_id,
-                        TranscriptSegmentDB.language_code == transcript.language_code,
-                    )
-                )
-                .order_by(TranscriptSegmentDB.start_time)
-            )
-            seg_result = await session.execute(seg_stmt)
-            segments = list(seg_result.scalars().all())
-
-            # Check if any segment actually has a correction
-            corrected_segments = [s for s in segments if s.has_correction]
-            if not corrected_segments:
-                if progress_callback is not None:
-                    progress_callback(1)
-                continue
-
-            # Build new text from effective texts
-            effective_texts = []
-            for seg in segments:
-                effective = (
-                    seg.corrected_text if seg.has_correction else seg.text
-                ) or ""
-                effective_texts.append(effective)
-
-            new_text = " ".join(effective_texts)
-            current_text = transcript.transcript_text or ""
-
-            if dry_run:
-                previews.append(
-                    {
-                        "video_id": transcript.video_id,
-                        "language_code": transcript.language_code,
-                        "current_length": len(current_text),
-                        "new_length": len(new_text),
-                    }
-                )
-            else:
-                transcript.transcript_text = new_text
-                await session.flush()
+        for start in range(0, len(selected), MAX_KEYS_PER_CALL):
+            chunk = selected[start : start + MAX_KEYS_PER_CALL]
+            keys = [(video_id, language) for video_id, language, _len in chunk]
+            # The one full-text rule (T7): what the finalizer writes, read-only here.
+            rebuilt = await self._segment_repo.rebuilt_full_texts(session, keys)
+            for video_id, language, current_length in chunk:
+                key = (video_id, language)
+                if key not in rebuilt:  # a transcript with no segments keeps its text
+                    continue
+                new_text, segments = rebuilt[key]
                 total_rebuilt += 1
-                total_segments += len(segments)
-
+                total_segments += segments
+                if dry_run:
+                    previews.append(
+                        {
+                            "video_id": video_id,
+                            "language_code": language,
+                            "current_length": current_length,
+                            "new_length": len(new_text),
+                        }
+                    )
+            if not dry_run:
+                await self._segment_repo.finalize_transcripts(
+                    session, keys, fields=frozenset({MetadataField.TRANSCRIPT_TEXT})
+                )
             if progress_callback is not None:
-                progress_callback(1)
+                for _ in chunk:  # once per transcript, after its chunk is written
+                    progress_callback(1)
 
         _elapsed = time.monotonic() - _start_time
 
@@ -1417,6 +1435,99 @@ class BatchCorrectionService:
             _elapsed,
         )
         return total_rebuilt, total_segments
+
+    async def repair_metadata(
+        self,
+        session: AsyncSession,
+        *,
+        dry_run: bool = False,
+    ) -> MetadataRepairReport:
+        """Recompute drifted transcripts' derived metadata once (Feature 120 US5).
+
+        The plan is the T1-flag, T1-count and T7 audit checks' own keys
+        (``metadata_drift``), so the repair and the audit can't disagree. Each field
+        is written only where it differs from the segments (FR-017): the flag and
+        count for the T1 keys, and the full text for the T7 keys plus any transcript
+        whose flag the repair clears while its text is stale (flag true, no corrected
+        segment). That flag was the only thing keeping the text in T7's scope (Phase 5
+        review, finding 2b). The finalizer decides the text's scope from the stored
+        flag before it reassigns the flag, so one call per chunk handles both, and
+        locks the chunk's rows in key order (FR-006b).
+
+        It commits per chunk of ``REPAIR_CHUNK_SIZE`` keys. A failure rolls back that
+        chunk and stops: the report then counts what was committed (``completed=False``),
+        and a re-run finishes the rest, because the drift is recomputed (FR-021a).
+        ``last_corrected_at`` is never touched (FR-008). The report holds counts only.
+
+        Parameters
+        ----------
+        session : AsyncSession
+            The session; this method commits and rolls back itself.
+        dry_run : bool, optional
+            Plan only: report what a real run would write, and write nothing.
+
+        Returns
+        -------
+        MetadataRepairReport
+            The plan's counts (dry run), or the counts actually written.
+        """
+        drift = await self._segment_repo.metadata_drift(session)
+        text_keys = drift.full_text | (
+            await self._segment_repo.stale_texts_behind_a_clearing_flag(
+                session, drift.flag
+            )
+        )
+        examined = sorted(drift.union | text_keys)
+        if dry_run:
+            return MetadataRepairReport(
+                examined=len(examined),
+                flag=len(drift.flag),
+                count=len(drift.count),
+                full_text=len(text_keys),
+                dry_run=True,
+            )
+
+        written = dict.fromkeys(MetadataField, 0)
+        transcripts_written = 0
+        for start in range(0, len(examined), REPAIR_CHUNK_SIZE):
+            chunk = examined[start : start + REPAIR_CHUNK_SIZE]
+            try:
+                # One call locks the chunk's rows in key order (FR-006b). The finalizer
+                # decides the text's scope from the stored flag before it reassigns
+                # the flag, so a 2b text is rebuilt before its flag clears.
+                result = await self._segment_repo.finalize_transcripts(
+                    session, chunk, fields=ALL_METADATA_FIELDS
+                )
+                await session.commit()
+            except (SQLAlchemyError, RepositoryError) as exc:
+                await session.rollback()
+                # No traceback: a statement error carries its bound keys (FR-020b).
+                logger.warning(
+                    "repair_metadata: the chunk at offset %d failed (%s) and was "
+                    "rolled back",
+                    start,
+                    type(exc).__name__,
+                )
+                return MetadataRepairReport(
+                    examined=len(examined),
+                    flag=written[MetadataField.HAS_CORRECTIONS],
+                    count=written[MetadataField.CORRECTION_COUNT],
+                    full_text=written[MetadataField.TRANSCRIPT_TEXT],
+                    written=transcripts_written,
+                    dry_run=False,
+                    completed=False,
+                )
+            for metadata_field, keys in result.changed.items():
+                written[metadata_field] += len(keys)
+            transcripts_written += len(frozenset().union(*result.changed.values()))
+        return MetadataRepairReport(
+            examined=len(examined),
+            flag=written[MetadataField.HAS_CORRECTIONS],
+            count=written[MetadataField.CORRECTION_COUNT],
+            full_text=written[MetadataField.TRANSCRIPT_TEXT],
+            written=transcripts_written,
+            dry_run=False,
+        )
 
     async def export_corrections(
         self,
@@ -1837,6 +1948,7 @@ class BatchCorrectionService:
                     await self._correction_service.revert_correction(
                         session,
                         segment_id=segment.id,
+                        finalize=False,
                     )
                     reverted_ids_batch.add(segment.id)
                 except ValueError:
@@ -1848,6 +1960,7 @@ class BatchCorrectionService:
                     session,
                     corrected_matches,
                     _revert_one_batch,
+                    transcript_key=_segment_key,
                     batch_size=batch_size,
                     progress_callback=progress_callback,
                 )
@@ -2083,6 +2196,7 @@ class BatchCorrectionService:
                 await self._correction_service.revert_correction(
                     session,
                     segment_id=segment.id,
+                    finalize=False,
                 )
                 reverted_ids.add(segment.id)
             except ValueError:
@@ -2094,6 +2208,7 @@ class BatchCorrectionService:
                 session,
                 all_to_revert,
                 _revert_one,
+                transcript_key=_segment_key,
                 batch_size=batch_size,
                 progress_callback=progress_callback,
             )
@@ -2336,7 +2451,9 @@ class BatchCorrectionService:
                 )
             )
             for row in result.all():
-                eff = (row.corrected_text if row.has_correction else row.text) or ""
+                eff = segment_effective_text(
+                    row.text, row.corrected_text, row.has_correction
+                )
                 neighbor_map[(vid, lang, row.sequence_number)] = eff
 
         # Populate context_map
@@ -2596,12 +2713,12 @@ class BatchCorrectionService:
                     continue
 
                 # Get effective text
-                eff_a: str = (
-                    seg_a.corrected_text if seg_a.has_correction else seg_a.text
-                ) or ""
-                eff_b: str = (
-                    seg_b.corrected_text if seg_b.has_correction else seg_b.text
-                ) or ""
+                eff_a: str = segment_effective_text(
+                    seg_a.text, seg_a.corrected_text, seg_a.has_correction
+                )
+                eff_b: str = segment_effective_text(
+                    seg_b.text, seg_b.corrected_text, seg_b.has_correction
+                )
 
                 # Strip whitespace at boundary
                 eff_a_stripped = eff_a.rstrip()
@@ -2745,7 +2862,7 @@ class BatchCorrectionService:
         entity: NamedEntityDB | None = None,
         replacement: str = "",
         batch_id: uuid.UUID | None = None,
-    ) -> tuple[int, int, int, int]:
+    ) -> tuple[int, int, int, int, bool]:
         """
         Apply cross-segment corrections (T023-T025, T030).
 
@@ -2780,13 +2897,16 @@ class BatchCorrectionService:
 
         Returns
         -------
-        tuple[int, int, int, int]
-            ``(total_applied, total_skipped, total_failed, failed_batches)``
+        tuple[int, int, int, int, bool]
+            ``(total_applied, total_skipped, total_failed, failed_batches,
+            text_changed)``; the last says whether any transcript's full text
+            changed (Feature 120).
         """
         total_applied = 0
         total_skipped = 0
         total_failed = 0
         failed_batches = 0
+        text_changed = False
 
         # Process in batches (batch_size counts pairs)
         for offset in range(0, len(matches), batch_size):
@@ -2795,6 +2915,7 @@ class BatchCorrectionService:
                 chunk_applied = 0
                 chunk_skipped = 0
                 chunk_scopes: set[tuple[str, str]] = set()
+                chunk_keys: set[tuple[str, str]] = set()
 
                 for csm in chunk:
                     pair = csm.pair
@@ -2809,12 +2930,12 @@ class BatchCorrectionService:
                         f"{correction_note} " if correction_note else ""
                     ) + f"[cross-segment:partner={seg_a.id}]"
 
-                    previous_a = (
-                        seg_a.corrected_text if seg_a.has_correction else seg_a.text
-                    ) or ""
-                    previous_b = (
-                        seg_b.corrected_text if seg_b.has_correction else seg_b.text
-                    ) or ""
+                    previous_a = segment_effective_text(
+                        seg_a.text, seg_a.corrected_text, seg_a.has_correction
+                    )
+                    previous_b = segment_effective_text(
+                        seg_b.text, seg_b.corrected_text, seg_b.has_correction
+                    )
 
                     # Apply correction to segment A
                     a_applied = False
@@ -2831,6 +2952,7 @@ class BatchCorrectionService:
                                 correction_note=note_a,
                                 corrected_by_user_id=ACTOR_CLI_BATCH,
                                 batch_id=batch_id,
+                                finalize=False,
                             )
                         )
                         a_applied = True
@@ -2839,10 +2961,9 @@ class BatchCorrectionService:
                         pass
 
                     # Apply correction to segment B
-                    # FR-008: if correction empties seg B, use a single space
-                    # to preserve truthiness (Python "" is falsy, which breaks
-                    # the standard ``corrected_text or text`` pattern used in
-                    # downstream reads).
+                    # FR-008: if correction empties seg B, use a single space. The
+                    # shared rule reads it as the correction either way (Feature 120
+                    # FR-016); the space is kept so stored rows stay as they were.
                     b_corrected_text = csm.text_for_seg_b or " "
                     b_applied = False
                     correction_record_b = None
@@ -2858,6 +2979,7 @@ class BatchCorrectionService:
                                 correction_note=note_b,
                                 corrected_by_user_id=ACTOR_CLI_BATCH,
                                 batch_id=batch_id,
+                                finalize=False,
                             )
                         )
                         b_applied = True
@@ -2927,6 +3049,13 @@ class BatchCorrectionService:
                         chunk_applied += (1 if a_applied else 0) + (
                             1 if b_applied else 0
                         )
+                        # Both segments' transcripts: a pair can't cross languages,
+                        # but finalizing each corrected side's key keeps that a fact,
+                        # not an assumption.
+                        if a_applied:
+                            chunk_keys.add((seg_a.video_id, seg_a.language_code))
+                        if b_applied:
+                            chunk_keys.add((seg_b.video_id, seg_b.language_code))
                         if entity is not None:
                             chunk_scopes.add((seg_a.video_id, seg_a.language_code))
                     else:
@@ -2943,7 +3072,15 @@ class BatchCorrectionService:
                         language_code=scope_language,
                         reason="correction",
                     )
+                # Scopes first, then the transcripts (FR-006b), then commit.
+                finalized = await self._segment_repo.finalize_transcripts(
+                    session, chunk_keys, corrected_at=datetime.now(tz=UTC)
+                )
                 await session.commit()
+                # Only once the commit stands does the change count.
+                text_changed = text_changed or bool(
+                    finalized.keys_changed(MetadataField.TRANSCRIPT_TEXT)
+                )
                 total_applied += chunk_applied
                 total_skipped += chunk_skipped
 
@@ -2970,7 +3107,7 @@ class BatchCorrectionService:
             if progress_callback is not None:
                 progress_callback(len(chunk))
 
-        return total_applied, total_skipped, total_failed, failed_batches
+        return total_applied, total_skipped, total_failed, failed_batches, text_changed
 
     async def _process_in_batches(
         self,
@@ -2978,6 +3115,7 @@ class BatchCorrectionService:
         items: Sequence[T],
         process_fn: Callable[[AsyncSession, T], Awaitable[str]],
         *,
+        transcript_key: Callable[[T], tuple[str, str]],
         batch_size: int = 100,
         progress_callback: Callable[[int], None] | None = None,
     ) -> tuple[int, int, int, int]:
@@ -3003,7 +3141,13 @@ class BatchCorrectionService:
             Items to process.
         process_fn : Callable[[AsyncSession, T], Awaitable[str]]
             Async callable invoked once per item.  Must return ``"applied"``
-            or ``"skipped"``.
+            or ``"skipped"``. It must call the correction service with
+            ``finalize=False``: this loop finalizes the chunk.
+        transcript_key : Callable[[T], tuple[str, str]]
+            The ``(video_id, language_code)`` of an item's transcript. Every
+            applied item's transcript is finalized just before the chunk commits
+            (Feature 120 FR-006, FR-006b), so no commit leaves a transcript's
+            derived metadata behind its segments.
         batch_size : int, optional
             Number of items per transaction chunk (default 100).
         progress_callback : Callable[[int], None] or None, optional
@@ -3025,13 +3169,28 @@ class BatchCorrectionService:
             try:
                 chunk_applied = 0
                 chunk_skipped = 0
+                chunk_keys: set[tuple[str, str]] = set()
                 for item in chunk:
                     status = await process_fn(session, item)
                     if status == "skipped":
                         chunk_skipped += 1
                     else:
                         chunk_applied += 1
+                        chunk_keys.add(transcript_key(item))
 
+                # Per-item scope marking happens inside the correction service (the
+                # mention rebase), so this transaction already took the scopes; the
+                # transcripts come after them (FR-006b). A --batch-size above the
+                # finalizer's key cap is taken in sorted slices, so the transaction
+                # still locks its transcripts in one key order.
+                ordered_keys = sorted(chunk_keys)
+                corrected_at = datetime.now(tz=UTC)
+                for start in range(0, len(ordered_keys), MAX_KEYS_PER_CALL):
+                    await self._segment_repo.finalize_transcripts(
+                        session,
+                        ordered_keys[start : start + MAX_KEYS_PER_CALL],
+                        corrected_at=corrected_at,
+                    )
                 await session.commit()
                 total_applied += chunk_applied
                 total_skipped += chunk_skipped

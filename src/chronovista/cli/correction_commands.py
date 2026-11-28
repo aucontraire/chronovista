@@ -28,11 +28,13 @@ from rich.progress import (
     TextColumn,
 )
 from rich.table import Table
+from sqlalchemy.exc import SQLAlchemyError
 
 from chronovista.config.database import db_manager
 from chronovista.db.models import NamedEntity as NamedEntityDB
 from chronovista.models.batch_correction_models import BatchCorrectionResult
 from chronovista.models.enums import CorrectionType
+from chronovista.models.video_transcript import MetadataRepairReport
 from chronovista.repositories.entity_mention_repository import (
     EntityMentionRepository,
 )
@@ -539,33 +541,14 @@ def find_replace(
 
             # ---- T028: Empty segment warning after cross-segment correction ----
             if cross_segment and result.total_applied > 0:
-                from sqlalchemy import or_
-                from sqlalchemy import select as sa_select
-
-                from chronovista.db.models import (
-                    TranscriptSegment as TranscriptSegmentDB,
-                )
-
-                empty_stmt = sa_select(
-                    TranscriptSegmentDB.id, TranscriptSegmentDB.video_id
-                ).where(
-                    TranscriptSegmentDB.has_correction.is_(True),
-                    or_(
-                        TranscriptSegmentDB.corrected_text.is_(None),
-                        TranscriptSegmentDB.corrected_text == "",
-                        TranscriptSegmentDB.corrected_text == " ",
-                    ),
-                )
-                if video_id:
-                    empty_stmt = empty_stmt.where(
-                        TranscriptSegmentDB.video_id.in_(video_id)
+                empty_segments = (
+                    await TranscriptSegmentRepository().blank_corrected_segments(
+                        session, video_ids=video_id
                     )
-
-                empty_result = await session.execute(empty_stmt)
-                empty_segments = list(empty_result.all())
+                )
 
                 if empty_segments:
-                    seg_ids = [str(row.id) for row in empty_segments]
+                    seg_ids = [str(seg_id) for seg_id in empty_segments]
                     ids_display = ", ".join(seg_ids[:10])
                     suffix = "..." if len(seg_ids) > 10 else ""
                     console.print(
@@ -681,6 +664,69 @@ def rebuild_text(
             )
 
     asyncio.run(_run())
+
+
+# ---------------------------------------------------------------------------
+# repair-metadata command  (Feature 120 T051)
+# ---------------------------------------------------------------------------
+
+
+@correction_app.command("repair-metadata")
+def repair_metadata(
+    dry_run: bool = typer.Option(
+        False, "--dry-run", help="Report what would be repaired; write nothing"
+    ),
+) -> None:
+    """Recompute drifted transcripts' correction flags, counts and full texts.
+
+    Repairs what ``audit-invariants`` reports for T1 and T7, from the segments, plus
+    the full text of any transcript whose stale flag it clears. Touches nothing else
+    and prints counts only.
+    """
+    service = _create_batch_correction_service()
+
+    async def _run() -> MetadataRepairReport:
+        # A dry run's session is read-only, so it can never write.
+        async with db_manager.session(echo=False, read_only=dry_run) as session:
+            return await service.repair_metadata(session, dry_run=dry_run)
+
+    try:
+        report = asyncio.run(_run())
+    except SQLAlchemyError as exc:
+        # Planning failed before any write. No traceback: a statement error carries
+        # its bound keys, which are library identifiers (FR-020b).
+        console.print(
+            f"[red]The repair could not start ({type(exc).__name__}).[/red] "
+            "Nothing was written."
+        )
+        raise typer.Exit(code=1) from None
+    if report.examined == 0:
+        console.print("Nothing to repair.")
+        return
+
+    title = "Transcript metadata repair"
+    if report.dry_run:
+        title += " (dry run — nothing written)"
+    console.print(
+        Panel(
+            f"Transcripts examined: {report.examined:,}\n"
+            f"Correction flags fixed: {report.flag:,}\n"
+            f"Correction counts fixed: {report.count:,}\n"
+            f"Full texts rebuilt: {report.full_text:,}",
+            title=title,
+        )
+    )
+    if not report.completed:
+        console.print(
+            f"[red]The repair stopped on an error.[/red] Transcripts written before "
+            f"it: {report.written:,} (committed; the counts above are theirs). Run "
+            "the command again to finish."
+        )
+        raise typer.Exit(code=1)
+    if not report.dry_run:
+        console.print(
+            "Run `chronovista audit-invariants --compare <baseline>` to confirm."
+        )
 
 
 # ---------------------------------------------------------------------------

@@ -1236,3 +1236,332 @@ class TestSegmentEnrichment:
         assert (
             target_seg["has_correction"] is False
         ), "After revert-to-original, has_correction must be False"
+
+
+# ---------------------------------------------------------------------------
+# Feature 120: region-coded transcripts, and requests that name the wrong transcript
+# ---------------------------------------------------------------------------
+
+_REGION_VIDEO_ID = "crtestvid02"  # 11 chars: the video endpoints validate it
+_REGION_LANGUAGE = "es-MX"  # stored with the region in capitals
+
+
+@pytest.fixture
+async def seed_region_data(
+    integration_session_factory: async_sessionmaker[AsyncSession],
+    seed_test_data: dict[str, Any],
+) -> AsyncGenerator[dict[str, Any], None]:
+    """A second video with an ``es-MX`` transcript and one segment.
+
+    Depends on ``seed_test_data`` for the channel, and for an ``en`` segment of another
+    video, which the mismatch tests name.
+    """
+    async with integration_session_factory() as session:
+        session.add(
+            VideoDB(
+                video_id=_REGION_VIDEO_ID,
+                channel_id=_CHANNEL_ID,
+                title="Region-coded correction test video",
+                upload_date=datetime(2024, 1, 1, tzinfo=UTC),
+                duration=300,
+            )
+        )
+        session.add(
+            VideoTranscriptDB(
+                video_id=_REGION_VIDEO_ID,
+                language_code=_REGION_LANGUAGE,
+                transcript_text="la palabra mal",
+                transcript_type="MANUAL",
+                download_reason="USER_REQUEST",
+                is_cc=False,
+                is_auto_synced=False,
+                track_kind="standard",
+            )
+        )
+        await session.commit()
+        segment = TranscriptSegmentDB(
+            video_id=_REGION_VIDEO_ID,
+            language_code=_REGION_LANGUAGE,
+            text="la palabra mal",
+            start_time=0.0,
+            duration=2.5,
+            end_time=2.5,
+            sequence_number=0,
+            has_correction=False,
+        )
+        session.add(segment)
+        await session.commit()
+
+        yield {**seed_test_data, "region_segment_id": segment.id}
+
+        for model in (TranscriptCorrectionDB, TranscriptSegmentDB, VideoTranscriptDB):
+            await session.execute(
+                delete(model).where(model.video_id == _REGION_VIDEO_ID)
+            )
+        await session.execute(
+            delete(VideoDB).where(VideoDB.video_id == _REGION_VIDEO_ID)
+        )
+        await session.commit()
+
+
+async def _corrections_for(
+    factory: async_sessionmaker[AsyncSession], video_id: str
+) -> list[TranscriptCorrectionDB]:
+    async with factory() as session:
+        result = await session.execute(
+            select(TranscriptCorrectionDB).where(
+                TranscriptCorrectionDB.video_id == video_id
+            )
+        )
+        return list(result.scalars().all())
+
+
+class TestCorrectionEndpointsLanguage:
+    """Feature 120 FR-001 / FR-003a, US1 scenarios 4 and 5.
+
+    Mutation: write the request's ``language_code`` into the correction record (as
+    before Feature 120); the first test then finds ``es-mx`` stored and goes red.
+    Mutation: drop the segment-membership check; the mismatch tests then write a
+    correction and go red.
+    """
+
+    async def test_a_differently_cased_language_is_accepted_and_stored_as_the_segments(
+        self,
+        async_client: AsyncClient,
+        seed_region_data: dict[str, Any],
+        integration_session_factory: async_sessionmaker[AsyncSession],
+    ) -> None:
+        with patch("chronovista.api.deps.youtube_oauth") as mock_oauth:
+            mock_oauth.is_authenticated.return_value = True
+            response = await async_client.post(
+                _corrections_url(
+                    _REGION_VIDEO_ID, seed_region_data["region_segment_id"]
+                ),
+                params={"language_code": "es-mx"},
+                json={
+                    "corrected_text": "la palabra bien",
+                    "correction_type": "spelling",
+                },
+            )
+
+        assert response.status_code == 201, response.text
+        [record] = await _corrections_for(integration_session_factory, _REGION_VIDEO_ID)
+        assert record.language_code == _REGION_LANGUAGE
+
+    @pytest.mark.parametrize(
+        ("path_video", "language"),
+        [(_REGION_VIDEO_ID, "fr"), (_VIDEO_ID, _REGION_LANGUAGE)],
+        ids=["other-language", "other-video"],
+    )
+    async def test_a_correction_naming_another_transcript_is_refused(
+        self,
+        async_client: AsyncClient,
+        seed_region_data: dict[str, Any],
+        integration_session_factory: async_sessionmaker[AsyncSession],
+        path_video: str,
+        language: str,
+    ) -> None:
+        with patch("chronovista.api.deps.youtube_oauth") as mock_oauth:
+            mock_oauth.is_authenticated.return_value = True
+            response = await async_client.post(
+                _corrections_url(path_video, seed_region_data["region_segment_id"]),
+                params={"language_code": language},
+                json={
+                    "corrected_text": "la palabra bien",
+                    "correction_type": "spelling",
+                },
+            )
+
+        assert response.status_code == 422, response.text
+        assert response.json()["code"] == "SEGMENT_TRANSCRIPT_MISMATCH"
+        assert (
+            await _corrections_for(integration_session_factory, _REGION_VIDEO_ID) == []
+        )
+
+    async def test_a_revert_naming_another_language_is_refused(
+        self,
+        async_client: AsyncClient,
+        seed_region_data: dict[str, Any],
+        integration_session_factory: async_sessionmaker[AsyncSession],
+    ) -> None:
+        segment_id = seed_region_data["region_segment_id"]
+        with patch("chronovista.api.deps.youtube_oauth") as mock_oauth:
+            mock_oauth.is_authenticated.return_value = True
+            applied = await async_client.post(
+                _corrections_url(_REGION_VIDEO_ID, segment_id),
+                params={"language_code": _REGION_LANGUAGE},
+                json={
+                    "corrected_text": "la palabra bien",
+                    "correction_type": "spelling",
+                },
+            )
+            assert applied.status_code == 201, applied.text
+            response = await async_client.post(
+                _revert_url(_REGION_VIDEO_ID, segment_id),
+                params={"language_code": "fr"},
+            )
+
+        assert response.status_code == 422, response.text
+        assert response.json()["code"] == "SEGMENT_TRANSCRIPT_MISMATCH"
+        records = await _corrections_for(integration_session_factory, _REGION_VIDEO_ID)
+        assert [r.correction_type for r in records] != [] and all(
+            r.correction_type != "revert" for r in records
+        )
+
+
+class TestMissingTranscript:
+    """FR-003: the endpoint answers 404 "Transcript" when the segment's transcript is
+    missing, which the foreign key makes unreachable in real data, so the lookup is
+    forced to miss. Mutation: map the error by message instead of by type; it then
+    falls through to a 500 and this goes red."""
+
+    async def test_it_answers_404(
+        self,
+        async_client: AsyncClient,
+        seed_test_data: dict[str, Any],
+    ) -> None:
+        real_get = AsyncSession.get
+
+        async def get(
+            self: AsyncSession, entity: object, *args: object, **kwargs: object
+        ) -> object:
+            # Only the transcript row goes missing (the FK makes it unreachable).
+            if entity is VideoTranscriptDB:
+                return None
+            return await real_get(self, entity, *args, **kwargs)
+
+        with (
+            patch("chronovista.api.deps.youtube_oauth") as mock_oauth,
+            patch.object(AsyncSession, "get", get),
+        ):
+            mock_oauth.is_authenticated.return_value = True
+            response = await async_client.post(
+                _corrections_url(
+                    seed_test_data["video_id"], seed_test_data["segment_id"]
+                ),
+                params={"language_code": seed_test_data["language_code"]},
+                json={
+                    "corrected_text": "the quick brown fox",
+                    "correction_type": "spelling",
+                },
+            )
+
+        assert response.status_code == 404, response.text
+        assert response.json()["code"] == "NOT_FOUND"
+
+
+class TestCorrectionHistoryLanguage:
+    """FR-001: the history endpoint's items and its total agree for a differently
+    cased code. Mutation: leave ``count_by_segment`` exact; the total is then 0
+    beside one item and this goes red.
+
+    Also FR-003a's order: a revert naming another language is refused as a mismatch
+    even when the segment has no correction, so the caller learns nothing of its state.
+    """
+
+    async def test_items_and_total_agree(
+        self,
+        async_client: AsyncClient,
+        seed_region_data: dict[str, Any],
+    ) -> None:
+        segment_id = seed_region_data["region_segment_id"]
+        with patch("chronovista.api.deps.youtube_oauth") as mock_oauth:
+            mock_oauth.is_authenticated.return_value = True
+            applied = await async_client.post(
+                _corrections_url(_REGION_VIDEO_ID, segment_id),
+                params={"language_code": "es-MX"},
+                json={
+                    "corrected_text": "la palabra bien",
+                    "correction_type": "spelling",
+                },
+            )
+            assert applied.status_code == 201, applied.text
+            history = await async_client.get(
+                _corrections_url(_REGION_VIDEO_ID, segment_id),
+                params={"language_code": "es-mx"},
+            )
+
+        assert history.status_code == 200, history.text
+        body = history.json()
+        assert len(body["data"]) == 1
+        assert body["pagination"]["total"] == 1
+
+    async def test_a_mismatched_revert_of_an_uncorrected_segment_is_a_mismatch(
+        self,
+        async_client: AsyncClient,
+        seed_region_data: dict[str, Any],
+    ) -> None:
+        with patch("chronovista.api.deps.youtube_oauth") as mock_oauth:
+            mock_oauth.is_authenticated.return_value = True
+            response = await async_client.post(
+                _revert_url(_REGION_VIDEO_ID, seed_region_data["region_segment_id"]),
+                params={"language_code": "fr"},
+            )
+
+        assert response.status_code == 422, response.text
+        assert response.json()["code"] == "SEGMENT_TRANSCRIPT_MISMATCH"
+
+
+class TestConsumersAfterCorrection:
+    """Spec "Cross-Feature Data Contracts" (constitution requirement 3): after a
+    correction and after a revert to the original, every consumer of the derived data
+    reads the segments' truth through the real API.
+
+    Mutation: skip the finalize call in ``apply_correction``; ``full_text`` then keeps
+    the download-time text and this goes red.
+    """
+
+    async def test_transcript_video_and_segments_agree(
+        self, async_client: AsyncClient, seed_region_data: dict[str, Any]
+    ) -> None:
+        segment_id = seed_region_data["region_segment_id"]
+
+        async def read() -> tuple[str, bool, list[str]]:
+            transcript = await async_client.get(
+                f"/api/v1/videos/{_REGION_VIDEO_ID}/transcript",
+                params={"language": "es-mx"},
+            )
+            video = await async_client.get(f"/api/v1/videos/{_REGION_VIDEO_ID}")
+            segments = await async_client.get(
+                f"/api/v1/videos/{_REGION_VIDEO_ID}/transcript/segments",
+                params={"language": "es-mx"},
+            )
+            for r in (transcript, video, segments):
+                assert r.status_code == 200, r.text
+            return (
+                transcript.json()["data"]["full_text"],
+                video.json()["data"]["transcript_summary"]["has_corrections"],
+                [s["text"] for s in segments.json()["data"]],
+            )
+
+        with patch("chronovista.api.deps.youtube_oauth") as mock_oauth:
+            mock_oauth.is_authenticated.return_value = True
+            applied = await async_client.post(
+                _corrections_url(_REGION_VIDEO_ID, segment_id),
+                params={"language_code": _REGION_LANGUAGE},
+                json={
+                    "corrected_text": "la palabra bien",
+                    "correction_type": "spelling",
+                },
+            )
+            assert applied.status_code == 201, applied.text
+            assert await read() == ("la palabra bien", True, ["la palabra bien"])
+
+            reverted = await async_client.post(
+                _revert_url(_REGION_VIDEO_ID, segment_id),
+                params={"language_code": _REGION_LANGUAGE},
+            )
+            assert reverted.status_code == 200, reverted.text
+            assert await read() == ("la palabra mal", False, ["la palabra mal"])
+
+            batch = await async_client.post(
+                "/api/v1/corrections/batch/apply",
+                json={
+                    "pattern": "mal",
+                    "replacement": "bueno",
+                    "segment_ids": [segment_id],
+                    "correction_type": "spelling",
+                },
+            )
+            assert batch.status_code == 200, batch.text
+            assert await read() == ("la palabra bueno", True, ["la palabra bueno"])

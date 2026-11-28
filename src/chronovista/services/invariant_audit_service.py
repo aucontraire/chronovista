@@ -35,6 +35,9 @@ from chronovista.repositories.entity_mention_repository import EntityMentionRepo
 from chronovista.repositories.transcript_segment_repository import (
     TranscriptSegmentRepository,
 )
+from chronovista.repositories.video_transcript_repository import (
+    VideoTranscriptRepository,
+)
 from chronovista.services.mention_repair_service import MentionRepairService
 
 logger = logging.getLogger(__name__)
@@ -390,6 +393,7 @@ def exit_code(
 _segments = TranscriptSegmentRepository()
 _tags = CanonicalTagRepository()
 _mentions = EntityMentionRepository()
+_transcripts = VideoTranscriptRepository()
 
 
 async def _t1_flag(session: AsyncSession) -> dict[str, set[str]]:
@@ -398,6 +402,10 @@ async def _t1_flag(session: AsyncSession) -> dict[str, set[str]]:
 
 async def _t1_count(session: AsyncSession) -> dict[str, set[str]]:
     return {"T1-correction-count": await _segments.correction_count_mismatches(session)}
+
+
+async def _t2(session: AsyncSession) -> dict[str, set[str]]:
+    return {"T2-case-duplicate-codes": await _transcripts.case_duplicate_codes(session)}
 
 
 async def _t7(session: AsyncSession) -> dict[str, set[str]]:
@@ -462,6 +470,12 @@ REGISTRY: tuple[InvariantCheck, ...] = validate_registry(
             "T1-correction-count",
             "A transcript's correction count equals its currently corrected segments.",
             _t1_count,
+            "library_identifier",
+        ),
+        _check(
+            "T2-case-duplicate-codes",
+            "No video has two transcripts whose language codes differ only in case.",
+            _t2,
             "library_identifier",
         ),
         _check(

@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Any
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_validator
 
+from chronovista.db.transcript_rules import segment_effective_text
 from chronovista.models.youtube_types import VideoId
 
 if TYPE_CHECKING:
@@ -177,9 +178,9 @@ class TranscriptSegment(TranscriptSegmentBase):
             The corrected_text if has_correction is True and corrected_text
             is not None, otherwise the original text.
         """
-        if self.has_correction and self.corrected_text is not None:
-            return self.corrected_text
-        return self.text
+        return segment_effective_text(
+            self.text, self.corrected_text, self.has_correction
+        )
 
     model_config = ConfigDict(
         from_attributes=True,

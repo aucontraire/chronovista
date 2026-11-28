@@ -32,6 +32,7 @@ from chronovista.db.models import (
 from chronovista.db.models import (
     TranscriptSegment as TranscriptSegmentDB,
 )
+from chronovista.db.transcript_rules import segment_effective_text
 from chronovista.repositories.entity_mention_repository import (
     EntityMentionRepository,
 )
@@ -290,10 +291,8 @@ class PhoneticMatcher:
         # 6. Extract N-grams and score
         matches: list[PhoneticMatch] = []
         for segment in segments:
-            effective_text: str = (
-                segment.corrected_text
-                if segment.has_correction and segment.corrected_text
-                else segment.text
+            effective_text = segment_effective_text(
+                segment.text, segment.corrected_text, segment.has_correction
             )
             ngrams = _extract_ngrams(effective_text, min_n=1, max_n=3)
 

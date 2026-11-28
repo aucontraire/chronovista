@@ -21,6 +21,12 @@ from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import pytest
 
+from chronovista.models.video_transcript import (
+    FinalizeResult,
+    MetadataField,
+    TranscriptMetadataDrift,
+)
+
 # ---------------------------------------------------------------------------
 # CRITICAL: Module-level asyncio marker ensures async tests run properly
 # with coverage tools, avoiding silent test-skipping (see CLAUDE.md).
@@ -63,10 +69,29 @@ def mock_correction_repo() -> AsyncMock:
     return AsyncMock()
 
 
+class _Savepoint:
+    """A no-op stand-in for ``AsyncSession.begin_nested()``'s context manager."""
+
+    async def __aenter__(self) -> _Savepoint:
+        return self
+
+    async def __aexit__(self, *exc: object) -> bool:
+        return False
+
+
+def _key(item: Any) -> tuple[str, str]:
+    """A transcript key for the chunk loop's test items."""
+    return ("dQw4w9WgXcQ", "en")
+
+
 @pytest.fixture
 def mock_session() -> AsyncMock:
     """Provide a mock AsyncSession with commit and rollback stubs."""
-    return AsyncMock()
+    session = AsyncMock()
+    # ``async with session.begin_nested():`` (Feature 120: a savepoint per item in
+    # apply_to_segments) needs a real async context manager, not a coroutine.
+    session.begin_nested = MagicMock(return_value=_Savepoint())
+    return session
 
 
 @pytest.fixture
@@ -154,7 +179,7 @@ class TestProcessInBatches:
             return "applied"
 
         applied, skipped, failed, failed_batches = await service._process_in_batches(
-            mock_session, items, process_fn, batch_size=10
+            mock_session, items, process_fn, transcript_key=_key, batch_size=10
         )
 
         assert applied == 3
@@ -177,7 +202,7 @@ class TestProcessInBatches:
             return "applied"
 
         await service._process_in_batches(
-            mock_session, items, process_fn, batch_size=10
+            mock_session, items, process_fn, transcript_key=_key, batch_size=10
         )
 
         mock_session.commit.assert_called_once()
@@ -198,7 +223,7 @@ class TestProcessInBatches:
             return "skipped" if item == "skip" else "applied"
 
         applied, skipped, failed, failed_batches = await service._process_in_batches(
-            mock_session, items, process_fn, batch_size=10
+            mock_session, items, process_fn, transcript_key=_key, batch_size=10
         )
 
         assert applied == 2
@@ -220,7 +245,7 @@ class TestProcessInBatches:
             return "applied"
 
         applied, skipped, failed, failed_batches = await service._process_in_batches(
-            mock_session, [], process_fn, batch_size=10
+            mock_session, [], process_fn, transcript_key=_key, batch_size=10
         )
 
         assert applied == 0
@@ -245,7 +270,7 @@ class TestProcessInBatches:
             return "applied"
 
         applied, skipped, failed, failed_batches = await service._process_in_batches(
-            mock_session, items, process_fn, batch_size=2
+            mock_session, items, process_fn, transcript_key=_key, batch_size=2
         )
 
         assert applied == 5
@@ -276,7 +301,7 @@ class TestProcessInBatches:
 
         items = list(range(4))
         applied, skipped, failed, failed_batches = await service._process_in_batches(
-            mock_session, items, process_fn, batch_size=2
+            mock_session, items, process_fn, transcript_key=_key, batch_size=2
         )
 
         assert failed_batches == 1
@@ -298,7 +323,7 @@ class TestProcessInBatches:
 
         items = ["x"]
         await service._process_in_batches(
-            mock_session, items, process_fn, batch_size=10
+            mock_session, items, process_fn, transcript_key=_key, batch_size=10
         )
 
         mock_session.rollback.assert_called_once()
@@ -319,7 +344,7 @@ class TestProcessInBatches:
 
         items = ["x"]
         await service._process_in_batches(
-            mock_session, items, process_fn, batch_size=10
+            mock_session, items, process_fn, transcript_key=_key, batch_size=10
         )
 
         mock_session.commit.assert_called_once()
@@ -344,6 +369,7 @@ class TestProcessInBatches:
             mock_session,
             items,
             process_fn,
+            transcript_key=_key,
             batch_size=2,
             progress_callback=callback,
         )
@@ -371,6 +397,7 @@ class TestProcessInBatches:
             mock_session,
             items,
             process_fn,
+            transcript_key=_key,
             batch_size=10,
             progress_callback=callback,
         )
@@ -391,7 +418,7 @@ class TestProcessInBatches:
 
         items = ["a"]
         applied, skipped, failed, failed_batches = await service._process_in_batches(
-            mock_session, items, process_fn, batch_size=10
+            mock_session, items, process_fn, transcript_key=_key, batch_size=10
         )
 
         assert applied == 1
@@ -418,7 +445,7 @@ class TestProcessInBatches:
 
         items = ["fail1", "ok", "fail2"]
         applied, skipped, failed, failed_batches = await service._process_in_batches(
-            mock_session, items, process_fn, batch_size=1
+            mock_session, items, process_fn, transcript_key=_key, batch_size=1
         )
 
         assert applied == 1
@@ -1096,263 +1123,105 @@ def _make_correction_db(
 
 
 class TestRebuildText:
-    """Tests for BatchCorrectionService.rebuild_text()."""
+    """Tests for BatchCorrectionService.rebuild_text() (Feature 120).
+
+    The transcripts are selected in SQL (a corrected segment, or a stored flag); the
+    text comes from the repository's one full-text rule (``rebuilt_full_texts``) and
+    is written by ``finalize_transcripts``. Their values are covered against a real
+    database (``test_transcript_rules.py``, ``test_batch_corrections.py``); here the
+    service's orchestration is.
+    """
+
+    @staticmethod
+    def _transcripts(segment_repo: AsyncMock, *transcripts: Any) -> None:
+        """The selection returns ``(video_id, language_code, current length)``."""
+        segment_repo.transcripts_in_text_scope = AsyncMock(
+            return_value=[
+                (t.video_id, t.language_code, len(t.transcript_text or ""))
+                for t in transcripts
+            ]
+        )
 
     async def test_dry_run_returns_preview_dicts(
-        self,
-        service: Any,
-        mock_session: AsyncMock,
+        self, service: Any, mock_session: AsyncMock, mock_segment_repo: AsyncMock
     ) -> None:
-        """Dry-run returns a list of preview dicts."""
-        transcript = _make_transcript(
-            video_id="v1", language_code="en", transcript_text="old text"
+        """Dry-run previews the rule's text and writes nothing."""
+        self._transcripts(
+            mock_segment_repo,
+            _make_transcript(video_id="v1", language_code="en", transcript_text="old"),
         )
-
-        seg1 = _make_segment(
-            video_id="v1",
-            segment_id=1,
-            text="hello",
-            start_time=0.0,
-            has_correction=True,
-            corrected_text="HELLO",
-        )
-        seg2 = _make_segment(
-            video_id="v1",
-            segment_id=2,
-            text="world",
-            start_time=1.0,
-        )
-
-        # Mock the session.execute for transcript query
-        transcript_result = MagicMock()
-        transcript_result.scalars.return_value.all.return_value = [transcript]
-
-        segment_result = MagicMock()
-        segment_result.scalars.return_value.all.return_value = [seg1, seg2]
-
-        mock_session.execute.side_effect = [transcript_result, segment_result]
+        mock_segment_repo.rebuilt_full_texts.return_value = {
+            ("v1", "en"): ("HELLO world", 2)
+        }
 
         result = await service.rebuild_text(mock_session, dry_run=True)
 
-        assert isinstance(result, list)
-        assert len(result) == 1
-        assert result[0]["video_id"] == "v1"
-        assert result[0]["language_code"] == "en"
-        assert result[0]["current_length"] == len("old text")
-        assert result[0]["new_length"] == len("HELLO\nworld")
+        assert result == [
+            {
+                "video_id": "v1",
+                "language_code": "en",
+                "current_length": len("old"),
+                "new_length": len("HELLO world"),
+            }
+        ]
+        mock_segment_repo.finalize_transcripts.assert_not_awaited()
 
-    async def test_live_mode_returns_tuple(
-        self,
-        service: Any,
-        mock_session: AsyncMock,
+    async def test_live_mode_finalizes_the_text_only(
+        self, service: Any, mock_session: AsyncMock, mock_segment_repo: AsyncMock
     ) -> None:
-        """Live mode returns (total_rebuilt, total_segments)."""
-        transcript = _make_transcript(video_id="v1")
-
-        seg1 = _make_segment(
-            video_id="v1",
-            segment_id=1,
-            text="hello",
-            start_time=0.0,
-            has_correction=True,
-            corrected_text="HELLO",
-        )
-        seg2 = _make_segment(
-            video_id="v1",
-            segment_id=2,
-            text="world",
-            start_time=1.0,
-        )
-
-        transcript_result = MagicMock()
-        transcript_result.scalars.return_value.all.return_value = [transcript]
-
-        segment_result = MagicMock()
-        segment_result.scalars.return_value.all.return_value = [seg1, seg2]
-
-        mock_session.execute.side_effect = [transcript_result, segment_result]
+        """Live mode writes through the finalizer, text field only (FR-020a), and
+        returns ``(transcripts rebuilt, segments processed)``."""
+        self._transcripts(mock_segment_repo, _make_transcript(video_id="v1"))
+        mock_segment_repo.rebuilt_full_texts.return_value = {
+            ("v1", "en"): ("HELLO world", 2)
+        }
 
         result = await service.rebuild_text(mock_session, dry_run=False)
 
-        assert isinstance(result, tuple)
         assert result == (1, 2)
+        call_ = mock_segment_repo.finalize_transcripts.await_args
+        assert list(call_.args[1]) == [("v1", "en")]
+        assert call_.kwargs["fields"] == frozenset({MetadataField.TRANSCRIPT_TEXT})
 
-    async def test_live_mode_updates_transcript_text(
-        self,
-        service: Any,
-        mock_session: AsyncMock,
+    async def test_a_transcript_with_no_segments_is_not_counted(
+        self, service: Any, mock_session: AsyncMock, mock_segment_repo: AsyncMock
     ) -> None:
-        """Live mode sets transcript_text to concatenated effective texts."""
-        transcript = _make_transcript(video_id="v1", transcript_text="old")
+        """FR-012: a selected transcript with no segments keeps its text."""
+        self._transcripts(mock_segment_repo, _make_transcript(video_id="v1"))
+        mock_segment_repo.rebuilt_full_texts.return_value = {}
 
-        seg1 = _make_segment(
-            video_id="v1",
-            segment_id=1,
-            text="hello",
-            start_time=0.0,
-            has_correction=True,
-            corrected_text="HELLO",
-        )
-        seg2 = _make_segment(
-            video_id="v1",
-            segment_id=2,
-            text="world",
-            start_time=1.0,
-        )
+        assert await service.rebuild_text(mock_session, dry_run=False) == (0, 0)
 
-        transcript_result = MagicMock()
-        transcript_result.scalars.return_value.all.return_value = [transcript]
-
-        segment_result = MagicMock()
-        segment_result.scalars.return_value.all.return_value = [seg1, seg2]
-
-        mock_session.execute.side_effect = [transcript_result, segment_result]
-
-        await service.rebuild_text(mock_session, dry_run=False)
-
-        assert transcript.transcript_text == "HELLO world"
-
-    async def test_skips_transcript_with_no_corrected_segments(
-        self,
-        service: Any,
-        mock_session: AsyncMock,
+    async def test_empty_selection(
+        self, service: Any, mock_session: AsyncMock, mock_segment_repo: AsyncMock
     ) -> None:
-        """Transcripts where no segment has_correction are skipped."""
-        transcript = _make_transcript(video_id="v1")
+        self._transcripts(mock_session)
+        mock_segment_repo.rebuilt_full_texts.return_value = {}
 
-        seg1 = _make_segment(
-            video_id="v1",
-            segment_id=1,
-            text="hello",
-            start_time=0.0,
-        )
-
-        transcript_result = MagicMock()
-        transcript_result.scalars.return_value.all.return_value = [transcript]
-
-        segment_result = MagicMock()
-        segment_result.scalars.return_value.all.return_value = [seg1]
-
-        mock_session.execute.side_effect = [transcript_result, segment_result]
-
-        result = await service.rebuild_text(mock_session, dry_run=False)
-
-        assert result == (0, 0)
-
-    async def test_empty_transcripts_returns_zero(
-        self,
-        service: Any,
-        mock_session: AsyncMock,
-    ) -> None:
-        """When no transcripts have corrections, returns (0, 0)."""
-        transcript_result = MagicMock()
-        transcript_result.scalars.return_value.all.return_value = []
-
-        mock_session.execute.side_effect = [transcript_result]
-
-        result = await service.rebuild_text(mock_session, dry_run=False)
-        assert result == (0, 0)
-
-    async def test_dry_run_empty_returns_empty_list(
-        self,
-        service: Any,
-        mock_session: AsyncMock,
-    ) -> None:
-        """Dry-run with no transcripts returns empty list."""
-        transcript_result = MagicMock()
-        transcript_result.scalars.return_value.all.return_value = []
-
-        mock_session.execute.side_effect = [transcript_result]
-
-        result = await service.rebuild_text(mock_session, dry_run=True)
-        assert result == []
+        assert await service.rebuild_text(mock_session, dry_run=False) == (0, 0)
+        self._transcripts(mock_session)
+        assert await service.rebuild_text(mock_session, dry_run=True) == []
 
     async def test_progress_callback_called_per_transcript(
-        self,
-        service: Any,
-        mock_session: AsyncMock,
+        self, service: Any, mock_session: AsyncMock, mock_segment_repo: AsyncMock
     ) -> None:
-        """Progress callback invoked once per transcript."""
-        t1 = _make_transcript(video_id="v1")
-        t2 = _make_transcript(video_id="v2")
-
-        seg1 = _make_segment(
-            video_id="v1",
-            segment_id=1,
-            text="a",
-            start_time=0.0,
-            has_correction=True,
-            corrected_text="A",
+        self._transcripts(
+            mock_segment_repo,
+            _make_transcript(video_id="v1"),
+            _make_transcript(video_id="v2"),
         )
-        seg2 = _make_segment(
-            video_id="v2",
-            segment_id=2,
-            text="b",
-            start_time=0.0,
-            has_correction=True,
-            corrected_text="B",
-        )
-
-        transcript_result = MagicMock()
-        transcript_result.scalars.return_value.all.return_value = [t1, t2]
-
-        seg_result1 = MagicMock()
-        seg_result1.scalars.return_value.all.return_value = [seg1]
-
-        seg_result2 = MagicMock()
-        seg_result2.scalars.return_value.all.return_value = [seg2]
-
-        mock_session.execute.side_effect = [transcript_result, seg_result1, seg_result2]
-        # flush calls
-        mock_session.flush = AsyncMock()
-
+        mock_segment_repo.rebuilt_full_texts.return_value = {
+            ("v1", "en"): ("A", 1),
+            ("v2", "en"): ("B", 1),
+        }
         callback = MagicMock()
-        await service.rebuild_text(
+
+        result = await service.rebuild_text(
             mock_session, dry_run=False, progress_callback=callback
         )
 
-        assert callback.call_count == 2
-        callback.assert_has_calls([call(1), call(1)])
-
-    async def test_multiple_transcripts_rebuilt(
-        self,
-        service: Any,
-        mock_session: AsyncMock,
-    ) -> None:
-        """Multiple transcripts each with corrected segments are rebuilt."""
-        t1 = _make_transcript(video_id="v1")
-        t2 = _make_transcript(video_id="v2")
-
-        seg1 = _make_segment(
-            video_id="v1",
-            segment_id=1,
-            text="a",
-            start_time=0.0,
-            has_correction=True,
-            corrected_text="A",
-        )
-        seg2 = _make_segment(
-            video_id="v2",
-            segment_id=2,
-            text="b",
-            start_time=0.0,
-            has_correction=True,
-            corrected_text="B",
-        )
-
-        transcript_result = MagicMock()
-        transcript_result.scalars.return_value.all.return_value = [t1, t2]
-
-        sr1 = MagicMock()
-        sr1.scalars.return_value.all.return_value = [seg1]
-        sr2 = MagicMock()
-        sr2.scalars.return_value.all.return_value = [seg2]
-
-        mock_session.execute.side_effect = [transcript_result, sr1, sr2]
-        mock_session.flush = AsyncMock()
-
-        result = await service.rebuild_text(mock_session, dry_run=False)
         assert result == (2, 2)
+        callback.assert_has_calls([call(1), call(1)])
 
 
 # ---------------------------------------------------------------------------
@@ -2071,9 +1940,11 @@ class TestBatchRevert:
 
         await service.batch_revert(mock_session, pattern="fixed")
 
+        # finalize=False: the chunk loop finalizes the transcripts (Feature 120).
         mock_correction_service.revert_correction.assert_called_once_with(
             mock_session,
             segment_id=42,
+            finalize=False,
         )
 
     async def test_live_mode_skips_on_value_error(
@@ -4752,3 +4623,71 @@ class TestMinimalTokenAliasRegistration:
     # ------------------------------------------------------------------
     # (a) Minimal token registered alongside full string
     # ------------------------------------------------------------------
+
+
+class TestChunkFinalizesAppliedKeysOnly:
+    """FR-008: a chunk finalizes, and stamps ``last_corrected_at`` on, only the
+    transcripts of items it applied. Mutation: add a skipped item's key; this goes
+    red."""
+
+    async def test_skipped_items_are_not_finalized(
+        self, service: Any, mock_session: AsyncMock, mock_segment_repo: AsyncMock
+    ) -> None:
+        items = [("v1", "en", "applied"), ("v2", "en", "skipped")]
+
+        async def process_fn(session: Any, item: tuple[str, str, str]) -> str:
+            return item[2]
+
+        await service._process_in_batches(
+            mock_session,
+            items,
+            process_fn,
+            transcript_key=lambda item: (item[0], item[1]),
+            batch_size=10,
+        )
+
+        keys = mock_segment_repo.finalize_transcripts.await_args.args[1]
+        assert set(keys) == {("v1", "en")}
+
+
+class TestRepairMetadataCountsWrites:
+    """D2's real-run side: the report counts what the finalizer *changed*, not the
+    plan. Mutation: report ``len(drift.flag)`` in the real run; this goes red."""
+
+    async def test_the_report_is_the_writes(self) -> None:
+        from chronovista.services.batch_correction_service import (
+            BatchCorrectionService,
+        )
+
+        segment_repo = MagicMock()
+        planned = frozenset({("v1", "en"), ("v2", "en")})
+        segment_repo.metadata_drift = AsyncMock(
+            return_value=TranscriptMetadataDrift(
+                flag=planned, count=frozenset(), full_text=frozenset()
+            )
+        )
+        segment_repo.stale_texts_behind_a_clearing_flag = AsyncMock(return_value=set())
+        # Another writer fixed v2 between the plan and the write.
+        segment_repo.finalize_transcripts = AsyncMock(
+            return_value=FinalizeResult(
+                changed={
+                    MetadataField.HAS_CORRECTIONS: frozenset({("v1", "en")}),
+                    MetadataField.CORRECTION_COUNT: frozenset(),
+                    MetadataField.TRANSCRIPT_TEXT: frozenset(),
+                }
+            )
+        )
+        service = BatchCorrectionService(
+            correction_service=MagicMock(),
+            segment_repo=segment_repo,
+            correction_repo=MagicMock(),
+        )
+        session = AsyncMock()
+
+        report = await service.repair_metadata(session, dry_run=False)
+
+        assert (report.examined, report.flag, report.count) == (2, 1, 0)
+        assert report.written == 1
+        session.commit.assert_awaited_once()
+        # One call for the chunk, so its rows lock in one key order (FR-006b).
+        segment_repo.finalize_transcripts.assert_awaited_once()

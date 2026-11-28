@@ -444,9 +444,11 @@ class TestApplyCorrectionIntegration:
             )
         )
         transcript = transcript_result.scalar_one()
+        # Feature 033 FR-014a (and Feature 120 FR-006): the count is the segments
+        # corrected now. Correcting one segment twice adds a version, not a count.
         assert (
-            transcript.correction_count == 2
-        ), "transcript.correction_count must be 2 after two apply_correction calls"
+            transcript.correction_count == 1
+        ), "one segment corrected twice is one corrected segment"
         assert transcript.has_corrections is True
         assert transcript.last_corrected_at is not None
 
@@ -989,9 +991,11 @@ class TestRevertCorrectionIntegration:
             )
         )
         final_transcript = transcript_result.scalar_one()
-        assert final_transcript.correction_count == 2, (
+        # FR-014a: the count is the segments corrected now; one segment corrected twice
+        # and reverted to its prior correction is still one corrected segment.
+        assert final_transcript.correction_count == 1, (
             "FR-014a: revert-to-prior must NOT change correction_count "
-            f"(expected 2, got {final_transcript.correction_count})"
+            f"(expected 1, got {final_transcript.correction_count})"
         )
         assert final_transcript.has_corrections is True, (
             "transcript.has_corrections must remain True after revert-to-prior "

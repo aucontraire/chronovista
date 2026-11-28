@@ -21,6 +21,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from chronovista.db.models import TranscriptCorrection as TranscriptCorrectionDB
 from chronovista.db.models import TranscriptSegment as TranscriptSegmentDB
 from chronovista.db.models import Video as VideoDB
+from chronovista.db.transcript_rules import effective_text_sql, language_code_matches
 from chronovista.models.batch_correction_models import (
     BatchListItem,
     CorrectionPattern,
@@ -191,7 +192,9 @@ class TranscriptCorrectionRepository(
             .where(
                 and_(
                     TranscriptCorrectionDB.video_id == video_id,
-                    TranscriptCorrectionDB.language_code == language_code,
+                    language_code_matches(
+                        TranscriptCorrectionDB.language_code, language_code
+                    ),
                     TranscriptCorrectionDB.segment_id == segment_id,
                 )
             )
@@ -335,7 +338,9 @@ class TranscriptCorrectionRepository(
             .where(
                 and_(
                     TranscriptCorrectionDB.video_id == video_id,
-                    TranscriptCorrectionDB.language_code == language_code,
+                    language_code_matches(
+                        TranscriptCorrectionDB.language_code, language_code
+                    ),
                     TranscriptCorrectionDB.segment_id == segment_id,
                 )
             )
@@ -455,7 +460,9 @@ class TranscriptCorrectionRepository(
         # Shared language filter condition
         lang_conditions: list[Any] = []
         if language is not None:
-            lang_conditions.append(TranscriptCorrectionDB.language_code == language)
+            lang_conditions.append(
+                language_code_matches(TranscriptCorrectionDB.language_code, language)
+            )
 
         # ---- Query 1: conditional aggregation for scalar totals ----
         is_not_revert = TranscriptCorrectionDB.correction_type != revert_value
@@ -651,9 +658,10 @@ class TranscriptCorrectionRepository(
 
         # ---- Step 2: remaining_matches for each pair ----
         # Build the effective text expression for transcript segments
-        effective_text = case(
-            (TranscriptSegmentDB.has_correction, TranscriptSegmentDB.corrected_text),
-            else_=TranscriptSegmentDB.text,
+        effective_text = effective_text_sql(
+            TranscriptSegmentDB.text,
+            TranscriptSegmentDB.corrected_text,
+            TranscriptSegmentDB.has_correction,
         )
 
         patterns: list[CorrectionPattern] = []

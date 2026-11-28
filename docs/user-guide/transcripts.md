@@ -468,7 +468,7 @@ All batch operations include safety mechanisms to prevent accidental changes:
 
 ### Rebuilding Full Text
 
-After applying corrections to individual segments, the `video_transcripts.transcript_text` column may be out of date. The `rebuild-text` command regenerates it by concatenating each segment's effective text (corrected if available, otherwise original), ordered by timestamp and separated by spaces.
+Since 0.134.0, every correction path keeps the stored full text (`video_transcripts.transcript_text`) current, so you don't need to run this after a correction. `rebuild-text` regenerates the text of corrected transcripts from their segments: each segment's effective text, in segment order, separated by one space. A segment reads as its correction when it is corrected (an empty correction counts), otherwise as its original text. Use it on data from older versions, or run `corrections repair-metadata`, which also fixes the correction flag and count.
 
 ```bash
 # Preview which transcripts would change
@@ -515,13 +515,8 @@ Broad regex patterns can match unintended text. For example, `--pattern "Love\w*
 **Substring mode vs. word boundaries:**
 The default substring mode uses SQL `LIKE '%pattern%'`, which matches anywhere inside a word. For example, `--pattern "art"` matches "art", "start", "party", etc. If you need exact word matching, use `--regex` with word boundaries: `--pattern '\bart\b' --regex`.
 
-**Order of operations after corrections:**
-After running `find-replace`, you should:
-
-1. Run `rebuild-text` to regenerate the full transcript text column
-2. Then run `entities scan` to pick up new entity mentions from corrected text
-
-The entity scan reads segment-level effective text (corrected_text if available), but `rebuild-text` keeps the full-text search index and the "Full Text" view in the web UI in sync.
+**After corrections:**
+After running `find-replace`, run `entities scan` to pick up new entity mentions from the corrected text. The full transcript text, and the "Full Text" view in the web UI, are already up to date: the correction rebuilt them.
 
 **ASR alias registration (v0.41.0+):**
 When `find-replace` corrects text that matches a known entity name, the original misspelling form is automatically registered as an `asr_error` alias on that entity. In regex mode, each distinct matched form (e.g., "Lovelace", "Loveless", "Lovelach") is registered as a separate alias. These `asr_error` aliases are **correction-memory records** — they feed the correction tooling (surfacing and suggesting similar corrections later). They are **deliberately excluded from the entity scan** because using a phonetic-error string as a match pattern produces false mentions, and they are hidden from mention counts and entity displays.

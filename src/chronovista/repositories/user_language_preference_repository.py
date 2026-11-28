@@ -12,6 +12,8 @@ from typing import Any
 from sqlalchemy import and_, delete, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from chronovista.db.transcript_rules import language_code_matches
+
 from ..db.models import UserLanguagePreference as UserLanguagePreferenceDB
 from ..models.enums import LanguagePreferenceType
 from ..models.user_language_preference import (
@@ -63,7 +65,9 @@ class UserLanguagePreferenceRepository(
             select(UserLanguagePreferenceDB).where(
                 and_(
                     UserLanguagePreferenceDB.user_id == user_id,
-                    UserLanguagePreferenceDB.language_code == language_code.lower(),
+                    language_code_matches(
+                        UserLanguagePreferenceDB.language_code, language_code
+                    ),
                 )
             )
         )
@@ -112,7 +116,9 @@ class UserLanguagePreferenceRepository(
             select(UserLanguagePreferenceDB.user_id).where(
                 and_(
                     UserLanguagePreferenceDB.user_id == user_id,
-                    UserLanguagePreferenceDB.language_code == language_code.lower(),
+                    language_code_matches(
+                        UserLanguagePreferenceDB.language_code, language_code
+                    ),
                 )
             )
         )
@@ -343,7 +349,9 @@ class UserLanguagePreferenceRepository(
             delete(UserLanguagePreferenceDB).where(
                 and_(
                     UserLanguagePreferenceDB.user_id == user_id,
-                    UserLanguagePreferenceDB.language_code == language_code.lower(),
+                    language_code_matches(
+                        UserLanguagePreferenceDB.language_code, language_code
+                    ),
                 )
             )
         )

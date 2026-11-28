@@ -251,12 +251,12 @@ chronovista entities list --no-mentions
 # 1. Apply corrections (e.g., fix ASR errors for an entity name)
 chronovista corrections find-replace --pattern 'Ada Love\w+' --replacement 'Ada Lovelace' --regex
 
-# 2. Rebuild full transcript text to reflect corrections
-chronovista corrections rebuild-text
-
-# 3. Rescan for entity mentions (corrections create new aliases automatically)
+# 2. Rescan for entity mentions (corrections create new aliases automatically)
 chronovista entities scan --full
 ```
+
+Since 0.134.0, every correction keeps the transcript's full text, its "has corrections"
+flag and its correction count up to date, so there is no rebuild step.
 
 **Repairing mentions written before 0.132.0:** earlier versions could leave a corrected
 segment's mentions pointing at the wrong words, and record one spoken name twice. Run
@@ -273,6 +273,19 @@ occurrence, then recomputes the affected counters and marks their proximity for
 recompute. It works one transcript at a time and commits as it goes, so it can run while
 the app is in use; if it is interrupted, run it again to finish. Running it again after it
 completes changes nothing.
+
+**Repairing transcript metadata written before 0.134.0:** earlier versions could leave a
+transcript's "has corrections" flag, its correction count or its full text disagreeing
+with its segments. Region-coded transcripts such as `es-MX` were the worst affected. Run
+this once after upgrading, with a backup and a saved audit first
+(see [Check your data](data-audit.md#repair-transcript-metadata)):
+
+```bash
+chronovista corrections repair-metadata --dry-run
+chronovista corrections repair-metadata
+```
+
+It prints counts only, commits in chunks, and a second run changes nothing.
 
 **Checking that the library's data obeys its rules:** `chronovista audit-invariants`
 runs read-only checks, one per rule in the [system invariants](../architecture/invariants.md)

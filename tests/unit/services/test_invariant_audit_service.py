@@ -497,6 +497,7 @@ class TestKeyKinds:
         assert {c.check_id for c in REGISTRY if c.key_kind == "library_identifier"} == {
             "T1-correction-flag",
             "T1-correction-count",
+            "T2-case-duplicate-codes",
             "T7-stored-full-text",
         }
 

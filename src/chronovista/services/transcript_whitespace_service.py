@@ -24,7 +24,6 @@ Design (see specs/076-normalize-transcript-whitespace):
 from __future__ import annotations
 
 import logging
-from collections.abc import Awaitable, Callable
 
 from pydantic import BaseModel
 from sqlalchemy import distinct, func, or_, select, update
@@ -34,9 +33,11 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from ..db.models import EntityMention as EntityMentionDB
 from ..db.models import TranscriptSegment as TranscriptSegmentDB
 from ..models.enums import SCAN_DETECTION_METHODS
+from ..models.video_transcript import MetadataField
 from ..repositories.entity_pair_proximity_repository import (
     EntityPairProximityRepository,
 )
+from ..repositories.transcript_segment_repository import TranscriptSegmentRepository
 from ..utils.text import normalize_segment_text
 from .entity_mention_scan_service import EntityMentionScanService
 
@@ -109,16 +110,15 @@ class TranscriptWhitespaceBackfillService:
         session_factory: async_sessionmaker[AsyncSession],
         *,
         scan_service: EntityMentionScanService | None = None,
-        rebuild_text: Callable[[str], Awaitable[None]] | None = None,
     ) -> None:
         self._session_factory = session_factory
         self._scan_service = scan_service or EntityMentionScanService(
             session_factory=session_factory
         )
-        # Optional hook to rebuild a video's concatenated transcript_text after
-        # normalization (wired by the CLI to BatchCorrectionService.rebuild_text
-        # for videos that have corrections); skipped when not provided.
-        self._rebuild_text = rebuild_text
+        # Feature 120 (FR-004a): the video's corrected transcripts get their full
+        # text rebuilt in the same transaction as the normalization, so T7 holds
+        # at the commit (an uncorrected transcript keeps its download-time text).
+        self._segment_repo = TranscriptSegmentRepository()
         # Feature 116 (T012): normalizing a video's segment text shifts mention
         # offsets and triggers a re-scan, so the video's languages are marked stale
         # for a proximity recompute.
@@ -261,6 +261,15 @@ class TranscriptWhitespaceBackfillService:
             await self._proximity_repo.invalidate_proximity_scopes(
                 session, video_id=video_id, reason="whitespace"
             )
+            # Scopes, then transcripts (FR-006b), then commit. Only the transcripts
+            # whose segments were rewritten (FR-004a "affected"); the finalizer then
+            # rebuilds only those in T7's scope (FR-010).
+            keys = await self._segment_repo.transcript_keys_of(
+                session, [seg_id for seg_id, _text in changed]
+            )
+            await self._segment_repo.finalize_transcripts(
+                session, keys, fields=frozenset({MetadataField.TRANSCRIPT_TEXT})
+            )
             await session.commit()
 
         if offset_shifting:
@@ -284,8 +293,5 @@ class TranscriptWhitespaceBackfillService:
             video_ids=[video_id], full_rescan=True
         )
         result.mentions_regenerated = scan_result.mentions_found
-
-        if self._rebuild_text is not None:
-            await self._rebuild_text(video_id)
 
         return result

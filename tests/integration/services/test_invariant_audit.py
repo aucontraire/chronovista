@@ -432,10 +432,12 @@ class TestTranscriptChecks:
         """T7 flags a stale corrected transcript, and holds for it once the rebuild
         has run: the check and the rebuild share one rule.
 
-        A corrected segment with no correction text reads as empty, as in the rebuild.
+        A corrected segment whose correction is missing reads as its original text, by
+        the one effective-text rule (Feature 120 FR-016).
 
-        Mutation: join the segments in reverse order, or with another separator, or drop
-        the ``coalesce``; a transcript is then misjudged and this test goes red.
+        Mutation: join the segments in reverse order, or with another separator, or make
+        the rule read a missing correction as empty; a transcript is then misjudged and
+        this test goes red.
         """
         before = await _keys(db_session, "T7-stored-full-text")
         stale = await seed_world(db_session)
@@ -447,21 +449,29 @@ class TestTranscriptChecks:
             .where(TranscriptSegmentDB.id == missing_segment)
             .values(has_correction=True, corrected_text=None)
         )
-        # A corrected segment with no correction text reads as empty: " placeholder".
-        (await _transcript(db_session, missing_video)).transcript_text = " placeholder"
+        # A missing correction reads as the original text: both segments "placeholder".
+        (await _transcript(db_session, missing_video)).transcript_text = (
+            "placeholder placeholder"
+        )
         await db_session.flush()
 
         assert await _keys(db_session, "T7-stored-full-text") - before == {
             f"{stale.video_id}/en"
         }
 
-        (await _transcript(db_session, stale.video_id)).has_corrections = True
+        # Feature 120: the rebuild selects by segments (not the stored flag) and uses
+        # the check's own rule, so rebuilding both transcripts clears both. The
+        # missing-correction transcript starts wrong, so its rebuild is a real write.
+        (await _transcript(db_session, missing_video)).transcript_text = "stale"
         await db_session.flush()
         await batch_service().rebuild_text(
-            db_session, video_ids=[stale.video_id], dry_run=False
+            db_session, video_ids=[stale.video_id, missing_video], dry_run=False
         )
 
         assert await _keys(db_session, "T7-stored-full-text") - before == set()
+        assert (await _transcript(db_session, missing_video)).transcript_text == (
+            "placeholder placeholder"
+        )
 
 
 class TestTagChecks:
@@ -778,3 +788,23 @@ class TestWholeRegistry:
         assert {r.check_id: r.outcome for r in run.results} == {
             c.check_id: "holds" for c in REGISTRY
         }
+
+
+class TestLanguageCodeCheck:
+    async def test_t2_case_duplicate_codes(self, db_session: AsyncSession) -> None:
+        """A video with two codes differing only in case is flagged; one region-coded
+        transcript is not.
+
+        Mutation: group by the stored code instead of its lowercase; the duplicate is
+        then two groups of one and this test goes red.
+        """
+        before = await _keys(db_session, "T2-case-duplicate-codes")
+        duplicated = new_video_id()
+        await seed_video(db_session, duplicated, ("en-US", "en-us"))
+        clean = new_video_id()
+        await seed_video(db_session, clean, ("es-MX",))
+        await db_session.flush()
+
+        after = await _keys(db_session, "T2-case-duplicate-codes")
+
+        assert after - before == {f"{duplicated}/en-us"}

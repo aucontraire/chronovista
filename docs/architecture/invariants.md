@@ -1,6 +1,6 @@
 # System invariants
 
-*Created 2026-11-25 · Last updated 2026-11-29*
+*Created 2026-11-25 · Last updated 2026-11-30*
 
 This page lists what must stay true in chronovista, whatever a feature changes. Each entry says what the rule is, why
 we know it matters, what enforces it, and how to check it on the data.
@@ -126,13 +126,14 @@ and bulk inserts bypass it, and the database has no matching constraints.
 
 - **Home:** `TranscriptSegmentRepository.finalize_transcripts`, the only writer of the flag and the count. It
   recomputes both from the segments, by the check's own count.
-- **Status:** Violated on the data until the repair runs (measured 2026-11-27: 80 flags, 346 counts). The writers are
-  enforced (Feature 120).
+- **Status:** Enforced (Feature 120). The drift measured on 2026-11-27 (80 flags, 346 counts) was repaired on
+  production on 2026-11-27, and the check held on 2026-11-30.
   - `tests/unit/architecture/test_transcript_finalizer_fitness.py` pins the finalizer as the sole writer. It also
     checks that every batch commit point finalizes, after marking its scopes.
   - `tests/integration/services/test_transcript_rules.py` drives every correction path, including the region-coded
     matrix and concurrent corrections.
-  - `chronovista corrections repair-metadata` repairs the existing drift once.
+  - `chronovista corrections repair-metadata` repairs drift from before Feature 120, on any library that has not
+    run it.
 - **Check:** `T1-correction-flag` and `T1-correction-count`.
 - **Receipt:** the 2026-11-26 invariant sweep.
   - Every flag mismatch was a transcript whose language code has a region (for example `es-MX`). The correction
@@ -182,12 +183,12 @@ space in segment order, by the rule the full-text rebuild uses.
 - **Home:** `TranscriptSegmentRepository.finalize_transcripts`. It writes the text by the same builder the check uses,
   and only for a transcript that is corrected now or was until that call, so a never-corrected transcript keeps its
   download-time text.
-- **Status:** Violated on the data until the repair runs (measured 2026-11-27: 133 transcripts). The writers are
-  enforced (Feature 120).
+- **Status:** Enforced (Feature 120). The drift measured on 2026-11-27 (133 transcripts) was repaired on production
+  on 2026-11-27, and the check held on 2026-11-30.
   - Every correction path finalizes the text: single and batch, apply and revert, cross-segment, `rebuild-text` and
     the whitespace backfill. `TestFullTextEveryPath` and `TestBatchPathsKeepMetadata` cover them, and the finalizer
     guard above pins the writer.
-  - `repair-metadata` repairs the existing drift once.
+  - `repair-metadata` repairs drift from before Feature 120, on any library that has not run it.
 - **Check:** `T7-stored-full-text`.
 - **Observation:** 392 uncorrected transcripts also differ from the rebuild rule (measured 2026-11-27). Their text was
   built at download by another rule, and some was later normalized. They are out of T7's scope.
@@ -261,8 +262,8 @@ keeps its aliases by design, and they keep its form.
 - **Home:** the database. `fk_tag_aliases_tag_form` is a foreign key from `(canonical_tag_id, normalized_form)` to the
   tag's `(id, normalized_form)`. The rule's query form is `alias_form_differs()`, shared by the check, the repair and
   the key's violation count.
-- **Status:** Violated on the data until the repair runs (measured 2026-11-27: 7 aliases). The writers are enforced
-  (Feature 121).
+- **Status:** Enforced (Feature 121). The 7 aliases measured on 2026-11-27 were repaired on production on
+  2026-11-29, the key is validated there, and the check held on 2026-11-30.
   - The migration adds the key `NOT VALID`, so it checks every new or changed alias at once.
     `chronovista tags repair-orphans` fixes the existing aliases and then validates the key.
   - A write the key refuses prints a fixed message, never the alias's text.
@@ -286,10 +287,10 @@ one of its aliases' raw forms. A merged tag's counts are deliberately frozen.
 
 - **Home:** `tag_alias_count_query` and `tag_video_count_query`, shared by every writer and the audit. They are
   guarded by `tests/unit/architecture/test_tag_recount_single_source_fitness.py`.
-- **Status:** Violated on the data until the repair runs (measured 2026-11-27: 7 tags). The writers are enforced
-  (Feature 121): `tags recount` writes 0s and leaves merged tags alone, and the orphan repair recounts the tags it
-  moves aliases to. `tags recount` repairs the existing drift; its dry run equals its real run, and a second run
-  changes nothing.
+- **Status:** Enforced (Feature 121): `tags recount` writes 0s and leaves merged tags alone, and the orphan repair
+  recounts the tags it moves aliases to. `tags recount` repairs drift from before Feature 121; its dry run equals its
+  real run, and a second run changes nothing. The 7 tags measured on 2026-11-27 were repaired on production on
+  2026-11-29, and the check held on 2026-11-30.
 - **Check:** `G3-tag-counters`.
 - **Receipt:** the 2026-11-26 invariant sweep. The orphan-alias repair (#185) moved aliases without recounting.
 

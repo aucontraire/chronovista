@@ -117,7 +117,9 @@ jobs:
   integration-tests:
     name: Backend Integration Tests
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    # The suite takes ~13 min on a fast runner and ~19 on a slow one; a single
+    # hung test is stopped sooner by pytest's own --timeout (#398).
+    timeout-minutes: 30
     needs: [unit-tests]
 
     services:

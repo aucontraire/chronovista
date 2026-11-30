@@ -149,8 +149,8 @@ Individual timed text segment from a video transcript.
 | Column | Type | Null | Default | Notes |
 |--------|------|------|---------|-------|
 | `id` | INTEGER | no |  | **PK** |
-| `video_id` | VARCHAR(20) | no |  | FK → `video_transcripts.video_id` |
-| `language_code` | VARCHAR(10) | no |  | FK → `video_transcripts.language_code` |
+| `video_id` | VARCHAR(20) | no |  |  |
+| `language_code` | VARCHAR(10) | no |  |  |
 | `text` | TEXT | no |  |  |
 | `corrected_text` | TEXT | yes |  |  |
 | `has_correction` | BOOLEAN | no | `False` |  |
@@ -162,6 +162,7 @@ Individual timed text segment from a video transcript.
 
 **Constraints:**
 
+- FOREIGN KEY `video_id`, `language_code` → `video_transcripts.video_id`, `video_transcripts.language_code`
 - CHECK `chk_segment_duration_non_negative`: `duration >= 0`
 - CHECK `chk_segment_sequence_non_negative`: `sequence_number >= 0`
 - CHECK `chk_segment_start_time_non_negative`: `start_time >= 0`
@@ -181,8 +182,8 @@ Append-only audit record for transcript segment corrections (Feature 033).
 | Column | Type | Null | Default | Notes |
 |--------|------|------|---------|-------|
 | `id` | UUID | no |  | **PK** |
-| `video_id` | VARCHAR(20) | no |  | FK → `video_transcripts.video_id` |
-| `language_code` | VARCHAR(10) | no |  | FK → `video_transcripts.language_code` |
+| `video_id` | VARCHAR(20) | no |  |  |
+| `language_code` | VARCHAR(10) | no |  |  |
 | `segment_id` | INTEGER | yes |  | FK → `transcript_segments.id` |
 | `correction_type` | VARCHAR(30) | no |  |  |
 | `original_text` | TEXT | no |  |  |
@@ -195,6 +196,7 @@ Append-only audit record for transcript segment corrections (Feature 033).
 
 **Constraints:**
 
+- FOREIGN KEY `video_id`, `language_code` → `video_transcripts.video_id`, `video_transcripts.language_code` (`fk_transcript_corrections_transcript`)
 - CHECK `chk_transcript_corrections_version_number_positive`: `version_number >= 1`
 
 **Indexes:**

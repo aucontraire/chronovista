@@ -21,7 +21,7 @@ from typing import Any
 
 from sqlalchemy import Table
 from sqlalchemy.dialects import postgresql
-from sqlalchemy.schema import CheckConstraint, UniqueConstraint
+from sqlalchemy.schema import CheckConstraint, ForeignKeyConstraint, UniqueConstraint
 
 from chronovista.db.models import Base
 
@@ -139,7 +139,9 @@ def _notes_of(column: Any, table: Table) -> str:
     if column.primary_key:
         notes.append("**PK**")
     for fk in sorted(column.foreign_keys, key=lambda f: str(f.target_fullname)):
-        notes.append(f"FK → `{fk.target_fullname}`")
+        # A composite key is listed once, under Constraints.
+        if len(fk.constraint.columns) == 1:
+            notes.append(f"FK → `{fk.target_fullname}`")
     if column.unique:
         notes.append("unique")
     else:
@@ -189,15 +191,28 @@ def _render_table(table: Table, doc: str | None) -> list[str]:
         if isinstance(c, UniqueConstraint) and len(c.columns) > 1
     ]
     multi_unique.sort(key=lambda c: str(c.name or ""))
+    multi_fk = [
+        c
+        for c in table.constraints
+        if isinstance(c, ForeignKeyConstraint) and len(c.columns) > 1
+    ]
+    multi_fk.sort(key=lambda c: (str(c.name or ""), [col.name for col in c.columns]))
     checks = [c for c in table.constraints if isinstance(c, CheckConstraint)]
     checks.sort(key=lambda c: str(c.name or ""))
-    if multi_unique or checks:
+    if multi_unique or multi_fk or checks:
         lines.append("**Constraints:**")
         lines.append("")
         for constraint in multi_unique:
             cols = ", ".join(f"`{c.name}`" for c in constraint.columns)
             name = f" (`{constraint.name}`)" if constraint.name else ""
             lines.append(f"- UNIQUE on {cols}{name}")
+        for fk_constraint in multi_fk:
+            cols = ", ".join(f"`{c.name}`" for c in fk_constraint.columns)
+            targets = ", ".join(
+                f"`{e.target_fullname}`" for e in fk_constraint.elements
+            )
+            name = f" (`{fk_constraint.name}`)" if fk_constraint.name else ""
+            lines.append(f"- FOREIGN KEY {cols} → {targets}{name}")
         for constraint in checks:
             name = f"`{constraint.name}`" if constraint.name else "CHECK"
             lines.append(f"- CHECK {name}: `{constraint.sqltext}`")

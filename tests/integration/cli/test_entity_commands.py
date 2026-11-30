@@ -953,6 +953,17 @@ class TestAddAliasCommand:
     """Integration tests for `chronovista entities add-alias`."""
 
     @pytest.fixture(autouse=True)
+    def _no_recount(self) -> Iterator[None]:
+        """add-alias recounts the entity (Feature 121); that SQL is the mention
+        repository's to test, so these mocked-session tests patch it out."""
+        with patch(
+            "chronovista.cli.entity_commands.EntityMentionRepository."
+            "update_entity_counters",
+            new=AsyncMock(),
+        ):
+            yield
+
+    @pytest.fixture(autouse=True)
     def proximity_repo(self) -> Iterator[MagicMock]:
         """Feature 117: adding aliases invalidates the entity's proximity scopes.
 

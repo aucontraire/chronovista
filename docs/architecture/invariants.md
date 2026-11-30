@@ -1,6 +1,6 @@
 # System invariants
 
-*Created 2026-11-25 · Last updated 2026-11-27*
+*Created 2026-11-25 · Last updated 2026-11-29*
 
 This page lists what must stay true in chronovista, whatever a feature changes. Each entry says what the rule is, why
 we know it matters, what enforces it, and how to check it on the data.
@@ -163,11 +163,13 @@ transcript's.
 - **Status:** Partly enforced.
   - Corrections are safe today only because a transcript with corrections cannot be replaced at all: the correction
     table's foreign key is `ON DELETE RESTRICT`.
-  - Replacing a transcript deletes its mentions, which cascade, and recounts nothing.
+  - Replacing a transcript deletes its mentions, which cascade, and recounts every entity that had one, in the same
+    transaction (Feature 121). `TestRedownloadRecounts` drives it, and the counter guard pins `create_or_update` as
+    the only path that rewrites segments.
   - The code meant to keep corrections across a re-download has no caller.
   - A region-coded transcript is found by its stored code on re-download, so it is updated in place rather than
     duplicated under a second spelling (Feature 120, T2).
-- **Check:** none on data; C3 catches a counter left stale.
+- **Check:** none on data; C3 checks the counters.
 - **Design owner:** #126 (Transcript Refresh). It must reconcile corrections onto re-timed segments, including in videos
   edited after they were corrected.
 - **Receipt:** the 2026-11-26 invariant sweep.
@@ -235,20 +237,36 @@ counted row.
 Each entity's `mention_count` and `video_count` equal a recount of its mentions under the stored-counter rule.
 
 - **Home:** `_entity_counter_recount`, shared by `update_entity_counters` (the writer) and the audit.
-- **Status:** Partly enforced. The repair's counters are tested, but no guard covers every writer. Replacing a
-  transcript's segments, for example, deletes mentions and recounts nothing.
+- **Status:** Enforced (Feature 121).
+  - `tests/unit/architecture/test_counter_producer_fitness.py` holds the counter producer map: every path that writes
+    a mention row or an entity's visible names, each a producer, a delegation, an exemption with its reason, or
+    counter-only. It fails on an undeclared writer, on a proximity producer that neither recounts nor is exempt, and
+    on a recount out of P1's order or after the commit that made its change durable.
+  - Each producer has a behavioural test through its real entry point, in
+    `tests/integration/services/test_counter_producers.py` or the test the map names.
+  - Out of the guard's sight, by design: the entities a recount is given (the behavioural tests check them), and a
+    commit made by leaving a context manager.
 - **Check:** `C3-entity-counters`. It held on 2026-11-27.
-- **Receipt:** #89, and the v0.122.0 counter fix.
+- **Receipt:** #89, and the v0.122.0 counter fix. The 2026-11-26 invariant sweep found nine paths that changed counter
+  inputs and recounted nothing: alias and name edits, classify, re-download, and two batch paths that recounted only
+  after their commits.
 
 ## Tags
 
 ### G1: Tag aliases sit on live tags, with their tag's form
 
-No alias belongs to a merged tag, and every alias of an active tag has that tag's normalized form. Aliases of a
-deprecated tag are allowed: deprecating a tag keeps its aliases by design.
+No alias belongs to a merged tag, and every alias of any other tag has that tag's normalized form. Deprecating a tag
+keeps its aliases by design, and they keep its form.
 
-- **Status:** Violated (measured 2026-11-27: 7 aliases). The alias-to-entity association path relies on this rule and
-  does not check the tag's status.
+- **Home:** the database. `fk_tag_aliases_tag_form` is a foreign key from `(canonical_tag_id, normalized_form)` to the
+  tag's `(id, normalized_form)`. The rule's query form is `alias_form_differs()`, shared by the check, the repair and
+  the key's violation count.
+- **Status:** Violated on the data until the repair runs (measured 2026-11-27: 7 aliases). The writers are enforced
+  (Feature 121).
+  - The migration adds the key `NOT VALID`, so it checks every new or changed alias at once.
+    `chronovista tags repair-orphans` fixes the existing aliases and then validates the key.
+  - A write the key refuses prints a fixed message, never the alias's text.
+  - The alias-to-entity association ignores aliases on merged tags, because an undo can put aliases back on one.
 - **Check:** `G1-alias-placement`.
 - **Receipt:** #184 (13 orphaned aliases; two association paths disagreed), and #393.
 
@@ -266,12 +284,14 @@ to more than one active tag.
 Each active tag's `alias_count` is its number of aliases. Its `video_count` is the number of distinct videos tagged with
 one of its aliases' raw forms. A merged tag's counts are deliberately frozen.
 
-- **Home:** `tag_alias_count_query` and `tag_video_count_query`, shared by the operator recount and the audit. They are
-  guarded by `tests/unit/architecture/test_tag_recount_single_source_fitness.py`. Four older writers still count
-  inline.
-- **Status:** Violated (measured 2026-11-27: 7 tags). The orphan-alias repair (#185) moved aliases without recounting.
+- **Home:** `tag_alias_count_query` and `tag_video_count_query`, shared by every writer and the audit. They are
+  guarded by `tests/unit/architecture/test_tag_recount_single_source_fitness.py`.
+- **Status:** Violated on the data until the repair runs (measured 2026-11-27: 7 tags). The writers are enforced
+  (Feature 121): `tags recount` writes 0s and leaves merged tags alone, and the orphan repair recounts the tags it
+  moves aliases to. `tags recount` repairs the existing drift; its dry run equals its real run, and a second run
+  changes nothing.
 - **Check:** `G3-tag-counters`.
-- **Receipt:** the 2026-11-26 invariant sweep.
+- **Receipt:** the 2026-11-26 invariant sweep. The orphan-alias repair (#185) moved aliases without recounting.
 
 ## Transcript proximity
 
@@ -281,7 +301,10 @@ Any write that removes or re-points a transcript mention marks the transcript's 
 same transaction. Every correction path takes locks in this order, so a writer that does not can deadlock with them.
 
 - **Status:** Enforced: the producers are counted exactly in
-  `tests/unit/architecture/test_proximity_single_source_fitness.py`.
+  `tests/unit/architecture/test_proximity_single_source_fitness.py`, and the counter guard checks each producer's order
+  (scopes, then counters, then transcripts, each before its commit). Feature 121 reordered the writers that had it
+  wrong: the scan, re-download, the entity rename and its undo, and the undo of an alias delete; undo-classify now
+  marks its scopes too.
 - **Check:** none on data; that guard.
 - **The global order** (Feature 120): scopes, then entity counters, then transcripts (the finalizer locks them in key
   order), then commit. The finalizer guard checks that every batch commit point marks its scopes before it
@@ -321,7 +344,9 @@ production unannounced, with no dry run and no backup.
 
 - **Status:** Partly enforced. It is enforced for `repair-mentions`
   (`test_mention_repair.py::...::test_a_dry_run_report_equals_the_real_runs_field_by_field`), for `repair-metadata`
-  (`TestRepairMetadata`, in one chunk and several) and for the tag merge preview (`test_preview_equals_actual_merge`). For other bulk commands (scan, enrich, recover, seed, the whitespace
+  (`TestRepairMetadata`, in one chunk and several), for the tag merge preview (`test_preview_equals_actual_merge`), and
+  for `tags recount` and `tags repair-orphans` (`TestRecountRepair` and `TestRepairOrphans` in
+  `tests/integration/services/test_tag_integrity.py`, Feature 121). For other bulk commands (scan, enrich, recover, seed, the whitespace
   backfill), tests show only that a dry run writes nothing.
 - **Check:** each command's own test.
 - **Receipt:** the #426 repair: its production dry run and real run agreed exactly. #293: a dry run projected 94,794
@@ -330,7 +355,8 @@ production unannounced, with no dry run and no backup.
 ### D3: A second run changes nothing
 
 - **Status:** Partly enforced: `repair-mentions` (`test_a_second_run_changes_nothing`, confirmed on production on
-  2026-11-24), `repair-metadata` (`TestRepairMetadata`) and the whitespace backfill. Other bulk commands are not covered.
+  2026-11-24), `repair-metadata` (`TestRepairMetadata`), the whitespace backfill, and
+  `tags recount` and `tags repair-orphans` (Feature 121). Other bulk commands are not covered.
 - **Check:** each command's own test.
 
 ### D4: Before production, compare what users see

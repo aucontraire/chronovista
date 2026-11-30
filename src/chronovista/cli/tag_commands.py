@@ -18,9 +18,11 @@ if TYPE_CHECKING:
 import typer
 from rich.console import Console
 from rich.table import Table
+from sqlalchemy.exc import IntegrityError
 
 from chronovista.cli.errors import display_panel
 from chronovista.config.database import db_manager
+from chronovista.db.models import TAG_ALIAS_FORM_KEY
 from chronovista.models.video_tag import VideoTagSearchFilters
 from chronovista.repositories.video_repository import VideoRepository
 from chronovista.repositories.video_tag_repository import VideoTagRepository
@@ -752,6 +754,25 @@ def _create_tag_management_service() -> TagManagementService:
     )
 
 
+def _alias_form_key_refusal(exc: IntegrityError, action: str) -> typer.Exit:
+    """The exit for a write ``fk_tag_aliases_tag_form`` refused (FR-023a).
+
+    The database's message quotes the alias's form, which is library content, so a
+    fixed message replaces it; any other integrity error is re-raised unchanged.
+    The session scope rolls the write back.
+    """
+    if TAG_ALIAS_FORM_KEY not in str(exc.orig):
+        raise exc
+    display_panel(
+        f"[red]{action} refused: an alias would not match its tag's form. "
+        "Nothing was written.[/red]\n"
+        "Run `chronovista audit-invariants --check G1`.",
+        title=f"{action} Failed",
+        border_style="red",
+    )
+    return typer.Exit(code=1)
+
+
 @tag_app.command("merge")
 def merge_tags(
     sources: list[str] = typer.Argument(
@@ -806,6 +827,8 @@ def merge_tags(
                     f"[red]{e}[/red]", title="Merge Failed", border_style="red"
                 )
                 raise typer.Exit(code=1) from e
+            except IntegrityError as e:
+                raise _alias_form_key_refusal(e, "Merge") from None
 
     asyncio.run(_run())
 
@@ -868,6 +891,8 @@ def split_tag(
                     f"[red]{e}[/red]", title="Split Failed", border_style="red"
                 )
                 raise typer.Exit(code=1) from e
+            except IntegrityError as e:
+                raise _alias_form_key_refusal(e, "Split") from None
 
     asyncio.run(_run())
 
@@ -1145,6 +1170,8 @@ def undo_operation(
                     f"[red]{e}[/red]", title="Undo Not Available", border_style="red"
                 )
                 raise typer.Exit(code=1) from e
+            except IntegrityError as e:
+                raise _alias_form_key_refusal(e, "Undo") from None
 
     asyncio.run(_run())
 
@@ -1527,7 +1554,7 @@ def repair_orphaned_aliases(
         help="Preview the repair without writing to the database.",
     ),
 ) -> None:
-    """Re-point aliases stranded on merged canonical tags at their target.
+    """Repair tag aliases: re-point orphans, fix forms, validate the tag-alias key.
 
     A merge moves the source's aliases to the target. Aliases that were never
     moved sit on a deprecated tag where the canonical relationship cannot reach
@@ -1536,7 +1563,10 @@ def repair_orphaned_aliases(
     only returns active tags.
 
     Each merged tag records its ``merged_into_id``, so the destination is read
-    rather than guessed. Idempotent and safe to re-run.
+    rather than guessed. Aliases on an active or deprecated tag whose normalized
+    form differs from the tag's are given the tag's form. When nothing breaks it
+    any more, the tag-alias key is validated. Idempotent and safe to re-run; exits
+    1 when the key could not be validated.
     """
 
     async def _run() -> None:
@@ -1547,29 +1577,53 @@ def repair_orphaned_aliases(
         async with db_manager.session(echo=False) as session:
             # The service owns the transaction here: a dry run has to roll back
             # inside, so the CLI must not commit on its behalf.
-            report: OrphanRepairReport = await service.repair_orphaned_aliases(
-                session, dry_run=dry_run
-            )
+            try:
+                report: OrphanRepairReport = await service.repair_orphaned_aliases(
+                    session, dry_run=dry_run
+                )
+            except IntegrityError as e:
+                raise _alias_form_key_refusal(e, "Repair") from None
 
             title = (
                 "Orphaned aliases (dry-run) — no changes written"
                 if report.dry_run
                 else "Orphaned aliases repaired"
             )
+            constraint_line = {
+                "validated": "[green]Constraint validated.[/green]",
+                "already_valid": "Constraint already valid.",
+                "would_validate": "Constraint would be validated.",
+                "skipped_violations": (
+                    f"[red]Constraint not validated: {report.violations} aliases "
+                    "still violate it. Run `chronovista audit-invariants --check "
+                    "G1`.[/red]"
+                ),
+                # Named only: the database's error text quotes an alias (FR-023a).
+                "failed": (
+                    f"[red]Constraint validation failed: {TAG_ALIAS_FORM_KEY}. "
+                    "The repairs are committed.[/red]"
+                ),
+            }[report.constraint]
 
-            if report.repaired_count == 0 and report.skipped_count == 0:
-                display_panel(
-                    "No aliases are stranded on merged canonical tags.",
-                    title="Nothing to repair",
-                    border_style="green",
-                )
+            if not report.repaired and not report.skipped:
+                if report.constraint == "already_valid":
+                    display_panel(
+                        "No aliases are stranded on merged canonical tags.",
+                        title="Nothing to repair",
+                        border_style="green",
+                    )
+                    return
+                console.print(constraint_line)
+                if report.key_left_unvalidated:
+                    raise typer.Exit(code=1)
                 return
 
-            if report.repaired:
+            orphans = [r for r in report.repaired if r.kind == "orphan"]
+            if orphans:
                 table = Table(show_header=True, header_style="bold")
                 table.add_column("Alias")
                 table.add_column("Now belongs to")
-                for r in report.repaired:
+                for r in orphans:
                     table.add_row(r.raw_form, r.to_normalized_form)
                 console.print(table)
 
@@ -1577,6 +1631,11 @@ def repair_orphaned_aliases(
                 console.print(
                     f"[yellow]Skipped[/yellow] '{skip.raw_form}': {skip.reason}"
                 )
+
+            # Form fixes are counted, not listed (contracts/cli.md).
+            console.print(f"Forms fixed: {report.forms_fixed}")
+            console.print(f"Tags recounted: {report.tags_recounted}")
+            console.print(constraint_line)
 
             lines = [
                 f"[bold]Repaired:[/bold] {report.repaired_count}",
@@ -1593,5 +1652,7 @@ def repair_orphaned_aliases(
                 title=title,
                 border_style="yellow" if report.dry_run else "green",
             )
+            if report.key_left_unvalidated:
+                raise typer.Exit(code=1)
 
     asyncio.run(_run())

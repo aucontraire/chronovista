@@ -87,13 +87,17 @@ def _alembic(url: str, *args: str) -> str:
 
 @pytest.fixture
 def engine(scratch_url: str) -> Iterator[Engine]:
-    """Engine on the scratch DB; guarantees the DB is back at head after the test."""
+    """Engine on the scratch DB; leaves it at this migration's revision afterwards.
+
+    Tests pin ``_REVISION``, not ``head``, so a later migration (Feature 121's, say)
+    doesn't change what they measure.
+    """
     eng = create_engine(scratch_url)
     try:
         yield eng
     finally:
         eng.dispose()
-        _alembic(scratch_url, "upgrade", "head")
+        _alembic(scratch_url, "upgrade", _REVISION)
 
 
 def _current(engine: Engine) -> str:
@@ -218,7 +222,7 @@ def _seed_parents(engine: Engine) -> dict[str, Any]:
 
 class TestUpgradeShape:
     def test_scope_state_table_and_checks(self, engine: Engine) -> None:
-        _alembic(engine.url.render_as_string(hide_password=False), "upgrade", "head")
+        _alembic(engine.url.render_as_string(hide_password=False), "upgrade", _REVISION)
         assert _current(engine) == _REVISION
         tables = _tables(engine)
         assert "proximity_scope_states" in tables
@@ -263,7 +267,7 @@ class TestUpgradeShape:
         assert not {n for n in names if n.startswith("proximity_dirty_scopes")}
 
     def test_scope_state_checks_enforced(self, engine: Engine) -> None:
-        _alembic(engine.url.render_as_string(hide_password=False), "upgrade", "head")
+        _alembic(engine.url.render_as_string(hide_password=False), "upgrade", _REVISION)
         _seed_parents(engine)
         insert = (
             "INSERT INTO proximity_scope_states (video_id, language_code, revision, "
@@ -287,7 +291,7 @@ class TestUpgradeShape:
             )
 
     def test_run_status_check_accepts_new_statuses(self, engine: Engine) -> None:
-        _alembic(engine.url.render_as_string(hide_password=False), "upgrade", "head")
+        _alembic(engine.url.render_as_string(hide_password=False), "upgrade", _REVISION)
         insert = (
             "INSERT INTO proximity_generation_runs (id, status, generator_version) "
             "VALUES (:id, :s, 'v-test')"
@@ -303,7 +307,7 @@ class TestUpgradeShape:
 class TestPopulatedDowngrade:
     def test_downgrade_semantics(self, engine: Engine) -> None:
         url = engine.url.render_as_string(hide_password=False)
-        _alembic(url, "upgrade", "head")
+        _alembic(url, "upgrade", _REVISION)
         seeded = _seed_parents(engine)
         with engine.begin() as conn:
             for status in ("incomplete", "abandoned", "completed"):
@@ -371,7 +375,7 @@ class TestPopulatedDowngrade:
         } <= {n for n, _ in _legacy_constraints(engine)}
 
         # Re-upgrading the populated database keeps the surviving stale scope.
-        _alembic(url, "upgrade", "head")
+        _alembic(url, "upgrade", _REVISION)
         with engine.connect() as conn:
             row = conn.execute(
                 text(
@@ -405,18 +409,18 @@ def _legacy_constraints(engine: Engine) -> list[tuple[str, str]]:
 class TestRoundTrip:
     def test_upgrade_downgrade_upgrade_shape_is_stable(self, engine: Engine) -> None:
         url = engine.url.render_as_string(hide_password=False)
-        _alembic(url, "upgrade", "head")
+        _alembic(url, "upgrade", _REVISION)
         first = _shape(engine)
 
         _alembic(url, "downgrade", _PARENT_REVISION)
         legacy_before = _shape(engine)
         assert "proximity_scope_states" not in legacy_before
 
-        _alembic(url, "upgrade", "head")
+        _alembic(url, "upgrade", _REVISION)
         assert _current(engine) == _REVISION
         assert _shape(engine) == first
 
         # Downgrade is also stable: a second cycle lands on the identical legacy shape.
         _alembic(url, "downgrade", _PARENT_REVISION)
         assert _shape(engine) == legacy_before
-        _alembic(url, "upgrade", "head")
+        _alembic(url, "upgrade", _REVISION)

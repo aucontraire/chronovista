@@ -2046,6 +2046,33 @@ class TestUndoSplit:
         with pytest.raises(ValueError, match="subsequent operation"):
             await service._undo_split(mock_session, log_entry)
 
+    async def test_undo_split_refuses_when_the_original_tag_is_gone(
+        self,
+        service: TagManagementService,
+        mock_canonical_tag_repo: AsyncMock,
+        mock_session: AsyncMock,
+    ) -> None:
+        """A missing original tag fails the undo before moving any alias (FR-012)."""
+        log_entry = _make_operation_log(
+            operation_type="split",
+            rolled_back=False,
+            rollback_data={
+                "original_canonical_id": str(uuid.uuid4()),
+                "created_canonical_id": str(uuid.uuid4()),
+                "moved_alias_ids": [str(uuid.uuid4())],
+            },
+        )
+        mock_canonical_tag_repo.get.return_value = None
+        no_subsequent_ops = MagicMock()
+        no_subsequent_ops.scalars.return_value.all.return_value = []
+        mock_session.execute = AsyncMock(return_value=no_subsequent_ops)
+
+        with pytest.raises(ValueError, match="original tag .* not found"):
+            await service._undo_split(mock_session, log_entry)
+
+        # Only the FR-012a check ran; no alias was moved.
+        assert mock_session.execute.await_count == 1
+
 
 # ===========================================================================
 # TestUndo (dispatch)
@@ -2061,6 +2088,7 @@ class TestUndo:
     - Undo split dispatch
     - Already-undone operation rejection
     - Non-existent operation rejection
+    - Undo merge refused when a source tag is gone (Feature 121)
     """
 
     async def test_undo_non_existent_operation_raises(
@@ -2293,6 +2321,41 @@ class TestUndo:
 
         assert log_entry.rolled_back is True
         assert log_entry.rolled_back_at is not None
+
+    async def test_undo_merge_refuses_when_a_source_tag_is_gone(
+        self,
+        service: TagManagementService,
+        mock_canonical_tag_repo: AsyncMock,
+        mock_operation_log_repo: AsyncMock,
+        mock_session: AsyncMock,
+    ) -> None:
+        """A missing source tag fails the undo before any write (Feature 121, FR-012).
+
+        The old fallback wrote the aliases' foreign key to the missing tag, which the
+        database rejects, so it could only fail with a database error.
+        """
+        source_id = uuid.uuid4()
+        log_entry = _make_operation_log(
+            operation_type="merge",
+            rolled_back=False,
+            rollback_data={
+                "sources": [
+                    {
+                        "canonical_tag_id": str(source_id),
+                        "alias_ids": [str(uuid.uuid4())],
+                    }
+                ],
+                "target": {"canonical_tag_id": str(uuid.uuid4())},
+            },
+        )
+        mock_operation_log_repo.get.return_value = log_entry
+        mock_canonical_tag_repo.get.return_value = None
+        mock_session.execute = AsyncMock()
+
+        with pytest.raises(ValueError, match="original tag .* not found"):
+            await service.undo(mock_session, uuid.uuid4())
+
+        mock_session.execute.assert_not_awaited()
 
 
 # ===========================================================================
@@ -3508,10 +3571,13 @@ class TestDeprecate:
         )
         mock_canonical_tag_repo.get.return_value = tag
         mock_session.add = MagicMock()
+        service._recalculate_counts = AsyncMock(return_value=(1, 0))  # type: ignore[method-assign]
 
         result = await service._undo_deprecate(mock_session, log_entry)
 
         assert tag.status == "active"
+        # Its counts weren't maintained while deprecated (Feature 121)
+        service._recalculate_counts.assert_awaited_once_with(mock_session, canonical_id)
         assert isinstance(result, str)
         assert "oldtag" in result
         assert "active" in result

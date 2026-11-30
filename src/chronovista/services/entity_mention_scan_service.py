@@ -1110,11 +1110,11 @@ class EntityMentionScanService:
                     matched_video_ids.add(m.video_id)
 
                 if not dry_run:
-                    # (#291) Per-batch, resumable-unit write: under --full, delete
-                    # this batch's existing transcript mentions and re-insert the
-                    # freshly detected ones, then recompute counters for every
-                    # entity this batch changed, and COMMIT — all together. The
-                    # entities whose counts change are those matched now PLUS any
+                    # (#291) Per-batch, resumable-unit write: mark scopes; under
+                    # --full, delete this batch's existing transcript mentions and
+                    # re-insert the freshly detected ones, then recompute counters
+                    # for every entity this batch changed, and COMMIT — all together.
+                    # The entities whose counts change are those matched now PLUS any
                     # whose mentions this batch deletes (so an entity that matched
                     # nothing new but lost mentions is still made consistent).
                     batch_segment_ids = [r.id for r in batch_rows]
@@ -1129,6 +1129,31 @@ class EntityMentionScanService:
                             entity_ids=scoped_entity_ids,
                         )
                         batch_touched.update(delete_affected)
+
+                    # Feature 116 (T010): mark the (video, language) scopes this batch
+                    # changes stale, committed with the batch so invalidation is as
+                    # durable as the mention write. Inserts come from the new mentions;
+                    # pure removals (a --full delete that re-inserts nothing for a
+                    # scope) are covered by the scanned segments when a delete occurs.
+                    # Marked first: lock order P1 (Feature 121 FR-008a).
+                    batch_scopes: set[tuple[str, str]] = {
+                        (m.video_id, m.language_code)
+                        for m in batch_mentions
+                        if m.language_code is not None
+                    }
+                    if full_rescan and delete_affected:
+                        batch_scopes.update(
+                            (r.video_id, r.language_code) for r in batch_rows
+                        )
+                    for scope_video_id, scope_language in sorted(batch_scopes):
+                        await self._proximity_repo.invalidate_proximity_scopes(
+                            session,
+                            video_id=scope_video_id,
+                            language_code=scope_language,
+                            reason="scan",
+                        )
+
+                    if full_rescan:
                         await self._mention_repo.delete_transcript_mentions_by_segments(
                             session,
                             segment_ids=batch_segment_ids,
@@ -1150,28 +1175,6 @@ class EntityMentionScanService:
                         )
                         await self._mention_repo.update_alias_counters(
                             session, list(batch_touched)
-                        )
-
-                    # Feature 116 (T010): mark the (video, language) scopes this batch
-                    # changed stale, committed with the batch so invalidation is as
-                    # durable as the mention write. Inserts come from the new mentions;
-                    # pure removals (a --full delete that re-inserts nothing for a
-                    # scope) are covered by the scanned segments when a delete occurred.
-                    batch_scopes: set[tuple[str, str]] = {
-                        (m.video_id, m.language_code)
-                        for m in batch_mentions
-                        if m.language_code is not None
-                    }
-                    if full_rescan and delete_affected:
-                        batch_scopes.update(
-                            (r.video_id, r.language_code) for r in batch_rows
-                        )
-                    for scope_video_id, scope_language in sorted(batch_scopes):
-                        await self._proximity_repo.invalidate_proximity_scopes(
-                            session,
-                            video_id=scope_video_id,
-                            language_code=scope_language,
-                            reason="scan",
                         )
 
                     # Commit this batch's work as one durable unit (#291).
@@ -1683,6 +1686,14 @@ class EntityMentionScanService:
                     session, segment_ids=seg_ids, entity_ids=scoped_entity_ids
                 )
                 touched.update(delete_affected)
+            # Feature 116 (T010): a spanning-mention add/remove changes proximity too,
+            # so mark this transcript's (video, language) stale when it mutates.
+            # Marked first: lock order P1 (Feature 121 FR-008a).
+            if mentions or delete_affected or suppression_targets:
+                await self._proximity_repo.invalidate_proximity_scopes(
+                    session, video_id=video_id, language_code=lang, reason="scan"
+                )
+            if full_rescan:
                 await self._mention_repo.delete_spanning_mentions_by_segments(
                     session, segment_ids=seg_ids, entity_ids=scoped_entity_ids
                 )
@@ -1704,12 +1715,6 @@ class EntityMentionScanService:
             if touched:
                 await self._mention_repo.update_entity_counters(session, list(touched))
                 await self._mention_repo.update_alias_counters(session, list(touched))
-            # Feature 116 (T010): a spanning-mention add/remove changes proximity too,
-            # so mark this transcript's (video, language) stale when it mutated.
-            if mentions or delete_affected or suppression_targets:
-                await self._proximity_repo.invalidate_proximity_scopes(
-                    session, video_id=video_id, language_code=lang, reason="scan"
-                )
             await session.commit()
 
     async def audit_unregistered_mentions(

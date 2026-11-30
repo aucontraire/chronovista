@@ -28,6 +28,7 @@ from typing import Any
 import factory
 from factory import LazyFunction
 from factory import Sequence as FactorySequence
+from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 from uuid_utils import uuid7
 
@@ -406,3 +407,42 @@ async def seed_mention_association(
         )
     await session.commit()
     return entity
+
+
+async def seed_alias_with_wrong_form(
+    session: AsyncSession,
+    *,
+    raw_form: str,
+    normalized_form: str,
+    canonical_tag_id: uuid.UUID,
+) -> uuid.UUID:
+    """Persist a tag alias whose form differs from its tag's (a G1 violation).
+
+    ``fk_tag_aliases_tag_form`` refuses such a row (Feature 121), and integration schemas
+    are built valid by ``create_all``. Production holds historical violations under the
+    key added ``NOT VALID``; this reproduces that state: drop the key, insert, re-add it
+    ``NOT VALID``, all in the caller's transaction (Postgres DDL is transactional). For
+    the function-scoped schema only (``tests/integration/conftest.py``): under a
+    session-scoped one, a commit would leave the key unvalidated for later tests.
+
+    Returns the alias id.
+    """
+    await session.execute(
+        text("ALTER TABLE tag_aliases DROP CONSTRAINT fk_tag_aliases_tag_form")
+    )
+    alias = TagAliasDBFactory.build(
+        raw_form=raw_form,
+        normalized_form=normalized_form,
+        canonical_tag_id=canonical_tag_id,
+    )
+    session.add(alias)
+    await session.flush()
+    await session.execute(
+        text(
+            "ALTER TABLE tag_aliases ADD CONSTRAINT fk_tag_aliases_tag_form "
+            "FOREIGN KEY (canonical_tag_id, normalized_form) "
+            "REFERENCES canonical_tags (id, normalized_form) "
+            "ON DELETE CASCADE NOT VALID"
+        )
+    )
+    return uuid.UUID(str(alias.id))

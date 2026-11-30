@@ -1979,6 +1979,7 @@ async def create_entity_alias(
     await EntityPairProximityRepository().invalidate_proximity_scopes(
         session, entity_id=parsed_entity_id, reason="alias"
     )
+    await EntityMentionRepository().update_entity_counters(session, [parsed_entity_id])
     await session.commit()
     await session.refresh(db_alias)
 
@@ -2022,7 +2023,8 @@ async def update_entity_alias(
     matching-rule changes (text/case) take effect only when a scan next runs. A
     caller that wants the change reflected must follow with a full rescan; an
     incremental scan only adds, so it would never retract mentions the previous
-    rule produced.
+    rule produced. A rename does change at once which existing mentions count toward
+    the entity's stored mention and video counts, so those are recounted here.
 
     Parameters
     ----------
@@ -2090,6 +2092,11 @@ async def update_entity_alias(
         # Feature 117: a renamed alias changes the entity's visible names.
         await EntityPairProximityRepository().invalidate_proximity_scopes(
             session, entity_id=alias.entity_id, reason="alias"
+        )
+        # The rename is an unflushed attribute change; the recount must see it.
+        await session.flush()
+        await EntityMentionRepository().update_entity_counters(
+            session, [alias.entity_id]
         )
 
     if body.alias_type is not None:

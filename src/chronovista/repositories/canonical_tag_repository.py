@@ -8,44 +8,108 @@ deduplicated form of video tags with lifecycle management and merge tracking.
 from __future__ import annotations
 
 import uuid
-from typing import Any
+from collections.abc import Collection, Sequence
+from typing import Any, Literal, overload
 
-from sqlalchemy import case, desc, distinct, exists, func, or_, select, union
+from sqlalchemy import case, desc, distinct, exists, func, or_, select, text, union
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased, selectinload
-from sqlalchemy.sql import Select
+from sqlalchemy.sql import ColumnElement, Select
 
+from chronovista.db.models import TAG_ALIAS_FORM_KEY, VideoTag
 from chronovista.db.models import CanonicalTag as CanonicalTagDB
 from chronovista.db.models import TagAlias as TagAliasDB
 from chronovista.db.models import TagOperationLog as TagOperationLogDB
 from chronovista.db.models import Video as VideoDB
-from chronovista.db.models import VideoTag
 from chronovista.models.canonical_tag import CanonicalTagCreate, CanonicalTagUpdate
+from chronovista.models.enums import TagStatus
 from chronovista.repositories.base import BaseSQLAlchemyRepository
 
 
-def tag_alias_count_query() -> Select[tuple[uuid.UUID, int]]:
+def tag_alias_count_query(
+    tag_ids: Sequence[uuid.UUID] | None = None,
+) -> Select[tuple[uuid.UUID, int]]:
     """Each canonical tag's alias count, from its ``tag_aliases`` rows.
 
-    The one home of the tag-counter rule, shared by the operator recount
-    (``TagBackfillService.run_recount``) and the invariant audit (register G3).
+    The one home of the tag-counter rule, shared by every writer of the stored counts
+    and by the invariant audit (register G3). A tag with no aliases has no row; writers
+    write 0 for it. ``tag_ids`` limits the count to those tags. An alias belongs to
+    exactly one tag, so summing these rows over several tags is exact.
     """
-    return select(
+    stmt = select(
         TagAliasDB.canonical_tag_id, func.count().label("alias_count")
     ).group_by(TagAliasDB.canonical_tag_id)
+    if tag_ids is not None:
+        stmt = stmt.where(TagAliasDB.canonical_tag_id.in_(tag_ids))
+    return stmt
 
 
-def tag_video_count_query() -> Select[tuple[uuid.UUID, int]]:
+@overload
+def tag_video_count_query(
+    tag_ids: Sequence[uuid.UUID] | None = None, *, grouped: Literal[True] = True
+) -> Select[tuple[uuid.UUID, int]]: ...
+
+
+@overload
+def tag_video_count_query(
+    tag_ids: Sequence[uuid.UUID] | None = None, *, grouped: Literal[False]
+) -> Select[tuple[int]]: ...
+
+
+def tag_video_count_query(
+    tag_ids: Sequence[uuid.UUID] | None = None, *, grouped: bool = True
+) -> Select[tuple[uuid.UUID, int]] | Select[tuple[int]]:
     """Each canonical tag's video count: distinct videos whose tag is one of its
     aliases' raw forms (an exact match, the same join every tag surface uses).
+
+    A tag with no videos has no row; writers write 0 for it. ``tag_ids`` limits the
+    count to those tags. ``grouped=False`` counts the distinct videos over all of them
+    together, once each, as a merge of those tags would (the merge preview).
+    """
+    video_count = func.count(distinct(VideoTag.video_id)).label("video_count")
+    on_raw_form = VideoTag.tag == TagAliasDB.raw_form
+    if not grouped:
+        across = select(video_count).join_from(TagAliasDB, VideoTag, on_raw_form)
+        if tag_ids is not None:
+            across = across.where(TagAliasDB.canonical_tag_id.in_(tag_ids))
+        return across
+    per_tag = select(TagAliasDB.canonical_tag_id, video_count).join(
+        VideoTag, on_raw_form
+    )
+    if tag_ids is not None:
+        per_tag = per_tag.where(TagAliasDB.canonical_tag_id.in_(tag_ids))
+    return per_tag.group_by(TagAliasDB.canonical_tag_id)
+
+
+def alias_form_differs() -> ColumnElement[bool]:
+    """Predicate: the tag alias's normalized form is not its tag's (register G1).
+
+    The rule ``fk_tag_aliases_tag_form`` enforces, for a statement that joins
+    ``tag_aliases`` to ``canonical_tags``: the G1 audit, the key's violation count, and
+    the orphan repair's form fixes. One home, so the dry run's "would validate" (the
+    count minus what the repair plans to fix) can't drift from the real run (D2).
+    """
+    return TagAliasDB.normalized_form != CanonicalTagDB.normalized_form
+
+
+def alias_on_live_tag() -> ColumnElement[bool]:
+    """Predicate: the tag alias row belongs to a tag that is not merged (register G1).
+
+    The ONE rule for which tag aliases may associate an entity with videos, shared by
+    every alias arm (the five in ``EntityMentionRepository`` and the pre-approval
+    footprint here). A merged tag owns no aliases by G1, but undoing an orphan repair
+    puts aliases back on one deliberately, so the arms exclude them rather than trust
+    the data. Aliases of active and deprecated tags still associate. Correlated to
+    ``tag_aliases`` explicitly, so an arm that also joins ``canonical_tags`` can't turn
+    it into a self-match.
     """
     return (
-        select(
-            TagAliasDB.canonical_tag_id,
-            func.count(distinct(VideoTag.video_id)).label("video_count"),
+        exists()
+        .where(
+            CanonicalTagDB.id == TagAliasDB.canonical_tag_id,
+            CanonicalTagDB.status != TagStatus.MERGED.value,
         )
-        .join(VideoTag, VideoTag.tag == TagAliasDB.raw_form)
-        .group_by(TagAliasDB.canonical_tag_id)
+        .correlate(TagAliasDB)
     )
 
 
@@ -551,6 +615,7 @@ class CanonicalTagRepository(
             .join(VideoTag, VideoTag.tag == TagAliasDB.raw_form)
             .join(VideoDB, VideoDB.video_id == VideoTag.video_id)
             .where(TagAliasDB.normalized_form == normalized_form)
+            .where(alias_on_live_tag())
         )
         if not include_unavailable:
             query = query.where(VideoDB.availability_status == "available")
@@ -654,9 +719,11 @@ class CanonicalTagRepository(
     # that break the rule; nothing here writes.
 
     async def alias_placement_violations(self, session: AsyncSession) -> set[str]:
-        """G1: aliases on a merged tag, or on an active tag with another normalized form.
+        """G1: aliases on a merged tag, or on any other tag with another normalized form.
 
-        Aliases on a deprecated tag are allowed: deprecation keeps them by design.
+        Deprecation keeps a tag's aliases by design, but they still carry its form, as
+        the composite key ``fk_tag_aliases_tag_form`` requires of every alias (Feature
+        121).
         """
         result = await session.execute(
             select(TagAliasDB.id)
@@ -664,12 +731,63 @@ class CanonicalTagRepository(
             .where(
                 or_(
                     CanonicalTagDB.status == "merged",
-                    (CanonicalTagDB.status == "active")
-                    & (TagAliasDB.normalized_form != CanonicalTagDB.normalized_form),
+                    alias_form_differs(),
                 )
             )
         )
         return {str(alias_id) for alias_id in result.scalars().all()}
+
+    async def alias_form_key_is_valid(self, session: AsyncSession) -> bool:
+        """Whether ``fk_tag_aliases_tag_form`` has been validated (FR-020).
+
+        The migration adds it ``NOT VALID``: new and changed rows are checked, existing
+        ones are not, until ``validate_alias_form_key`` runs.
+        """
+        valid: bool = (
+            await session.execute(
+                text(
+                    "SELECT convalidated FROM pg_constraint "
+                    "WHERE conname = :name AND conrelid = 'tag_aliases'::regclass"
+                ),
+                {"name": TAG_ALIAS_FORM_KEY},
+            )
+        ).scalar_one()
+        return valid
+
+    async def alias_form_key_violations(
+        self, session: AsyncSession, *, excluding: Collection[uuid.UUID] = ()
+    ) -> int:
+        """How many aliases ``fk_tag_aliases_tag_form`` would refuse, by its own rule.
+
+        An alias whose form differs from its tag's, whatever the tag's status. An alias
+        on a merged tag with that tag's form is allowed by the key (G1 still flags it).
+        ``excluding`` leaves out aliases a pending repair will fix (the dry run).
+        """
+        stmt = (
+            select(func.count())
+            .select_from(TagAliasDB)
+            .join(CanonicalTagDB, CanonicalTagDB.id == TagAliasDB.canonical_tag_id)
+            .where(alias_form_differs())
+        )
+        if excluding:
+            stmt = stmt.where(TagAliasDB.id.not_in(list(excluding)))
+        count: int = (await session.execute(stmt)).scalar_one()
+        return count
+
+    async def validate_alias_form_key(self, session: AsyncSession) -> None:
+        """Validate ``fk_tag_aliases_tag_form`` (FR-020).
+
+        ``VALIDATE CONSTRAINT`` takes SHARE UPDATE EXCLUSIVE on ``tag_aliases``: it
+        blocks schema changes only, not reads or writes. The scan of every alias can
+        outlast the app's 60 s statement timeout, so this transaction allows 10 minutes;
+        waiting for the lock behind a schema change is capped at 30 s, so the command
+        fails (and can be re-run) instead of hanging.
+        """
+        await session.execute(text("SET LOCAL statement_timeout = '10min'"))
+        await session.execute(text("SET LOCAL lock_timeout = '30s'"))
+        await session.execute(
+            text(f"ALTER TABLE tag_aliases VALIDATE CONSTRAINT {TAG_ALIAS_FORM_KEY}")
+        )
 
     async def merge_state_violations(self, session: AsyncSession) -> set[str]:
         """G2: merged tags that point nowhere, at themselves, keep an entity link or own

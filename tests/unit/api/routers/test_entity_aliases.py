@@ -22,11 +22,12 @@ Coverage targets
 from __future__ import annotations
 
 import uuid
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Iterator
 from datetime import UTC, datetime
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import pytest
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -125,6 +126,18 @@ def _make_alias_db_row(
     return row
 
 
+@pytest.fixture(autouse=True)
+def _no_recount() -> Iterator[None]:
+    """The alias endpoints recount the entity (Feature 121); its SQL is the mention
+    repository's to test, so these router tests patch it out."""
+    with patch(
+        "chronovista.api.routers.entity_mentions.EntityMentionRepository."
+        "update_entity_counters",
+        new=AsyncMock(),
+    ):
+        yield
+
+
 # ---------------------------------------------------------------------------
 # Session factory helpers
 # ---------------------------------------------------------------------------
@@ -135,10 +148,12 @@ def _make_session_entity_found(
 ) -> AsyncMock:
     """Build a mock AsyncSession for the happy path.
 
-    The endpoint executes three DB calls in sequence:
-    1. SELECT NamedEntity by id               → entity_row
-    2. SELECT EntityAlias by (entity_id, alias_name_normalized) for dup check → None
-    3. _alias_repo.create() inserts the row  → alias_row (handled via repo mock)
+    The endpoint's session calls, in sequence:
+    1. SELECT NamedEntity by id → entity_row
+    2. the proximity scope invalidation → a result nobody reads
+
+    The duplicate check and the insert go through the mocked alias repository, and the
+    entity recount is patched out (``_no_recount``).
 
     Parameters
     ----------

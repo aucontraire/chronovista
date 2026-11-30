@@ -1191,6 +1191,13 @@ class TranscriptService(TranscriptServiceInterface):
         """
         Update a transcript segment's raw text with re-download protection.
 
+        **Unreachable: nothing in ``src/`` calls it.** A re-download replaces the
+        transcript's segments wholesale (``VideoTranscriptRepository.create_or_update``),
+        and a corrected transcript is protected only by
+        ``transcript_corrections.segment_id ON DELETE RESTRICT``, which refuses the
+        replacement. Reconciling corrections onto re-downloaded segments is superseded
+        by #126's design; this helper stays until #126 decides (register T3).
+
         Implements FR-015 and FR-016 from Feature 033: if a segment has an
         existing manual correction (has_correction=True), the corrected_text is
         preserved by default so that human corrections are not silently lost
@@ -1206,9 +1213,7 @@ class TranscriptService(TranscriptServiceInterface):
         force_overwrite : bool, optional
             When True, bypass correction protection: clear ``corrected_text``,
             set ``has_correction = False``, and update ``text`` with
-            ``new_text``.  Callers MUST recompute the parent transcript's
-            ``has_corrections`` / ``correction_count`` after processing all
-            segments.  Defaults to False.
+            ``new_text``.  Defaults to False.
 
         Notes
         -----
@@ -1219,9 +1224,9 @@ class TranscriptService(TranscriptServiceInterface):
         - When the segment has no correction, the update proceeds silently.
         - This method does **not** touch the database; it only mutates the
           in-memory object.  The caller is responsible for flushing/committing.
-        - Recomputation of transcript-level ``has_corrections`` and
-          ``correction_count`` after a force-overwrite is the caller's
-          responsibility (EC-FORCE-OVERWRITE-AUDIT).
+        - A transcript's ``has_corrections``, ``correction_count`` and full text are
+          written only by ``TranscriptSegmentRepository.finalize_transcripts``
+          (register T1, T7), which a caller must run after a force-overwrite.
         """
         if segment.has_correction:
             if force_overwrite:

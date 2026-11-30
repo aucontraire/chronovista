@@ -1067,8 +1067,11 @@ class NamedEntity(Base):
     merged_into: Mapped[NamedEntity | None] = relationship(
         "NamedEntity", remote_side="NamedEntity.id"
     )
+    # The database's ON DELETE CASCADE removes an entity's mentions. Without
+    # passive_deletes the ORM would first set their NOT NULL entity_id to NULL,
+    # so deleting an entity that has mentions would fail (Feature 121, FR-005a).
     mentions: Mapped[list[EntityMention]] = relationship(
-        "EntityMention", back_populates="entity", lazy="select"
+        "EntityMention", back_populates="entity", lazy="select", passive_deletes=True
     )
 
 
@@ -1317,11 +1320,20 @@ class CanonicalTag(Base):
             postgresql_ops={"normalized_form": "gin_trgm_ops"},
         ),
         Index("idx_canonical_tags_video_count_desc", text("video_count DESC")),
+        # Redundant for uniqueness (id is the key); the target of tag_aliases'
+        # (canonical_tag_id, normalized_form) foreign key, which must reference a
+        # unique constraint on exactly those columns (register G1, Feature 121).
+        UniqueConstraint(
+            "id", "normalized_form", name="uq_canonical_tags_id_normalized_form"
+        ),
     )
 
     # Relationships
     aliases: Mapped[list[TagAlias]] = relationship(
-        "TagAlias", back_populates="canonical_tag", cascade="all, delete-orphan"
+        "TagAlias",
+        back_populates="canonical_tag",
+        cascade="all, delete-orphan",
+        foreign_keys="TagAlias.canonical_tag_id",
     )
     entity: Mapped[NamedEntity | None] = relationship(
         "NamedEntity", back_populates="canonical_tags", foreign_keys=[entity_id]
@@ -1920,6 +1932,12 @@ class ProximityGenerationRun(Base):
     )
 
 
+# The key an alias carries its tag's form by (register G1). Named once: code that
+# validates it or recognizes its errors refers to it here (the migration keeps a
+# literal, as migrations don't import application code).
+TAG_ALIAS_FORM_KEY = "fk_tag_aliases_tag_form"
+
+
 class TagAlias(Base):
     """Raw tag forms mapped to their canonical representation."""
 
@@ -1985,11 +2003,19 @@ class TagAlias(Base):
             "raw_form",
             postgresql_ops={"raw_form": "varchar_pattern_ops"},
         ),
+        # An alias carries its tag's normalized form (register G1, Feature 121). The
+        # migration adds it NOT VALID; ``tags repair-orphans`` validates it.
+        ForeignKeyConstraint(
+            ["canonical_tag_id", "normalized_form"],
+            ["canonical_tags.id", "canonical_tags.normalized_form"],
+            name=TAG_ALIAS_FORM_KEY,
+            ondelete="CASCADE",
+        ),
     )
 
     # Relationships
     canonical_tag: Mapped[CanonicalTag] = relationship(
-        "CanonicalTag", back_populates="aliases"
+        "CanonicalTag", back_populates="aliases", foreign_keys=[canonical_tag_id]
     )
 
 

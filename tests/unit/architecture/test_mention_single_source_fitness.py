@@ -26,6 +26,8 @@ second ``detect_in_text`` call to the batch writer turns the detection test red.
 
 from __future__ import annotations
 
+import ast
+import re
 from pathlib import Path
 
 import chronovista
@@ -119,3 +121,106 @@ def test_no_private_copy_of_the_counting_method_arm() -> None:
     assert _count('detection_method == "asr_match"') == {
         "repositories/entity_mention_repository.py": 1
     }
+
+
+# Which tag aliases the alias arm of association may read (C1; Feature 121, FR-013):
+# never one on a merged tag. Every function in src/ that joins video tags to tag
+# aliases by raw form is listed: the alias arms must call ``alias_on_live_tag()``
+# (its docstring says why); every other such join states why it needn't. A new join
+# fails this test until it is classified, wherever it lives.
+_USES_PREDICATE = "uses alias_on_live_tag()"
+_CANONICAL_ARM = "canonical arm: associates through canonical_tags.entity_id; a merged tag has none (G2)"
+_TAG_CENTRIC = "tag-centric: a tag's own aliases or videos, no entity association"
+_ALIAS_TAG_JOINS = {
+    (
+        "repositories/canonical_tag_repository.py",
+        "get_name_matched_video_ids",
+    ): _USES_PREDICATE,
+    ("repositories/entity_mention_repository.py", "_alias_tag_pairs"): _USES_PREDICATE,
+    (
+        "repositories/entity_mention_repository.py",
+        "_alias_tag_pairs_in_videos",
+    ): _USES_PREDICATE,
+    (
+        "repositories/entity_mention_repository.py",
+        "get_channel_entity_rankings",
+    ): _USES_PREDICATE,
+    (
+        "repositories/entity_mention_repository.py",
+        "_video_tag_entity_ids",
+    ): _USES_PREDICATE,
+    (
+        "repositories/entity_mention_repository.py",
+        "_get_alias_matched_tag_video_ids",
+    ): _USES_PREDICATE,
+    (
+        "repositories/entity_mention_repository.py",
+        "_canonical_tag_assoc_stmt",
+    ): _CANONICAL_ARM,
+    (
+        "repositories/entity_mention_repository.py",
+        "get_entity_video_ids",
+    ): _CANONICAL_ARM,
+    (
+        "repositories/entity_mention_repository.py",
+        "_get_tag_associated_video_ids",
+    ): _CANONICAL_ARM,
+    ("repositories/canonical_tag_repository.py", "tag_video_count_query"): _TAG_CENTRIC,
+    (
+        "repositories/canonical_tag_repository.py",
+        "get_videos_by_normalized_form",
+    ): _TAG_CENTRIC,
+    (
+        "repositories/canonical_tag_repository.py",
+        "get_video_ids_by_normalized_form",
+    ): _TAG_CENTRIC,
+    (
+        "repositories/canonical_tag_repository.py",
+        "build_canonical_tag_video_subqueries",
+    ): _TAG_CENTRIC,
+    (
+        "repositories/video_tag_repository.py",
+        "get_unresolved_tags_with_counts",
+    ): _TAG_CENTRIC,
+    ("services/onboarding_service.py", "_count_unresolved_tags"): _TAG_CENTRIC,
+}
+
+
+def _functions_joining_video_tags_to_tag_aliases() -> dict[tuple[str, str], str]:
+    """Each function whose body names a tag alias's raw form and a video tag."""
+    found: dict[tuple[str, str], str] = {}
+    for path in _SRC.rglob("*.py"):
+        if "docs" in path.relative_to(_SRC).parts:
+            continue
+        source = path.read_text(encoding="utf-8")
+        if "raw_form" not in source:
+            continue
+        for node in ast.walk(ast.parse(source)):
+            if not isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
+                continue
+            body = ast.get_source_segment(source, node) or ""
+            if re.search(r"TagAlias\w*\.raw_form", body) and "VideoTag" in body:
+                found[(path.relative_to(_SRC).as_posix(), node.name)] = body
+    return found
+
+
+def test_every_alias_tag_join_is_classified() -> None:
+    found = _functions_joining_video_tags_to_tag_aliases()
+    assert set(found) == set(_ALIAS_TAG_JOINS), (
+        "The functions joining video tags to tag aliases changed. An alias arm of "
+        "entity association must call alias_on_live_tag(); any other join states why "
+        f"it needn't. Unclassified: {sorted(set(found) - set(_ALIAS_TAG_JOINS))}; "
+        f"gone: {sorted(set(_ALIAS_TAG_JOINS) - set(found))}"
+    )
+
+
+def test_the_alias_arms_read_only_live_tags_aliases() -> None:
+    """Mutation-verified (Feature 121): removing ``.where(alias_on_live_tag())`` from
+    one arm turns this red."""
+    found = _functions_joining_video_tags_to_tag_aliases()
+    missing = [
+        key
+        for key, reason in _ALIAS_TAG_JOINS.items()
+        if reason == _USES_PREDICATE and "alias_on_live_tag()" not in found.get(key, "")
+    ]
+    assert missing == [], f"alias arms without alias_on_live_tag(): {missing}"

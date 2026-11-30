@@ -97,6 +97,51 @@ written, and running it again finishes the rest.
 a segment twice adds a version to its history but leaves the count the same, and reverting a segment to its original
 text lowers it by one.
 
+## Repair tag aliases and counts
+
+The `G1` check reports tag aliases that sit on a merged tag, or whose normalized form differs from their tag's. The
+`G3` check reports tags whose stored alias or video count differs from a recount. Before 0.135.0 the orphan repair
+moved aliases without recounting, and some paths left an alias's form behind its tag's. Repair both once, aliases
+first, because re-pointing an alias changes its new tag's counts:
+
+```bash
+# 1. Back up the database first, then save a run
+chronovista audit-invariants --save backups/audit-before-tags.json
+
+# 2. Aliases (G1): see what would change, then repair
+chronovista tags repair-orphans --dry-run
+chronovista tags repair-orphans
+
+# 3. Counts (G3): see what would change, then repair
+chronovista tags recount --dry-run
+chronovista tags recount
+
+# 4. Confirm: G1 and G3 resolved, nothing new
+chronovista audit-invariants --compare backups/audit-before-tags.json
+```
+
+**What `repair-orphans` does.** It re-points each alias on a merged tag to the tag that merge points to, and lists
+them. It gives every alias of an active or deprecated tag its tag's form, and reports those as a count only. Then it
+turns on the database check that keeps aliases and their tag's form in step:
+
+- **"Constraint validated."** The database now refuses an alias whose form differs from its tag's. A merge or split
+  that would create one is refused with a message naming the `G1` check, and nothing is written.
+- **"Constraint not validated: N aliases still violate it."** Some aliases could not be fixed; the command exits 1.
+  Run `chronovista audit-invariants --check G1` to see them.
+- **"Constraint validation failed."** The repairs are committed and the check is left off; the command exits 1. Run it
+  again.
+
+A dry run says whether the check would be validated, and writes nothing. `chronovista tags undo <operation-id>`
+restores the re-pointed aliases. It leaves the form fixes in place, because undoing them would recreate a mismatch the
+database now refuses, and says how many it left.
+
+**What `recount` does.** It recounts every active tag with the same queries the `G3` check uses, so the dry run
+reports exactly what the real run writes. A tag with no aliases or no videos is written as 0. Merged tags keep their
+counts as they were when they were merged, and deprecated tags are left as they are. A second run prints "All counts
+are correct."
+
+Entity counts need no repair: from 0.135.0 they are recounted whenever their mentions or names change.
+
 ## Read the result
 
 | Exit status | Meaning |

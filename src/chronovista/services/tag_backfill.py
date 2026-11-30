@@ -21,13 +21,13 @@ import uuid
 from collections import defaultdict
 from collections.abc import Callable
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, Literal
 
 from rich.console import Console
 from rich.panel import Panel
 from rich.progress import Progress
 from rich.table import Table
-from sqlalchemy import distinct, func, select, update
+from sqlalchemy import func, select, update
 from sqlalchemy import inspect as sa_inspect
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -35,7 +35,7 @@ from uuid_utils import uuid7
 
 from chronovista.db.models import CanonicalTag as CanonicalTagDB
 from chronovista.db.models import TagAlias as TagAliasDB
-from chronovista.db.models import VideoTag as VideoTagDB
+from chronovista.models.enums import TagStatus
 from chronovista.repositories.canonical_tag_repository import (
     tag_alias_count_query,
     tag_video_count_query,
@@ -59,6 +59,37 @@ KNOWN_FALSE_MERGE_PATTERNS: frozenset[str] = frozenset(
         "rape",  # Rapé (cartoonist) / rape (unrelated English word)
     }
 )
+
+
+async def _write_active_tag_count(
+    session: AsyncSession, column: Literal["alias_count", "video_count"]
+) -> set[uuid.UUID]:
+    """Write one count column of every active tag from the shared builder (G3).
+
+    An active tag with no builder row gets 0. Merged tags keep their frozen counts.
+    Only tags whose value changes are written, so a second run writes nothing.
+    Returns the ids written.
+    """
+    if column == "alias_count":
+        builder = tag_alias_count_query().subquery()
+        built, stored = builder.c.alias_count, CanonicalTagDB.alias_count
+    else:
+        builder = tag_video_count_query().subquery()
+        built, stored = builder.c.video_count, CanonicalTagDB.video_count
+    true_count = func.coalesce(built, 0)
+    recount = (
+        select(CanonicalTagDB.id.label("id"), true_count.label("n"))
+        .outerjoin(builder, builder.c.canonical_tag_id == CanonicalTagDB.id)
+        .where(CanonicalTagDB.status == TagStatus.ACTIVE.value)
+        .subquery()
+    )
+    stmt = (
+        update(CanonicalTagDB)
+        .where(CanonicalTagDB.id == recount.c.id, stored != recount.c.n)
+        .values({column: recount.c.n})
+        .returning(CanonicalTagDB.id)
+    )
+    return set((await session.execute(stmt)).scalars())
 
 
 class TagBackfillService:
@@ -407,10 +438,9 @@ class TagBackfillService:
     # ------------------------------------------------------------------
 
     async def _update_video_counts(self, session: AsyncSession) -> int:
-        """Update ``video_count`` on every canonical tag using a correlated subquery.
+        """Update ``video_count`` on every active canonical tag, by the shared builder.
 
-        Joins ``tag_aliases.raw_form`` to ``video_tags.tag`` to count distinct
-        videos per canonical tag, then writes the result back.
+        A tag with no videos gets 0; merged tags keep their frozen counts.
 
         Parameters
         ----------
@@ -422,26 +452,11 @@ class TagBackfillService:
         int
             The number of canonical tag rows updated.
         """
-        subq = (
-            select(
-                TagAliasDB.canonical_tag_id,
-                func.count(distinct(VideoTagDB.video_id)).label("cnt"),
-            )
-            .join(VideoTagDB, VideoTagDB.tag == TagAliasDB.raw_form)
-            .group_by(TagAliasDB.canonical_tag_id)
-            .subquery()
-        )
-
-        stmt = (
-            update(CanonicalTagDB)
-            .where(CanonicalTagDB.id == subq.c.canonical_tag_id)
-            .values(video_count=subq.c.cnt)
-        )
-        result = await session.execute(stmt)
+        written = await _write_active_tag_count(session, "video_count")
         await session.commit()
 
-        logger.info("Updated video_count on %d canonical tags", result.rowcount)
-        return result.rowcount
+        logger.info("Updated video_count on %d canonical tags", len(written))
+        return len(written)
 
     # ------------------------------------------------------------------
     # T007: Orchestrator
@@ -518,7 +533,10 @@ class TagBackfillService:
             )
             progress.update(task, advance=len(ta_records))
 
-        # Step 5: Update video counts
+        # Step 5: Update counts. The new aliases can land on existing tags, so the
+        # alias count is rewritten too (register G3), as the incremental run does;
+        # the video-count step's commit covers both.
+        await _write_active_tag_count(session, "alias_count")
         updated = await self._update_video_counts(session)
         logger.info("Updated video_count on %d canonical tags", updated)
 
@@ -673,26 +691,10 @@ class TagBackfillService:
         if progress_callback is not None:
             progress_callback(90.0)
 
-        # Step 6: Update video_count for affected canonical tags (FR-006)
+        # Step 6: Recount every active tag's alias and video counts (FR-006, FR-006a);
+        # the video-count step's commit covers both.
+        await _write_active_tag_count(session, "alias_count")
         await self._update_video_counts(session)
-
-        # Step 7: Update alias_count for affected canonical tags (FR-006a)
-        # Uses the same correlated subquery pattern as run_recount()
-        alias_count_subq = (
-            select(
-                TagAliasDB.canonical_tag_id,
-                func.count().label("cnt"),
-            )
-            .group_by(TagAliasDB.canonical_tag_id)
-            .subquery()
-        )
-        alias_update_stmt = (
-            update(CanonicalTagDB)
-            .where(CanonicalTagDB.id == alias_count_subq.c.canonical_tag_id)
-            .values(alias_count=alias_count_subq.c.cnt)
-        )
-        await session.execute(alias_update_stmt)
-        await session.commit()
 
         elapsed = time.time() - start_time
 
@@ -972,7 +974,9 @@ class TagBackfillService:
         dry_run: bool = False,
         console: Console | None = None,
     ) -> None:
-        """Recalculate ``alias_count`` and ``video_count`` on all canonical tags.
+        """Recalculate ``alias_count`` and ``video_count`` on every active canonical tag.
+
+        Merged tags keep their frozen counts (register G3).
 
         Computes the true counts from ``tag_aliases`` and ``video_tags`` and
         either previews the deltas (``dry_run=True``) or writes the corrected
@@ -1000,6 +1004,29 @@ class TagBackfillService:
         # Step 1: Verify required tables exist (FR-022)
         await self._check_tables_exist(session)
 
+        if not dry_run:
+            # Write the corrected counts, 0s included
+            written = await _write_active_tag_count(session, "alias_count")
+            written |= await _write_active_tag_count(session, "video_count")
+            await session.commit()
+
+            # Summary
+            elapsed = time.time() - start_time
+            total_updated = len(written)
+            if total_updated:
+                _console.print(f"Total updated: {total_updated}")
+            else:
+                _console.print("All counts are correct.")
+
+            minutes, seconds = divmod(int(elapsed), 60)
+            if minutes > 0:
+                _console.print(f"Elapsed time: {minutes}m {seconds:02d}s")
+            else:
+                _console.print(f"Elapsed time: {seconds}s")
+            return
+
+        # The dry run reports the deltas the write above would make (register D2): the
+        # same builders, active tags only, 0 for a tag with no row.
         # Step 2: Compute new alias_count for all canonical tags
         alias_rows = (await session.execute(tag_alias_count_query())).all()
         new_alias_counts: dict[uuid.UUID, int] = {
@@ -1013,11 +1040,12 @@ class TagBackfillService:
         }
 
         # Step 4: Fetch current counts from canonical_tags
+        # Active tags only: merged tags' counts are frozen (register G3).
         current_stmt = select(
             CanonicalTagDB.id,
             CanonicalTagDB.alias_count,
             CanonicalTagDB.video_count,
-        )
+        ).where(CanonicalTagDB.status == TagStatus.ACTIVE.value)
         current_rows = (await session.execute(current_stmt)).all()
 
         # Step 5: Compare current vs recalculated
@@ -1033,71 +1061,23 @@ class TagBackfillService:
                     (ct_id, current_alias, new_alias, current_video, new_video)
                 )
 
-        if dry_run:
-            # Show Rich table with deltas only
-            if not deltas:
-                _console.print("All counts are correct.")
-            else:
-                delta_table = Table(title="Count Deltas (Dry Run)")
-                delta_table.add_column("Canonical Tag ID", style="dim")
-                delta_table.add_column("Current Alias", justify="right")
-                delta_table.add_column("New Alias", justify="right")
-                delta_table.add_column("Current Video", justify="right")
-                delta_table.add_column("New Video", justify="right")
-                for ct_id, cur_alias, new_alias, cur_video, new_video in deltas:
-                    delta_table.add_row(
-                        str(ct_id),
-                        str(cur_alias),
-                        str(new_alias),
-                        str(cur_video),
-                        str(new_video),
-                    )
-                _console.print(delta_table)
-                _console.print(f"Total with deltas: {len(deltas)}")
-            return
-
-        # Step 6: Write corrected counts (non-dry-run mode)
-        # Update alias_count via correlated subquery
-        alias_count_subq = (
-            select(
-                TagAliasDB.canonical_tag_id,
-                func.count().label("cnt"),
-            )
-            .group_by(TagAliasDB.canonical_tag_id)
-            .subquery()
-        )
-        alias_update_stmt = (
-            update(CanonicalTagDB)
-            .where(CanonicalTagDB.id == alias_count_subq.c.canonical_tag_id)
-            .values(alias_count=alias_count_subq.c.cnt)
-        )
-        await session.execute(alias_update_stmt)
-
-        # Update video_count via correlated subquery
-        video_count_subq = (
-            select(
-                TagAliasDB.canonical_tag_id,
-                func.count(distinct(VideoTagDB.video_id)).label("cnt"),
-            )
-            .join(VideoTagDB, VideoTagDB.tag == TagAliasDB.raw_form)
-            .group_by(TagAliasDB.canonical_tag_id)
-            .subquery()
-        )
-        video_update_stmt = (
-            update(CanonicalTagDB)
-            .where(CanonicalTagDB.id == video_count_subq.c.canonical_tag_id)
-            .values(video_count=video_count_subq.c.cnt)
-        )
-        await session.execute(video_update_stmt)
-        await session.commit()
-
-        # Step 7: Print summary
-        elapsed = time.time() - start_time
-        total_updated = len(deltas)
-        _console.print(f"Total updated: {total_updated}")
-
-        minutes, seconds = divmod(int(elapsed), 60)
-        if minutes > 0:
-            _console.print(f"Elapsed time: {minutes}m {seconds:02d}s")
+        # Show Rich table with deltas only
+        if not deltas:
+            _console.print("All counts are correct.")
         else:
-            _console.print(f"Elapsed time: {seconds}s")
+            delta_table = Table(title="Count Deltas (Dry Run)")
+            delta_table.add_column("Canonical Tag ID", style="dim")
+            delta_table.add_column("Current Alias", justify="right")
+            delta_table.add_column("New Alias", justify="right")
+            delta_table.add_column("Current Video", justify="right")
+            delta_table.add_column("New Video", justify="right")
+            for ct_id, cur_alias, new_alias, cur_video, new_video in deltas:
+                delta_table.add_row(
+                    str(ct_id),
+                    str(cur_alias),
+                    str(new_alias),
+                    str(cur_video),
+                    str(new_video),
+                )
+            _console.print(delta_table)
+            _console.print(f"Total with deltas: {len(deltas)}")

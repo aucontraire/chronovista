@@ -13,9 +13,11 @@ from __future__ import annotations
 
 import uuid
 from datetime import UTC, datetime
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from sqlalchemy.dialects import postgresql
 from sqlalchemy.ext.asyncio import AsyncSession
 from uuid_utils import uuid7
 
@@ -28,7 +30,11 @@ from chronovista.db.models import (
 from chronovista.db.models import (
     Video as VideoDB,
 )
-from chronovista.repositories.canonical_tag_repository import CanonicalTagRepository
+from chronovista.repositories.canonical_tag_repository import (
+    CanonicalTagRepository,
+    tag_alias_count_query,
+    tag_video_count_query,
+)
 
 
 def _make_uuid() -> uuid.UUID:
@@ -878,3 +884,31 @@ class TestCanonicalTagRepositoryBuildSubqueries:
         assert len(result) == 1
         assert hasattr(result[0], "subquery")
         assert mock_session.execute.call_count == 2
+
+
+def _pg(stmt: Any) -> str:
+    return str(stmt.compile(dialect=postgresql.dialect()))
+
+
+class TestTagCountBuilders:
+    """The shared tag-counter builders (register G3; Feature 121, FR-016)."""
+
+    def test_default_builders_count_every_tag_grouped(self) -> None:
+        alias_sql = _pg(tag_alias_count_query())
+        video_sql = _pg(tag_video_count_query())
+        for sql in (alias_sql, video_sql):
+            assert "GROUP BY tag_aliases.canonical_tag_id" in sql
+            assert "WHERE" not in sql
+        assert "count(DISTINCT video_tags.video_id)" in video_sql
+
+    def test_tag_ids_limit_both_builders(self) -> None:
+        ids = [uuid.uuid4()]
+        for sql in (_pg(tag_alias_count_query(ids)), _pg(tag_video_count_query(ids))):
+            assert "WHERE tag_aliases.canonical_tag_id IN" in sql
+            assert "GROUP BY tag_aliases.canonical_tag_id" in sql
+
+    def test_ungrouped_video_count_is_one_distinct_count_over_the_tags(self) -> None:
+        sql = _pg(tag_video_count_query([uuid.uuid4()], grouped=False))
+        assert sql.startswith("SELECT count(DISTINCT video_tags.video_id)")
+        assert "GROUP BY" not in sql
+        assert "WHERE tag_aliases.canonical_tag_id IN" in sql

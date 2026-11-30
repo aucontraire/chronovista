@@ -850,7 +850,6 @@ class BatchCorrectionService:
         text_changed = bool(finalized.keys_changed(MetadataField.TRANSCRIPT_TEXT))
 
         # Step 3b (Feature 081): apply boundary-spanning corrections.
-        cross_applied = False
         #
         # A name split across a segment boundary is absent from every single
         # segment, so the per-segment loop above skips it. Detect spanning
@@ -858,8 +857,8 @@ class BatchCorrectionService:
         # segments the caller actually selected, and route them through the
         # shared cross-segment path — which distributes the name across the
         # pair (T026) and, when an entity is set, records ONE user_correction
-        # spanning mention (T027). Runs before alias registration (Step 4) and
-        # counter recompute (Step 5) so both account for the span.
+        # spanning mention (T027). Runs before alias registration (Step 4) so it
+        # accounts for the span.
         if cross_segment and replacement:
             if scope_video_ids:
                 cross_matches = await self._find_cross_segment_matches(
@@ -930,7 +929,6 @@ class BatchCorrectionService:
                         moved = min(len(requested_span_segments), cs_applied)
                         total_skipped -= moved
                         total_applied += moved
-                        cross_applied = cs_applied > 0
                         # Register matched forms / mark videos for rebuild only
                         # for spans that actually applied (the commit succeeded).
                         for m in cross_matches:
@@ -951,16 +949,8 @@ class BatchCorrectionService:
                     total_applied=count,
                 )
 
-        # Step 5 (T031): recount the entity after the spans' mentions (Step 3a counted
-        # the single-segment ones before its commit).
-        if entity is not None and cross_applied:
-            mention_repo = EntityMentionRepository()
-            await mention_repo.update_entity_counters(session, [entity.id])
-            await mention_repo.update_alias_counters(session, [entity.id])
-            await session.flush()
-
-            # Feature 116 (T011): the corrected scopes were marked stale at each commit
-            # point (Step 3a, and per chunk in Step 3b), before the transcripts.
+        # Step 5: the entity was recounted at each commit point (Step 3a, and per chunk
+        # in Step 3b), after its scopes and before the transcripts (Feature 121 FR-008).
 
         # Step 6: the full text was rebuilt at each commit point (Feature 120 FR-009).
         # ``auto_rebuild`` is accepted and ignored (deprecated); ``rebuild_triggered``
@@ -1936,6 +1926,15 @@ class BatchCorrectionService:
                 mentions_deleted_batch = await mention_repo.delete_by_correction_ids(
                     session, correction_ids_for_cascade
                 )
+                # Feature 121 FR-008: recount in the delete's transaction, which the
+                # first chunk commits; after the scopes, before the transcripts.
+                if affected_entity_ids_batch:
+                    await mention_repo.update_entity_counters(
+                        session, affected_entity_ids_batch
+                    )
+                    await mention_repo.update_alias_counters(
+                        session, affected_entity_ids_batch
+                    )
                 if mentions_deleted_batch > 0:
                     await session.flush()
 
@@ -1965,16 +1964,6 @@ class BatchCorrectionService:
                     progress_callback=progress_callback,
                 )
             )
-
-            # Recalculate entity counters
-            if affected_entity_ids_batch:
-                await mention_repo.update_entity_counters(
-                    session, affected_entity_ids_batch
-                )
-                await mention_repo.update_alias_counters(
-                    session, affected_entity_ids_batch
-                )
-                await session.flush()
 
             _elapsed = time.monotonic() - _start_time
             logger.info(
@@ -2173,6 +2162,11 @@ class BatchCorrectionService:
             mentions_deleted = await mention_repo.delete_by_correction_ids(
                 session, correction_ids_to_cascade
             )
+            # Feature 121 FR-008: recount in the delete's transaction, which the first
+            # chunk commits; after the scopes, before the transcripts.
+            if affected_entity_ids:
+                await mention_repo.update_entity_counters(session, affected_entity_ids)
+                await mention_repo.update_alias_counters(session, affected_entity_ids)
             if mentions_deleted > 0:
                 logger.info(
                     "batch_revert mention cascade: deleted %d mentions "
@@ -2213,16 +2207,6 @@ class BatchCorrectionService:
                 progress_callback=progress_callback,
             )
         )
-
-        # T033: Recalculate entity counters after revert completes
-        if affected_entity_ids:
-            await mention_repo.update_entity_counters(session, affected_entity_ids)
-            await mention_repo.update_alias_counters(session, affected_entity_ids)
-            await session.flush()
-            logger.info(
-                "batch_revert: recalculated counters for %d entities",
-                len(affected_entity_ids),
-            )
 
         _elapsed = time.monotonic() - _start_time
         logger.info(
@@ -3072,7 +3056,13 @@ class BatchCorrectionService:
                         language_code=scope_language,
                         reason="correction",
                     )
-                # Scopes first, then the transcripts (FR-006b), then commit.
+                # Scopes, then the entity's counters (Feature 121 FR-008: before the
+                # commit that makes its mentions durable), then the transcripts
+                # (FR-006b), then commit.
+                if entity is not None and chunk_scopes:
+                    mention_repo = EntityMentionRepository()
+                    await mention_repo.update_entity_counters(session, [entity.id])
+                    await mention_repo.update_alias_counters(session, [entity.id])
                 finalized = await self._segment_repo.finalize_transcripts(
                     session, chunk_keys, corrected_at=datetime.now(tz=UTC)
                 )

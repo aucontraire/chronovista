@@ -486,7 +486,7 @@ REGISTRY: tuple[InvariantCheck, ...] = validate_registry(
         ),
         _check(
             "G1-alias-placement",
-            "No tag alias sits on a merged tag, and an active tag's aliases share its form.",
+            "No tag alias sits on a merged tag, and every other tag's aliases share its form.",
             _g1,
         ),
         _check(

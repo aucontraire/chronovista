@@ -1,4 +1,7 @@
-"""Shared fixtures for candidate-suggestion integration tests (Feature 096).
+"""Shared fixtures for the service integration tests.
+
+The ``api`` client (the real app over ASGI, bound to the test session) is shared by the
+producer tests (Features 117, 121). The rest are for candidate suggestions (Feature 096).
 
 Factories for seeding a grounded seed entity (whose stored relation points at a
 not-yet-library target) and corpus videos, plus a service wired with real repos and
@@ -10,10 +13,15 @@ from __future__ import annotations
 
 import datetime
 import uuid
-from collections.abc import Callable
+from collections.abc import AsyncGenerator, Callable
+from unittest.mock import patch
 
 import pytest
+from httpx import ASGITransport, AsyncClient
+from sqlalchemy.ext.asyncio import AsyncSession
 
+from chronovista.api.deps import get_db
+from chronovista.api.main import app
 from chronovista.db.models import NamedEntity as NamedEntityDB
 from chronovista.db.models import TranscriptSegment as TranscriptSegmentDB
 from chronovista.db.models import Video as VideoDB
@@ -27,6 +35,24 @@ from chronovista.repositories.video_repository import VideoRepository
 from chronovista.services.candidate_suggestion_service import CandidateSuggestionService
 
 _SET_AT = "2026-10-27T00:00:00Z"
+
+
+@pytest.fixture
+async def api(db_session: AsyncSession) -> AsyncGenerator[AsyncClient, None]:
+    """The real FastAPI app over ASGI, with ``get_db`` bound to the test session."""
+
+    async def _get_db() -> AsyncGenerator[AsyncSession, None]:
+        yield db_session
+
+    app.dependency_overrides[get_db] = _get_db
+    try:
+        with patch("chronovista.api.deps.youtube_oauth") as oauth:
+            oauth.is_authenticated.return_value = True
+            transport = ASGITransport(app=app)
+            async with AsyncClient(transport=transport, base_url="http://test") as c:
+                yield c
+    finally:
+        app.dependency_overrides.pop(get_db, None)
 
 
 @pytest.fixture

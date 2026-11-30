@@ -100,6 +100,7 @@ from chronovista.models.enums import (
     MentionSource,
 )
 from chronovista.repositories.base import BaseSQLAlchemyRepository
+from chronovista.repositories.canonical_tag_repository import alias_on_live_tag
 from chronovista.services.tag_normalization import TagNormalizationService
 
 # The mention sources that count as "spoken/vouched" evidence under
@@ -659,6 +660,30 @@ class EntityMentionRepository(
         )
         if entity_ids is not None:
             stmt = stmt.where(EntityMentionDB.entity_id.in_(entity_ids))
+        return list((await session.execute(stmt)).scalars().all())
+
+    async def entity_ids_with_mentions_on_transcript(
+        self, session: AsyncSession, video_id: str, language_code: str
+    ) -> list[uuid.UUID]:
+        """Entities with any mention that starts or ends on one of a transcript's segments.
+
+        A re-download deletes the transcript's segments, and the foreign keys cascade
+        every such mention away, whatever its detection method or source. The caller
+        collects these entities before that delete and recounts them after it
+        (register C3, T3; Feature 121, FR-007). The ``end_segment_id`` arm mirrors that
+        cascade too, for a row that ends here but starts elsewhere, which only a row
+        breaking M9 can do.
+        """
+        segments = select(TranscriptSegmentDB.id).where(
+            TranscriptSegmentDB.video_id == video_id,
+            TranscriptSegmentDB.language_code == language_code,
+        )
+        stmt = select(distinct(EntityMentionDB.entity_id)).where(
+            or_(
+                EntityMentionDB.segment_id.in_(segments),
+                EntityMentionDB.end_segment_id.in_(segments),
+            )
+        )
         return list((await session.execute(stmt)).scalars().all())
 
     async def delete_transcript_mentions_by_segments(
@@ -1614,6 +1639,24 @@ class EntityMentionRepository(
         result = await session.execute(stmt)
         return list(result.scalars().all())
 
+    async def lock_entities(
+        self, session: AsyncSession, entity_ids: Sequence[uuid.UUID]
+    ) -> None:
+        """Lock these entities' rows in id order, as the recount does, until commit.
+
+        A writer that will recount entities after writing transcripts takes these locks
+        first, to keep the global order (scopes, entity counters, transcripts; register
+        P1). The recount then re-takes them cheaply.
+        """
+        if not entity_ids:
+            return
+        await session.execute(
+            select(NamedEntityDB.id)
+            .where(NamedEntityDB.id.in_(entity_ids))
+            .order_by(NamedEntityDB.id)
+            .with_for_update(key_share=True)
+        )
+
     async def update_entity_counters(
         self,
         session: AsyncSession,
@@ -1624,6 +1667,14 @@ class EntityMentionRepository(
         Computes aggregate counts from entity_mentions and applies them to
         the named_entities table for the specified entity IDs.
 
+        The entities are locked in id order first, so two calls recounting
+        overlapping entities wait for each other instead of deadlocking: the two
+        UPDATEs below lock rows in whatever order their plans visit them. The order
+        holds within one call only; a transaction that recounts several times takes
+        each call's locks after the last. The ids are bound about four times in the
+        recount statement, so it stays under asyncpg's 32,767-parameter limit only up to
+        roughly 8,000 entities.
+
         Parameters
         ----------
         session : AsyncSession
@@ -1633,6 +1684,8 @@ class EntityMentionRepository(
         """
         if not entity_ids:
             return
+
+        await self.lock_entities(session, entity_ids)
 
         agg_subq = _entity_counter_recount(list(entity_ids))
 
@@ -1744,6 +1797,10 @@ class EntityMentionRepository(
         mentions have a ``mention_text`` that matches the alias name
         (case-insensitive) and writes the count back to
         ``entity_aliases.occurrence_count``.
+
+        It takes no lock of its own: every caller recounts the same entities with
+        :meth:`update_entity_counters` first, whose entity locks serialize two
+        transactions before they reach these rows.
 
         Parameters
         ----------
@@ -3198,6 +3255,7 @@ class EntityMentionRepository(
             select(TagAliasDB.normalized_form, VideoTagDB.video_id)
             .join(VideoTagDB, VideoTagDB.tag == TagAliasDB.raw_form)
             .where(TagAliasDB.normalized_form.in_(list(form_to_entities)))
+            .where(alias_on_live_tag())
             .distinct()
         )
         for norm, video_id in (await session.execute(alias_tag_stmt)).all():
@@ -3260,6 +3318,7 @@ class EntityMentionRepository(
                         )
                     )
                 )
+                .where(alias_on_live_tag())
                 .distinct()
             )
         ).all()
@@ -4033,6 +4092,7 @@ class EntityMentionRepository(
                     select(distinct(TagAliasDB.normalized_form))
                     .join(VideoTagDB, VideoTagDB.tag == TagAliasDB.raw_form)
                     .where(_in_channel_videos(VideoTagDB.video_id))
+                    .where(alias_on_live_tag())
                 )
             ).scalars()
         )
@@ -4213,6 +4273,7 @@ class EntityMentionRepository(
             .select_from(VideoTagDB)
             .join(TagAliasDB, TagAliasDB.raw_form == VideoTagDB.tag)
             .where(VideoTagDB.video_id == video_id)
+            .where(alias_on_live_tag())
             .distinct()
         )
         video_forms = {
@@ -4991,6 +5052,7 @@ class EntityMentionRepository(
                 VideoTagDB.tag == TagAliasDB.raw_form,
             )
             .where(TagAliasDB.normalized_form.in_(normalized_forms))
+            .where(alias_on_live_tag())
             .distinct()
         )
         result = await session.execute(stmt)

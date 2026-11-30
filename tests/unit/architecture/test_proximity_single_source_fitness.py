@@ -100,7 +100,9 @@ _EXPECTED_PRODUCER_CALL_SITES = {
     "services/batch_correction_service.py": 4,
     "services/entity_curation_service.py": 5,  # rename + undo; alias delete + undo; undo exclusion
     "services/entity_mention_scan_service.py": 2,  # per-segment + cross-segment scan
-    "services/tag_management.py": 1,  # link a tag to an existing entity's name
+    # link a tag to an existing entity's name; delete the replaced entity
+    # (classify --force); undo a classify (Feature 121)
+    "services/tag_management.py": 3,
     "services/transcript_whitespace_service.py": 1,  # whitespace normalization
     # #426: a correction (or revert) whose edit removes a mention's own words
     "services/transcript_correction_service.py": 1,
@@ -132,7 +134,7 @@ def test_the_proximity_producers_are_exactly_the_audited_call_sites() -> None:
         "invalidate (and get a behavioral test in test_proximity_producers.py); if you "
         "removed one, proximity can silently go stale. Update the map deliberately."
     )
-    assert sum(_EXPECTED_PRODUCER_CALL_SITES.values()) == 25
+    assert sum(_EXPECTED_PRODUCER_CALL_SITES.values()) == 27
 
 
 def test_the_current_predicate_has_one_home() -> None:

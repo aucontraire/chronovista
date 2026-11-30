@@ -542,7 +542,8 @@ class TestCascadeDelete:
         alias2 = TagAlias(
             id=uuid7(),
             raw_form="python programming",
-            normalized_form="python programming",
+            # An alias carries its tag's form (fk_tag_aliases_tag_form, Feature 121).
+            normalized_form="python",
             canonical_tag_id=canonical_tag_id,
         )
         db_session.add(alias2)

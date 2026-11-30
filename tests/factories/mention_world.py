@@ -35,8 +35,22 @@ from chronovista.db.models import ProximityScopeState as ProximityScopeStateDB
 from chronovista.db.models import TranscriptSegment as TranscriptSegmentDB
 from chronovista.models.entity_pair_proximity import ScopeFilter
 from chronovista.models.enums import CorrectionType
+from chronovista.repositories.canonical_tag_repository import CanonicalTagRepository
+from chronovista.repositories.entity_alias_repository import EntityAliasRepository
+from chronovista.repositories.entity_mention_repository import EntityMentionRepository
+from chronovista.repositories.entity_operation_log_repository import (
+    EntityOperationLogRepository,
+)
 from chronovista.repositories.entity_pair_proximity_repository import (
     EntityPairProximityRepository,
+)
+from chronovista.repositories.entity_video_exclusion_repository import (
+    EntityVideoExclusionRepository,
+)
+from chronovista.repositories.named_entity_repository import NamedEntityRepository
+from chronovista.repositories.tag_alias_repository import TagAliasRepository
+from chronovista.repositories.tag_operation_log_repository import (
+    TagOperationLogRepository,
 )
 from chronovista.repositories.transcript_correction_repository import (
     TranscriptCorrectionRepository,
@@ -48,11 +62,13 @@ from chronovista.repositories.video_transcript_repository import (
     VideoTranscriptRepository,
 )
 from chronovista.services.batch_correction_service import BatchCorrectionService
+from chronovista.services.entity_curation_service import EntityCurationService
 from chronovista.services.entity_mention_scan_service import EntityMentionScanService
 from chronovista.services.proximity_service import (
     MEASUREMENT_RULE_VERSION,
     process_stale_scopes,
 )
+from chronovista.services.tag_management import TagManagementService
 from chronovista.services.tag_normalization import TagNormalizationService
 from chronovista.services.transcript_correction_service import (
     TranscriptCorrectionService,
@@ -216,6 +232,29 @@ async def seed_world(
         seg_a=seg_a,
         seg_b=seg_b,
     )
+
+
+async def seed_tag_link_world(session: AsyncSession) -> World:
+    """A world whose entity A is named "Zeta  Quux" (a double space), with no alias, a
+    mention reading "Zeta Quux", and an active tag "zeta quux".
+
+    Classify links the tag to A by normalized name (normalization collapses the double
+    space) and adds the tag's display name as an alias, which the visible-name fold
+    does not equate with A's name; so the mention counts, and qualifies as proximity
+    evidence, only while classify's alias exists.
+    """
+    from tests.factories.entity_association_orm_factory import CanonicalTagDBFactory
+
+    world = await seed_world(
+        session, a_name="Zeta  Quux", a_alias=False, a_mention_text="Zeta Quux"
+    )
+    session.add(
+        CanonicalTagDBFactory(
+            canonical_form="Zeta Quux", normalized_form="zeta quux", entity_type=None
+        )
+    )
+    await session.flush()
+    return world
 
 
 async def seed_segments(
@@ -385,6 +424,28 @@ def batch_service() -> BatchCorrectionService:
         ),
         segment_repo=segment_repo,
         correction_repo=correction_repo,
+    )
+
+
+def curation_service() -> EntityCurationService:
+    """The entity curation service with real repositories (rename, alias delete, undo)."""
+    return EntityCurationService(
+        named_entity_repo=NamedEntityRepository(),
+        operation_log_repo=EntityOperationLogRepository(),
+        entity_alias_repo=EntityAliasRepository(),
+        entity_mention_repo=EntityMentionRepository(),
+        entity_video_exclusion_repo=EntityVideoExclusionRepository(),
+    )
+
+
+def tag_management_service() -> TagManagementService:
+    """The tag service with real repositories (classify, split, undo, the repair)."""
+    return TagManagementService(
+        canonical_tag_repo=CanonicalTagRepository(),
+        tag_alias_repo=TagAliasRepository(),
+        named_entity_repo=NamedEntityRepository(),
+        entity_alias_repo=EntityAliasRepository(),
+        operation_log_repo=TagOperationLogRepository(),
     )
 
 

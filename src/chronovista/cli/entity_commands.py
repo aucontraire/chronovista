@@ -423,6 +423,9 @@ def add_alias(
                 await EntityPairProximityRepository().invalidate_proximity_scopes(
                     session, entity_id=entity.id, reason="alias"
                 )
+                await EntityMentionRepository().update_entity_counters(
+                    session, [entity.id]
+                )
             await session.commit()
 
             details = (
@@ -598,6 +601,9 @@ def remove_alias(
             await EntityPairProximityRepository().invalidate_proximity_scopes(
                 session, entity_id=found.entity_id, reason="alias_delete"
             )
+            await EntityMentionRepository().update_entity_counters(
+                session, [found.entity_id]
+            )
             await session.commit()
 
             note = (
@@ -605,7 +611,8 @@ def remove_alias(
                 if occurrences == 0
                 else (
                     f"\n[yellow]Note:[/yellow] it had matched {occurrences} "
-                    f"mention(s); those remain on the entity."
+                    f"mention(s); those remain on the entity but no longer "
+                    f"count toward its totals."
                 )
             )
             console.print(
@@ -725,6 +732,11 @@ def edit_alias(
                 # Feature 117: a renamed alias changes the entity's visible names.
                 await EntityPairProximityRepository().invalidate_proximity_scopes(
                     session, entity_id=found.entity_id, reason="alias"
+                )
+                # The rename is an unflushed attribute change; the recount must see it.
+                await session.flush()
+                await EntityMentionRepository().update_entity_counters(
+                    session, [found.entity_id]
                 )
             if new_type is not None:
                 # 'asr_error' is already rejected upstream by `allowed_types`

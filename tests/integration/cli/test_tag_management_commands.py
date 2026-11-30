@@ -25,9 +25,14 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
-    from chronovista.services.tag_management import CollisionGroup
+    from chronovista.services.tag_management import (
+        AliasFormKeyOutcome,
+        CollisionGroup,
+    )
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import pytest
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from typer.testing import CliRunner
 
@@ -843,6 +848,30 @@ class TestUndoCommand:
         assert "Undo Successful" in result.output
         assert "merge" in result.output
         assert "Unmerged" in result.output
+
+    def test_undo_whose_original_tag_is_gone_fails_cleanly(self) -> None:
+        """An undo the service refuses shows "Undo Failed" and exits 1 (Feature 121,
+        FR-012): before, the missing tag surfaced as a database error."""
+        with (
+            patch("chronovista.cli.tag_commands.db_manager") as mock_db,
+            patch(
+                "chronovista.cli.tag_commands._create_tag_management_service"
+            ) as mock_factory,
+        ):
+            mock_session = AsyncMock()
+            mock_db.session = _make_session(mock_session)
+
+            mock_service = AsyncMock()
+            mock_service.undo.side_effect = ValueError(
+                f"Cannot undo merge: original tag {_OP_ID} not found"
+            )
+            mock_factory.return_value = mock_service
+
+            result = runner.invoke(app, ["tags", "undo", str(_OP_ID)])
+
+        assert result.exit_code == 1, f"Output: {result.output}"
+        assert "Undo Failed" in result.output
+        assert "Cannot undo merge" in result.output
 
     def test_undo_split_exit_code_zero(self) -> None:
         """Undoing a split operation returns exit code 0."""
@@ -2394,3 +2423,169 @@ class TestClassifyDescriptionAndAutoCase:
         assert result.exit_code == 0
         assert "--description" in result.output
         assert "--no-auto-case" in result.output
+
+
+# ---------------------------------------------------------------------------
+# A write the tag-alias key refuses (Feature 121, FR-023a)
+# ---------------------------------------------------------------------------
+
+
+_FORM = "papa kwux placeholder"
+
+
+def _integrity_error(constraint: str) -> IntegrityError:
+    """An IntegrityError shaped like asyncpg's, quoting an alias form."""
+    return IntegrityError(
+        "UPDATE tag_aliases ...",
+        {},
+        Exception(
+            f'insert or update on table "tag_aliases" violates foreign key constraint '
+            f'"{constraint}" DETAIL: Key (canonical_tag_id, normalized_form)=(x, {_FORM})'
+        ),
+    )
+
+
+_REFUSABLE = [
+    ("merge", ["tags", "merge", "alpha", "--into", "beta"]),
+    ("split", ["tags", "split", "alpha", "--aliases", "Alpha"]),
+    ("undo", ["tags", "undo", str(_OP_ID)]),
+    ("repair_orphaned_aliases", ["tags", "repair-orphans"]),
+]
+
+
+class TestAliasFormKeyRefusal:
+    @pytest.mark.parametrize(("method", "argv"), _REFUSABLE)
+    def test_prints_a_fixed_message_without_the_form(
+        self, method: str, argv: list[str]
+    ) -> None:
+        """Mutation: re-raise in ``_alias_form_key_refusal`` instead of printing (the
+        database's text, with the form, reaches the output or a traceback)."""
+        with (
+            patch("chronovista.cli.tag_commands.db_manager") as mock_db,
+            patch(
+                "chronovista.cli.tag_commands._create_tag_management_service"
+            ) as mock_factory,
+        ):
+            mock_db.session = _make_session(AsyncMock())
+            mock_service = AsyncMock()
+            getattr(mock_service, method).side_effect = _integrity_error(
+                "fk_tag_aliases_tag_form"
+            )
+            mock_factory.return_value = mock_service
+
+            result = runner.invoke(app, argv)
+
+        assert result.exit_code == 1, f"Output: {result.output}"
+        # The panel wraps lines; compare its words, without the border.
+        words = " ".join(result.output.replace("│", " ").split())
+        assert "an alias would not match its tag's form. Nothing was written." in words
+        assert _FORM not in words
+
+    def test_another_integrity_error_is_not_disguised(self) -> None:
+        with (
+            patch("chronovista.cli.tag_commands.db_manager") as mock_db,
+            patch(
+                "chronovista.cli.tag_commands._create_tag_management_service"
+            ) as mock_factory,
+        ):
+            mock_db.session = _make_session(AsyncMock())
+            mock_service = AsyncMock()
+            mock_service.merge.side_effect = _integrity_error("uq_other")
+            mock_factory.return_value = mock_service
+
+            result = runner.invoke(app, ["tags", "merge", "alpha", "--into", "beta"])
+
+        assert result.exit_code != 0
+        assert isinstance(result.exception, IntegrityError)
+        assert "would not match its tag's form" not in result.output
+
+
+class TestRepairOrphansOutput:
+    """The output lines and exit codes in contracts/cli.md (Feature 121, FR-023)."""
+
+    def _invoke(self, report: Any) -> Any:
+        with (
+            patch("chronovista.cli.tag_commands.db_manager") as mock_db,
+            patch(
+                "chronovista.cli.tag_commands._create_tag_management_service"
+            ) as mock_factory,
+        ):
+            mock_db.session = _make_session(AsyncMock())
+            mock_service = AsyncMock()
+            mock_service.repair_orphaned_aliases.return_value = report
+            mock_factory.return_value = mock_service
+            return runner.invoke(app, ["tags", "repair-orphans"])
+
+    def _report(self, constraint: AliasFormKeyOutcome, violations: int = 0) -> Any:
+        from chronovista.services.tag_management import (
+            OrphanRepair,
+            OrphanRepairReport,
+        )
+
+        tag = uuid.uuid4()
+        return OrphanRepairReport(
+            dry_run=False,
+            repaired=[
+                OrphanRepair(uuid.uuid4(), "Delta Orphan", uuid.uuid4(), tag, "a", "b"),
+                OrphanRepair(
+                    uuid.uuid4(), "Echo Formfix", tag, tag, "c old", "c", kind="form"
+                ),
+            ],
+            skipped=[],
+            operation_id=_OP_ID,
+            tags_recounted=1,
+            constraint=constraint,
+            violations=violations,
+        )
+
+    def test_counts_form_fixes_without_listing_them(self) -> None:
+        result = self._invoke(self._report("validated"))
+
+        assert result.exit_code == 0, f"Output: {result.output}"
+        assert "Delta Orphan" in result.output
+        assert "Echo Formfix" not in result.output
+        assert "Forms fixed: 1" in result.output
+        assert "Tags recounted: 1" in result.output
+        assert "Constraint validated." in result.output
+
+    @pytest.mark.parametrize(
+        ("constraint", "line", "exit_code"),
+        [
+            ("validated", "Constraint validated.", 0),
+            ("already_valid", "Constraint already valid.", 0),
+            ("would_validate", "Constraint would be validated.", 0),
+            ("skipped_violations", "Constraint not validated: 3 aliases", 1),
+            ("failed", "Constraint validation failed: fk_tag_aliases_tag_form.", 1),
+        ],
+    )
+    @pytest.mark.parametrize("repaired_anything", [True, False])
+    def test_each_outcome_prints_its_line_and_exit_code(
+        self,
+        constraint: AliasFormKeyOutcome,
+        line: str,
+        exit_code: int,
+        repaired_anything: bool,
+    ) -> None:
+        """Mutation: drop ``"failed"`` from ``key_left_unvalidated`` (exits 0 on an
+        unvalidated key)."""
+        from chronovista.services.tag_management import OrphanRepairReport
+
+        report = (
+            self._report(constraint, violations=3)
+            if repaired_anything
+            else OrphanRepairReport(
+                dry_run=False,
+                repaired=[],
+                skipped=[],
+                constraint=constraint,
+                violations=3,
+            )
+        )
+        result = self._invoke(report)
+
+        assert result.exit_code == exit_code, f"Output: {result.output}"
+        if not repaired_anything and constraint == "already_valid":
+            assert "Nothing to repair" in result.output
+        else:
+            assert line in " ".join(result.output.replace("│", " ").split())
+            assert "Nothing to repair" not in result.output

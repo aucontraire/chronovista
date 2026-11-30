@@ -26,7 +26,10 @@ _ACTOR = "user:local"
 
 
 def _service_without_alias_repos() -> EntityCurationService:
-    """A service wired only for entity edits — no alias/mention repos (#298)."""
+    """A service wired only for entity edits — no alias repository (#298).
+
+    The mention repository defaults (Feature 121), so only the alias one is missing.
+    """
     return EntityCurationService(
         named_entity_repo=MagicMock(),
         operation_log_repo=MagicMock(),
@@ -42,7 +45,7 @@ async def test_delete_alias_without_repos_raises_runtime_error() -> None:
     alias.id = uuid.uuid4()
     alias.alias_name = "Test"
 
-    with pytest.raises(RuntimeError, match="alias/mention repositories"):
+    with pytest.raises(RuntimeError, match="the alias repository is required"):
         await service.delete_alias(session, entity=entity, alias=alias, actor=_ACTOR)
 
 
@@ -57,5 +60,5 @@ async def test_undo_dispatches_alias_delete_and_guards_missing_repos() -> None:
     service._operation_log_repo.get = AsyncMock(return_value=log_entry)
     session = MagicMock(spec=AsyncSession)
 
-    with pytest.raises(RuntimeError, match="alias/mention repositories"):
+    with pytest.raises(RuntimeError, match="the alias repository is required"):
         await service.undo_operation(session, uuid.uuid4(), actor=_ACTOR)

@@ -407,6 +407,14 @@ async def download_transcript(
     all FLUENT + LEARNING languages automatically (CURIOUS excluded). If no
     preferences are configured, falls back to English (FR-013).
 
+    Each language is saved in its own savepoint of one transaction. Within a
+    language the writes keep the global lock order (scopes, entity counters,
+    transcripts); across languages they interleave (one language's scope and
+    entities, then the next's). That is accepted: a language already stored is
+    refused (409), so a download replaces existing segments only when YouTube
+    resolves the request to a stored code, and a resulting deadlock aborts the
+    transaction, which reports that language as failed (Feature 121).
+
     Parameters
     ----------
     video_id : str

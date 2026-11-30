@@ -622,10 +622,10 @@ class TestRegionCodedRedownload:
         assert (await _stored(db_session, *world.key)).transcript_text == "nuevo texto"
         assert await _mentions(db_session, entity, world.video_id) == []
         refreshed = await db_session.get(NamedEntityDB, entity, populate_existing=True)
-        # The cascade deletes the mention and recounts nothing (register T3): the
-        # stored counter keeps its old value. Branch 3 (the counter producer map)
-        # makes this recount, and this assertion should then become 0.
-        assert refreshed is not None and refreshed.mention_count == stored_counter == 1
+        # The cascade deletes the mention, and the re-download recounts the entity
+        # (register T3's counter half, Feature 121): the stale 1 becomes 0.
+        assert stored_counter == 1
+        assert refreshed is not None and refreshed.mention_count == 0
 
     async def test_a_corrected_transcript_is_refused_and_nothing_is_written(
         self, db_session: AsyncSession

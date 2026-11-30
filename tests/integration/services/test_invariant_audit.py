@@ -39,6 +39,9 @@ from chronovista.services.invariant_audit_service import (
     select_checks,
 )
 from chronovista.services.mention_repair_service import MentionRepairService
+from tests.factories.entity_association_orm_factory import (
+    seed_alias_with_wrong_form,
+)
 from tests.factories.mention_world import (
     A_NAME,
     B_NAME,
@@ -476,21 +479,39 @@ class TestTranscriptChecks:
 
 class TestTagChecks:
     async def test_g1_alias_placement(self, db_session: AsyncSession) -> None:
-        """Mutation: drop the active-status condition; the alias on the deprecated
-        tag is then flagged and this test goes red.
+        """A form mismatch is flagged on an active or a deprecated tag (the composite
+        key forbids both, Feature 121), and so is any alias on a merged tag.
+
+        Mutation: narrow the form arm back to active tags; the deprecated tag's
+        mismatch is then missed and this test goes red.
         """
         before = await _keys(db_session, "G1-alias-placement")
         active = await _tag(db_session, "Quux Topic")
         await _alias(db_session, active, "Quux Topic")
-        wrong_form = await _alias(db_session, active, "Quux Topik", "quux topik")
+        wrong_form = await seed_alias_with_wrong_form(
+            db_session,
+            raw_form="Quux Topik",
+            normalized_form="quux topik",
+            canonical_tag_id=active,
+        )
         merged = await _tag(db_session, "Quux Old", status="merged", merged_into=active)
         on_merged = await _alias(db_session, merged, "Quux Old")
         deprecated = await _tag(db_session, "Quux Gone", status="deprecated")
-        await _alias(db_session, deprecated, "Quux Gone", "something else")
+        await _alias(db_session, deprecated, "Quux Gone")
+        deprecated_wrong = await seed_alias_with_wrong_form(
+            db_session,
+            raw_form="Quux Gone Too",
+            normalized_form="something else",
+            canonical_tag_id=deprecated,
+        )
 
         after = await _keys(db_session, "G1-alias-placement")
 
-        assert after - before == {str(wrong_form), str(on_merged)}
+        assert after - before == {
+            str(wrong_form),
+            str(on_merged),
+            str(deprecated_wrong),
+        }
 
     async def test_g2_merge_state(self, db_session: AsyncSession) -> None:
         """Each arm adds its key.
@@ -750,7 +771,12 @@ class TestBeforeAndAfter:
         reads as no change and this test goes red.
         """
         tag = await _tag(db_session, "Delta Topic")
-        first = await _alias(db_session, tag, "Delta One", "delta one wrong")
+        first = await seed_alias_with_wrong_form(
+            db_session,
+            raw_form="Delta One",
+            normalized_form="delta one wrong",
+            canonical_tag_id=tag,
+        )
         checks = select_checks(REGISTRY, ["G1"])
         with caplog.at_level(logging.DEBUG):
             baseline = await run_checks(
@@ -759,7 +785,12 @@ class TestBeforeAndAfter:
             first_alias = await db_session.get(TagAliasDB, first)
             assert first_alias is not None
             first_alias.normalized_form = "delta topic"
-            second = await _alias(db_session, tag, "Delta Two", "delta two wrong")
+            second = await seed_alias_with_wrong_form(
+                db_session,
+                raw_form="Delta Two",
+                normalized_form="delta two wrong",
+                canonical_tag_id=tag,
+            )
             await db_session.flush()
             current = await run_checks(
                 db_session, checks, database_url=DATABASE_URL, take_snapshot=False

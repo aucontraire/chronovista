@@ -942,9 +942,10 @@ class TestGetEntitiesWithZeroMentions:
 class TestUpdateEntityCounters:
     """Tests for update_entity_counters().
 
-    The method runs two UPDATE statements: one to set real counts for entities
-    that have mentions, and another to zero-out counts for entities in the list
-    that have no remaining mentions.
+    The method first locks the entities in id order (Feature 121, FR-008b), then runs
+    two UPDATE statements: one to set real counts for entities that have mentions, and
+    another to zero-out counts for entities in the list that have no remaining
+    mentions.
 
     Feature 044 (T009) extends this class with tests that verify the ASR-error
     alias exclusion logic introduced in US2.  The updated method builds a
@@ -997,8 +998,28 @@ class TestUpdateEntityCounters:
 
         await repository.update_entity_counters(mock_session, entity_ids=entity_ids)
 
-        # Exactly two UPDATE round-trips should have occurred
-        assert mock_session.execute.call_count == 2
+        # The ordered lock, then exactly two UPDATE round-trips
+        assert mock_session.execute.call_count == 3
+
+    async def test_entities_are_locked_in_id_order_before_the_updates(
+        self,
+        repository: EntityMentionRepository,
+        mock_session: MagicMock,
+    ) -> None:
+        """The first statement locks the entities, ordered by id (FR-008b).
+
+        Two recounts of overlapping entities then wait for each other instead of
+        deadlocking, because the UPDATEs alone lock rows in plan order.
+        """
+        await repository.update_entity_counters(
+            mock_session, entity_ids=[_uuid(), _uuid()]
+        )
+
+        lock = mock_session.execute.call_args_list[0].args[0]
+        sql = self._compile_pg_sql(lock)
+        assert sql.startswith("SELECT named_entities.id"), sql
+        assert "ORDER BY named_entities.id" in sql
+        assert sql.rstrip().endswith("FOR NO KEY UPDATE"), sql
 
     async def test_update_statements_target_named_entities_table(
         self,
@@ -1035,7 +1056,7 @@ class TestUpdateEntityCounters:
 
         await repository.update_entity_counters(mock_session, entity_ids=[entity_id])
 
-        first_stmt = mock_session.execute.call_args_list[0].args[0]
+        first_stmt = mock_session.execute.call_args_list[1].args[0]
         sql_str = str(first_stmt.compile(compile_kwargs={"literal_binds": False}))
         assert "mention_count" in sql_str
         assert "video_count" in sql_str
@@ -1090,7 +1111,7 @@ class TestUpdateEntityCounters:
 
         await repository.update_entity_counters(mock_session, entity_ids=[entity_id])
 
-        first_stmt = mock_session.execute.call_args_list[0].args[0]
+        first_stmt = mock_session.execute.call_args_list[1].args[0]
         sql_str = self._compile_pg_sql(first_stmt)
 
         # The visible-names subquery must JOIN entity_aliases
@@ -1124,7 +1145,7 @@ class TestUpdateEntityCounters:
 
         await repository.update_entity_counters(mock_session, entity_ids=[entity_id])
 
-        first_stmt = mock_session.execute.call_args_list[0].args[0]
+        first_stmt = mock_session.execute.call_args_list[1].args[0]
         sql_str = self._compile_pg_sql(first_stmt)
 
         # Both source tables of the visible-names union must appear in the SQL
@@ -1156,11 +1177,11 @@ class TestUpdateEntityCounters:
 
         await repository.update_entity_counters(mock_session, entity_ids=[entity_id])
 
-        # Exactly two UPDATE calls must be made
-        assert mock_session.execute.call_count == 2
+        # The ordered lock, then exactly two UPDATE round-trips
+        assert mock_session.execute.call_count == 3
 
         # The second statement must also reference named_entities (zero-out)
-        second_stmt = mock_session.execute.call_args_list[1].args[0]
+        second_stmt = mock_session.execute.call_args_list[2].args[0]
         sql_str = str(second_stmt.compile(compile_kwargs={"literal_binds": False}))
         assert "named_entities" in sql_str, (
             "Second UPDATE (zero-out) must target named_entities; "
@@ -1193,7 +1214,7 @@ class TestUpdateEntityCounters:
 
         await repository.update_entity_counters(mock_session, entity_ids=[entity_id])
 
-        first_stmt = mock_session.execute.call_args_list[0].args[0]
+        first_stmt = mock_session.execute.call_args_list[1].args[0]
         sql_str = str(first_stmt.compile(compile_kwargs={"literal_binds": False}))
 
         assert "lower" in sql_str.lower(), (
@@ -1234,8 +1255,8 @@ class TestUpdateEntityCounters:
 
         await repository.update_entity_counters(mock_session, entity_ids=entity_ids)
 
-        # Still exactly two round-trips, not 10 (5 entities × 2)
-        assert mock_session.execute.call_count == 2
+        # The ordered lock, then exactly two UPDATE round-trips (5 entities × 2)
+        assert mock_session.execute.call_count == 3
 
 
 # ---------------------------------------------------------------------------

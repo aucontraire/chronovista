@@ -133,10 +133,11 @@ class EntityCurationService:
         self._entity_repo = named_entity_repo
         self._operation_log_repo = operation_log_repo
         self._normalizer = normalizer or TagNormalizationService()
-        # Only the alias delete/undo paths (#298) need these; other methods
-        # never touch them, so they stay optional for lighter construction.
+        # The alias repository is optional; only the alias delete/undo paths (#298) use it.
+        # The mention repository defaults: rename and its undo recount the entity
+        # (Feature 121).
         self._entity_alias_repo = entity_alias_repo
-        self._entity_mention_repo = entity_mention_repo
+        self._entity_mention_repo = entity_mention_repo or EntityMentionRepository()
         # Only the association exclude/restore undo path (Feature 091) needs this.
         self._exclusion_repo = entity_video_exclusion_repo
         # Feature 117: alias delete/undo changes the entity's visible names, so every
@@ -298,17 +299,20 @@ class EntityCurationService:
         if not changed_fields:
             return entity
 
+        if name_changed:
+            # The canonical name is a visible name: renaming changes which of the
+            # entity's positioned mentions qualify (Feature 117, FR-011). Marked before
+            # the entity row is written, in the global lock order (scopes, entity).
+            await self._proximity_repo.invalidate_proximity_scopes(
+                session, entity_id=entity.id, reason="name"
+            )
         updated = await self._entity_repo.update(
             session,
             db_obj=entity,
             obj_in=NamedEntityUpdate.model_validate(update_fields),
         )
         if name_changed:
-            # The canonical name is a visible name: renaming changes which of the
-            # entity's positioned mentions qualify (Feature 117, FR-011).
-            await self._proximity_repo.invalidate_proximity_scopes(
-                session, entity_id=entity.id, reason="name"
-            )
+            await self._entity_mention_repo.update_entity_counters(session, [entity.id])
 
         log_create = EntityOperationLogCreate(
             entity_id=entity_id,
@@ -500,8 +504,8 @@ class EntityCurationService:
 
         The caller has already fetched and ownership-checked ``entity``/``alias``.
         """
-        if self._entity_alias_repo is None or self._entity_mention_repo is None:
-            raise RuntimeError("alias/mention repositories are required for delete")
+        if self._entity_alias_repo is None:
+            raise RuntimeError("the alias repository is required for delete")
 
         rows = await self._entity_mention_repo.select_mentions_for_alias_removal(
             session,
@@ -559,8 +563,8 @@ class EntityCurationService:
         operation rolled back. Returns the entity (for the endpoint's detail
         response).
         """
-        if self._entity_alias_repo is None or self._entity_mention_repo is None:
-            raise RuntimeError("alias/mention repositories are required for undo")
+        if self._entity_alias_repo is None:
+            raise RuntimeError("the alias repository is required for undo")
 
         rollback = AliasDeleteRollback.model_validate(log_entry.rollback_data)
         entity = await self._entity_repo.get(session, log_entry.entity_id)
@@ -597,12 +601,12 @@ class EntityCurationService:
         restored, skipped = await self._entity_mention_repo.restore_mentions(
             session, rollback.removed_mentions
         )
-        await self._entity_mention_repo.update_entity_counters(session, [entity.id])
         # Feature 117: the restored alias is a visible name again, so every positioned
         # mention of the entity whose text it matches (restored or kept) qualifies.
         await self._proximity_repo.invalidate_proximity_scopes(
             session, entity_id=entity.id, reason="alias_undo"
         )
+        await self._entity_mention_repo.update_entity_counters(session, [entity.id])
         await self._operation_log_repo.mark_rolled_back(session, log_entry.id)
         logger.info(
             "Alias deletion undone: op=%s entity=%s restored=%d skipped=%d actor=%s",
@@ -789,17 +793,21 @@ class EntityCurationService:
         if "description" in rollback.changed_fields:
             update_fields["description"] = before.description
 
+        name_restored = "canonical_name" in rollback.changed_fields
+        if name_restored:
+            # Restoring the old name changes the entity's visible names (FR-011);
+            # marked before the entity row is written, in the global lock order.
+            await self._proximity_repo.invalidate_proximity_scopes(
+                session, entity_id=entity.id, reason="name"
+            )
         if update_fields:
             entity = await self._entity_repo.update(
                 session,
                 db_obj=entity,
                 obj_in=NamedEntityUpdate.model_validate(update_fields),
             )
-        if "canonical_name" in rollback.changed_fields:
-            # Restoring the old name changes the entity's visible names (FR-011).
-            await self._proximity_repo.invalidate_proximity_scopes(
-                session, entity_id=entity.id, reason="name"
-            )
+        if name_restored:
+            await self._entity_mention_repo.update_entity_counters(session, [entity.id])
 
         await self._operation_log_repo.mark_rolled_back(session, operation_id)
         logger.info(

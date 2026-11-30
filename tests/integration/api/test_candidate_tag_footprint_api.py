@@ -250,30 +250,35 @@ async def _entity_video_ids(client: AsyncClient, entity_id: uuid.UUID) -> list[s
 
 
 class TestLinkBecomesAssociationWithoutDoubleCount:
-    async def test_link_adds_only_variant_video_and_never_duplicates(
+    async def test_link_adds_only_the_new_video_and_never_duplicates(
         self, async_client: AsyncClient, world: _World
     ) -> None:
-        name = f"fpa {_letters(10)} authority"
-        variant_raw = f"{name} variant raw"
-        variant_norm = f"{_letters(8)} variant form"
-        v_name = await world.video()
-        v_variant = await world.video()
-        tag_id = await world.tag(
-            name,
-            [(name, name, v_name), (variant_raw, variant_norm, v_variant)],
-        )
-        entity_id = await world.entity(name, with_name_alias=True)
+        """SC-008 with partial overlap: the entity already reaches one of the tag's two
+        videos (through another tag it owns), so the footprint counts one as new, and
+        after the link each video is listed once though two arms reach the first.
 
-        # Baseline: the derived alias-tag arm already associates the name video
-        # and ONLY that one.
-        assert await _entity_video_ids(async_client, entity_id) == [v_name]
+        The overlap comes from a second tag because every alias of a tag carries the
+        tag's form (register G1, ``fk_tag_aliases_tag_form``): a name alias would reach
+        all of the tag's videos or none.
+        """
+        name = f"fpa {_letters(10)} authority"
+        other = f"fpa {_letters(10)} other"
+        v_shared = await world.video()
+        v_new = await world.video()
+        entity_id = await world.entity(name, with_name_alias=False)
+        await world.tag(other, [(other, other, v_shared)], owner=entity_id)
+        tag_id = await world.tag(
+            name, [(name, name, v_shared), (f"{name} raw", name, v_new)]
+        )
+
+        assert await _entity_video_ids(async_client, entity_id) == [v_shared]
 
         before = await async_client.get(f"/api/v1/entities/{entity_id}/tag-footprint")
         assert before.status_code == 200, before.text
         matches = before.json()["matches"]
         assert len(matches) == 1
         assert matches[0]["normalized_form"] == name
-        # Tag covers {v_name, v_variant}; entity already has {v_name} -> 1 new.
+        # Tag covers {v_shared, v_new}; the entity already has {v_shared} -> 1 new.
         assert matches[0]["would_newly_associate"] == 1
         assert matches[0]["owned_by_entity_id"] is None
 
@@ -290,9 +295,9 @@ class TestLinkBecomesAssociationWithoutDoubleCount:
         assert await world.tag_owner(tag_id) == entity_id
 
         after_ids = await _entity_video_ids(async_client, entity_id)
-        # Both videos, each exactly once: v_name is reachable via the alias-tag
-        # arm AND the new canonical-tag arm, yet must not appear twice.
-        assert sorted(after_ids) == sorted([v_name, v_variant])
+        # Both videos, each exactly once: v_shared is reachable through both owned
+        # tags, yet must not appear twice.
+        assert sorted(after_ids) == sorted([v_shared, v_new])
         assert len(after_ids) == len(set(after_ids))
 
         again = await async_client.get(f"/api/v1/entities/{entity_id}/tag-footprint")
@@ -315,7 +320,7 @@ class TestRelinkIsRefused:
         entity_a = await world.entity(f"fpb a {_letters(10)}", with_name_alias=False)
         entity_b = await world.entity(f"fpb b {_letters(10)}", with_name_alias=False)
         tag_id = await world.tag(
-            name, [(name, name, v1), (f"{name} raw", f"{name} raw", v2)], owner=entity_a
+            name, [(name, name, v1), (f"{name} raw", name, v2)], owner=entity_a
         )
 
         assert sorted(await _entity_video_ids(async_client, entity_a)) == sorted(
@@ -353,18 +358,21 @@ class TestRelinkIsRefused:
 
 
 class TestCandidatePreApprovalPreview:
-    async def test_candidate_delta_is_measured_against_derived_arm_baseline(
+    async def test_candidate_delta_is_zero_when_every_alias_carries_the_tag_form(
         self, async_client: AsyncClient, world: _World
     ) -> None:
+        """The baseline is what the derived alias-tag arm would cover for the label.
+
+        Every alias of a tag named like the candidate carries that label (register
+        G1, enforced by ``fk_tag_aliases_tag_form``), so the baseline covers every
+        video of the tag and the delta is 0 for any G1-valid data.
+        """
         label = f"fpd {_letters(10)} society"
         v_name = await world.video()
         v_variant = await world.video()
         await world.tag(
             label,
-            [
-                (label, label, v_name),
-                (f"{label} raw", f"{_letters(9)} other", v_variant),
-            ],
+            [(label, label, v_name), (f"{label} raw", label, v_variant)],
         )
         candidate_id = await world.candidate(label)
 
@@ -373,8 +381,8 @@ class TestCandidatePreApprovalPreview:
         matches = r.json()["matches"]
         assert len(matches) == 1
         assert matches[0]["normalized_form"] == label
-        # Tag covers 2 videos; name-matched baseline covers 1 -> 1 newly claimed.
-        assert matches[0]["would_newly_associate"] == 1
+        # Tag covers 2 videos; the name-matched baseline covers both -> 0 newly.
+        assert matches[0]["would_newly_associate"] == 0
 
     async def test_candidate_without_matching_tag_has_no_matches(
         self, async_client: AsyncClient, world: _World

@@ -13,10 +13,11 @@ import logging
 import uuid
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel
-from sqlalchemy import distinct, func, select, update
+from sqlalchemy import func, select, update
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from chronovista.db.models import CanonicalTag as CanonicalTagDB
@@ -24,7 +25,6 @@ from chronovista.db.models import EntityAlias as EntityAliasDB
 from chronovista.db.models import NamedEntity as NamedEntityDB
 from chronovista.db.models import TagAlias as TagAliasDB
 from chronovista.db.models import TagOperationLog as TagOperationLogDB
-from chronovista.db.models import VideoTag
 from chronovista.models.enums import (
     ENTITY_PRODUCING_TYPES,
     TAG_ONLY_ENTITY_TYPES,
@@ -35,8 +35,14 @@ from chronovista.models.enums import (
     TagStatus,
 )
 from chronovista.models.tag_operation_log import TagOperationLogCreate
-from chronovista.repositories.canonical_tag_repository import CanonicalTagRepository
+from chronovista.repositories.canonical_tag_repository import (
+    CanonicalTagRepository,
+    alias_form_differs,
+    tag_alias_count_query,
+    tag_video_count_query,
+)
 from chronovista.repositories.entity_alias_repository import EntityAliasRepository
+from chronovista.repositories.entity_mention_repository import EntityMentionRepository
 from chronovista.repositories.entity_pair_proximity_repository import (
     EntityPairProximityRepository,
 )
@@ -69,7 +75,11 @@ class MergeResult:
 
 @dataclass
 class OrphanRepair:
-    """One alias moved off a merged canonical tag onto its merge target."""
+    """One alias repaired (register G1).
+
+    ``orphan``: moved off a merged canonical tag onto its merge target. ``form``: left on
+    its active or deprecated tag, given that tag's normalized form (Feature 121).
+    """
 
     alias_id: uuid.UUID
     raw_form: str
@@ -77,6 +87,7 @@ class OrphanRepair:
     to_canonical_tag_id: uuid.UUID
     from_normalized_form: str
     to_normalized_form: str
+    kind: Literal["orphan", "form"] = "orphan"
 
 
 @dataclass
@@ -88,18 +99,41 @@ class OrphanSkip:
     reason: str
 
 
+AliasFormKeyOutcome = Literal[
+    "validated", "already_valid", "would_validate", "skipped_violations", "failed"
+]
+
+
 @dataclass
 class OrphanRepairReport:
-    """Result of an orphaned-alias repair (dry-run or applied)."""
+    """Result of an orphaned-alias repair (dry-run or applied).
+
+    ``constraint`` is what happened to ``fk_tag_aliases_tag_form`` (FR-020):
+    ``validated``, ``already_valid``, ``would_validate`` (dry run),
+    ``skipped_violations`` (``violations`` rows still break it) or ``failed``.
+    """
 
     dry_run: bool
     repaired: list[OrphanRepair]
     skipped: list[OrphanSkip]
     operation_id: uuid.UUID | None = None
+    tags_recounted: int = 0
+    constraint: AliasFormKeyOutcome = field(kw_only=True)
+    violations: int = 0
 
     @property
     def repaired_count(self) -> int:
-        return len(self.repaired)
+        """Orphans re-pointed (form fixes are counted by ``forms_fixed``)."""
+        return sum(1 for r in self.repaired if r.kind == "orphan")
+
+    @property
+    def forms_fixed(self) -> int:
+        return sum(1 for r in self.repaired if r.kind == "form")
+
+    @property
+    def key_left_unvalidated(self) -> bool:
+        """The run ended with the key unvalidated: the CLI exits 1."""
+        return self.constraint in ("skipped_violations", "failed")
 
     @property
     def skipped_count(self) -> int:
@@ -319,8 +353,8 @@ class TagManagementService:
         """
         Recalculate alias_count and video_count for a canonical tag.
 
-        Uses COUNT and COUNT DISTINCT queries scoped to the specific tag,
-        not a full table recount.
+        Counts by the shared builders scoped to the one tag, not a full table
+        recount; a tag with no aliases or videos gets 0.
 
         Parameters
         ----------
@@ -334,22 +368,9 @@ class TagManagementService:
         tuple[int, int]
             (alias_count, video_count)
         """
-        # alias_count
-        alias_result = await session.execute(
-            select(func.count())
-            .select_from(TagAliasDB)
-            .where(TagAliasDB.canonical_tag_id == canonical_tag_id)
+        alias_count, video_count = await self._count_over_tag_ids(
+            session, [canonical_tag_id]
         )
-        alias_count: int = alias_result.scalar_one()
-
-        # video_count via raw_form JOIN
-        video_result = await session.execute(
-            select(func.count(distinct(VideoTag.video_id)))
-            .select_from(VideoTag)
-            .join(TagAliasDB, VideoTag.tag == TagAliasDB.raw_form)
-            .where(TagAliasDB.canonical_tag_id == canonical_tag_id)
-        )
-        video_count: int = video_result.scalar_one()
 
         # Update the canonical tag
         await session.execute(
@@ -503,27 +524,24 @@ class TagManagementService:
         Count aliases and distinct videos across a set of canonical tags.
 
         Read-only. Video count uses ``COUNT(DISTINCT video_id)`` so videos
-        shared across the given tags are counted once — the same shape as
-        ``_recalculate_counts`` but over a union of tag IDs and without the
-        accompanying update.
+        shared across the given tags are counted once. ``_recalculate_counts``
+        writes its result for one tag.
         """
         if not canonical_tag_ids:
             return 0, 0
 
-        alias_result = await session.execute(
-            select(func.count())
-            .select_from(TagAliasDB)
-            .where(TagAliasDB.canonical_tag_id.in_(canonical_tag_ids))
+        # By the shared builders (register G3). An alias belongs to one tag, so the
+        # per-tag alias counts sum exactly; a video shared by two tags counts once.
+        aliases = tag_alias_count_query(canonical_tag_ids).subquery()
+        alias_count_result = await session.execute(
+            select(func.coalesce(func.sum(aliases.c.alias_count), 0))
         )
-        alias_count: int = alias_result.scalar_one()
-
-        video_result = await session.execute(
-            select(func.count(distinct(VideoTag.video_id)))
-            .select_from(VideoTag)
-            .join(TagAliasDB, VideoTag.tag == TagAliasDB.raw_form)
-            .where(TagAliasDB.canonical_tag_id.in_(canonical_tag_ids))
+        # coalesce(sum(count)) is numeric in Postgres; the count is an int.
+        alias_count: int = int(alias_count_result.scalar_one())
+        video_count_result = await session.execute(
+            tag_video_count_query(canonical_tag_ids, grouped=False)
         )
-        video_count: int = video_result.scalar_one()
+        video_count: int = int(video_count_result.scalar_one())
 
         return alias_count, video_count
 
@@ -808,10 +826,13 @@ class TagManagementService:
 
         # Reassign aliases to the new tag
         moved_alias_ids = [a.id for a in moved_aliases]
+        # An alias's form is its tag's form (register G1), as merge writes it.
         await session.execute(
             update(TagAliasDB)
             .where(TagAliasDB.id.in_(moved_alias_ids))
-            .values(canonical_tag_id=new_tag.id)
+            .values(
+                canonical_tag_id=new_tag.id, normalized_form=new_tag.normalized_form
+            )
         )
 
         # Build rollback data
@@ -962,18 +983,58 @@ class TagManagementService:
                 )
             )
 
+        # Form fixes (Feature 121, FR-018): an alias on an active or deprecated tag
+        # whose form differs from its tag's keeps its tag and takes its form, as
+        # fk_tag_aliases_tag_form requires; the key can't be validated until none is left.
+        mismatched = (
+            await session.execute(
+                select(TagAliasDB, CanonicalTagDB)
+                .join(CanonicalTagDB, CanonicalTagDB.id == TagAliasDB.canonical_tag_id)
+                .where(
+                    CanonicalTagDB.status != "merged",
+                    alias_form_differs(),
+                )
+                .order_by(TagAliasDB.id)
+            )
+        ).all()
+        for alias, tag in mismatched:
+            repairs.append(
+                OrphanRepair(
+                    alias_id=alias.id,
+                    raw_form=alias.raw_form,
+                    from_canonical_tag_id=tag.id,
+                    to_canonical_tag_id=tag.id,
+                    from_normalized_form=alias.normalized_form,
+                    to_normalized_form=tag.normalized_form,
+                    kind="form",
+                )
+            )
+
         operation_id: uuid.UUID | None = None
+        # The targets gained aliases (register G3). The merged sources' counts are
+        # frozen, as after a merge, and a form fix moves nothing, so only the orphans'
+        # targets are recounted, in id order so concurrent writers lock tags alike.
+        recount_ids = sorted(
+            {r.to_canonical_tag_id for r in repairs if r.kind == "orphan"}
+        )
 
         if repairs and not dry_run:
             for r in repairs:
+                # Only if the alias is still where it was read: a merge or split
+                # since then has already put it right, and must not be undone.
                 await session.execute(
                     update(TagAliasDB)
-                    .where(TagAliasDB.id == r.alias_id)
+                    .where(
+                        TagAliasDB.id == r.alias_id,
+                        TagAliasDB.canonical_tag_id == r.from_canonical_tag_id,
+                    )
                     .values(
                         canonical_tag_id=r.to_canonical_tag_id,
                         normalized_form=r.to_normalized_form,
                     )
                 )
+            for tag_id in recount_ids:
+                await self._recalculate_counts(session, tag_id)
 
             # The orphans exist because something skipped the operation log.
             # Repairing them without one would repeat that mistake, and there
@@ -984,13 +1045,14 @@ class TagManagementService:
                 source_ids=sorted({r.from_canonical_tag_id for r in repairs}),
                 target_id=None,
                 alias_ids=[r.alias_id for r in repairs],
-                reason="Re-point aliases stranded on merged canonical tags",
+                reason="Re-point stranded aliases and give aliases their tag's form",
                 rollback_data={
                     "aliases": [
                         {
                             "alias_id": str(r.alias_id),
                             "previous_canonical_tag_id": str(r.from_canonical_tag_id),
                             "previous_normalized_form": r.from_normalized_form,
+                            "kind": r.kind,
                         }
                         for r in repairs
                     ]
@@ -1004,12 +1066,50 @@ class TagManagementService:
         else:
             await session.rollback()
 
+        constraint, violations = await self._validate_alias_form_key(
+            session, dry_run=dry_run, pending=[r.alias_id for r in repairs]
+        )
         return OrphanRepairReport(
             dry_run=dry_run,
             repaired=repairs,
             skipped=skipped,
             operation_id=operation_id,
+            tags_recounted=len(recount_ids),
+            constraint=constraint,
+            violations=violations,
         )
+
+    async def _validate_alias_form_key(
+        self, session: AsyncSession, *, dry_run: bool, pending: list[uuid.UUID]
+    ) -> tuple[AliasFormKeyOutcome, int]:
+        """Validate ``fk_tag_aliases_tag_form`` once nothing breaks it (FR-020).
+
+        Runs after the repair has committed, so a failed validation leaves the repairs
+        in place and the key ``NOT VALID``. Returns ``(outcome, violations)``; see
+        ``OrphanRepairReport.constraint``. A dry run counts the violations its plan
+        would leave (``pending`` is what the plan fixes) and validates nothing.
+        """
+        if await self._canonical_tag_repo.alias_form_key_is_valid(session):
+            return "already_valid", 0
+        left = await self._canonical_tag_repo.alias_form_key_violations(
+            session, excluding=pending if dry_run else ()
+        )
+        if left:
+            return "skipped_violations", left
+        if dry_run:
+            return "would_validate", 0
+        try:
+            await self._canonical_tag_repo.validate_alias_form_key(session)
+            await session.commit()
+        except DBAPIError as exc:
+            await session.rollback()
+            # The error's text names the offending alias's form (library content,
+            # FR-023a), so only its type is logged.
+            logger.warning(
+                "Validating fk_tag_aliases_tag_form failed: %s", type(exc).__name__
+            )
+            return "failed", 0
+        return "validated", 0
 
     async def undo(
         self,
@@ -1262,6 +1362,11 @@ class TagManagementService:
                     and old_entity.discovery_method
                     == DiscoveryMethod.USER_CREATED.value
                 ):
+                    # The scope selection reads the entity's mentions and proximity
+                    # rows, which the delete cascades away, so mark them first (P1).
+                    await EntityPairProximityRepository().invalidate_proximity_scopes(
+                        session, entity_id=old_entity.id, reason="entity_delete"
+                    )
                     # Delete entity aliases for old entity
                     old_aliases_result = await session.execute(
                         select(EntityAliasDB).where(
@@ -1425,6 +1530,9 @@ class TagManagementService:
                     # can make its stored mentions qualify as proximity evidence.
                     await EntityPairProximityRepository().invalidate_proximity_scopes(
                         session, entity_id=entity_id_for_aliases, reason="alias"
+                    )
+                    await EntityMentionRepository().update_entity_counters(
+                        session, [entity_id_for_aliases]
                     )
                     created_entity_alias_ids.append(ea_db.id)
 
@@ -1785,19 +1893,26 @@ class TagManagementService:
 
         restored_tags = []
 
+        # Every source must still exist (status='merged'): its normalized_form is what
+        # the aliases go back to, and an alias can't point at a missing tag. Check them
+        # all before writing anything, so a failed undo changes nothing.
+        found_sources: list[tuple[dict[str, Any], CanonicalTagDB]] = []
         for source_data in sources:
             source_id = uuid.UUID(source_data["canonical_tag_id"])
-            alias_ids = [uuid.UUID(a) for a in source_data["alias_ids"]]
+            found = await self._canonical_tag_repo.get(session, source_id)
+            if found is None:
+                raise ValueError(
+                    f"Cannot undo merge: original tag {source_id} not found"
+                )
+            found_sources.append((source_data, found))
 
-            # Look up source tag first to get its normalized_form for alias restoration.
-            # The source tag still exists (status='merged') — we need its
-            # normalized_form to correctly restore alias.normalized_form when
-            # moving aliases back.
-            source_tag = await self._canonical_tag_repo.get(session, source_id)
+        for source_data, source_tag in found_sources:
+            source_id = source_tag.id
+            alias_ids = [uuid.UUID(a) for a in source_data["alias_ids"]]
 
             # Reassign aliases back to the source — restore both FK and
             # normalized_form so the lookup path is correct after undo.
-            if alias_ids and source_tag is not None:
+            if alias_ids:
                 await session.execute(
                     update(TagAliasDB)
                     .where(TagAliasDB.id.in_(alias_ids))
@@ -1806,29 +1921,21 @@ class TagManagementService:
                         normalized_form=source_tag.normalized_form,
                     )
                 )
-            elif alias_ids:
-                # Source tag not found — restore FK only (best effort)
-                await session.execute(
-                    update(TagAliasDB)
-                    .where(TagAliasDB.id.in_(alias_ids))
-                    .values(canonical_tag_id=source_id)
-                )
 
             # Restore source tag to active
-            if source_tag is not None:
-                source_tag.status = TagStatus.ACTIVE.value
-                source_tag.merged_into_id = None
-                # Merge clears entity_id; undo must put it back or reversing a
-                # merge would silently strip the entity link the source held.
-                # Older log entries predate the clearing and simply record null.
-                previous_entity_id = source_data.get("previous_entity_id")
-                if previous_entity_id is not None:
-                    source_tag.entity_id = uuid.UUID(previous_entity_id)
-                session.add(source_tag)
+            source_tag.status = TagStatus.ACTIVE.value
+            source_tag.merged_into_id = None
+            # Merge clears entity_id; undo must put it back or reversing a
+            # merge would silently strip the entity link the source held.
+            # Older log entries predate the clearing and simply record null.
+            previous_entity_id = source_data.get("previous_entity_id")
+            if previous_entity_id is not None:
+                source_tag.entity_id = uuid.UUID(previous_entity_id)
+            session.add(source_tag)
 
-                # Recalculate counts on source
-                await self._recalculate_counts(session, source_id)
-                restored_tags.append(source_tag.normalized_form)
+            # Recalculate counts on source
+            await self._recalculate_counts(session, source_id)
+            restored_tags.append(source_tag.normalized_form)
 
         # Recalculate counts on target
         await self._recalculate_counts(session, target_id)
@@ -1860,7 +1967,8 @@ class TagManagementService:
         Raises
         ------
         ValueError
-            If the created tag has subsequent operations (FR-012a).
+            If the created tag has subsequent operations (FR-012a), or the original
+            tag no longer exists.
         """
         rollback = log_entry.rollback_data
         original_id = uuid.UUID(rollback["original_canonical_id"])
@@ -1887,12 +1995,19 @@ class TagManagementService:
                 f"({', '.join(op_types)}). Undo those operations first."
             )
 
-        # Look up the original canonical tag to get its normalized_form
-        # before reassigning aliases, so we can restore normalized_form too.
+        # The original tag's normalized_form is what the aliases go back to, and an
+        # alias can't point at a missing tag; refuse before writing anything.
         original_tag_for_nf = await self._canonical_tag_repo.get(session, original_id)
+        if original_tag_for_nf is None:
+            raise ValueError(f"Cannot undo split: original tag {original_id} not found")
+        if original_tag_for_nf.status == TagStatus.MERGED.value:
+            # Its aliases belong to its merge target now (G1); undo that merge first.
+            raise ValueError(
+                f"Cannot undo split: original tag {original_id} has since been merged"
+            )
 
         # Move aliases back to original — restore both FK and normalized_form
-        if moved_alias_ids and original_tag_for_nf is not None:
+        if moved_alias_ids:
             await session.execute(
                 update(TagAliasDB)
                 .where(TagAliasDB.id.in_(moved_alias_ids))
@@ -1900,13 +2015,6 @@ class TagManagementService:
                     canonical_tag_id=original_id,
                     normalized_form=original_tag_for_nf.normalized_form,
                 )
-            )
-        elif moved_alias_ids:
-            # Original tag not found — restore FK only (best effort)
-            await session.execute(
-                update(TagAliasDB)
-                .where(TagAliasDB.id.in_(moved_alias_ids))
-                .values(canonical_tag_id=original_id)
             )
 
         # Delete the created canonical tag
@@ -1994,7 +2102,7 @@ class TagManagementService:
         canonical_id = uuid.UUID(rollback["canonical_id"])
         previous_entity_type = rollback.get("previous_entity_type")
         created_entity_id_str = rollback.get("created_entity_id")
-        rollback.get("linked_existing_entity_id")
+        linked_entity_id_str = rollback.get("linked_existing_entity_id")
         created_entity_alias_ids = [
             uuid.UUID(ea_id) for ea_id in rollback.get("created_entity_alias_ids", [])
         ]
@@ -2010,6 +2118,18 @@ class TagManagementService:
         tag.entity_type = previous_entity_type
         tag.entity_id = None
         session.add(tag)
+
+        # Removing the aliases (or the created entity) changes which mentions count
+        # and qualify; mark the scopes while the entity's mentions still exist (P1).
+        affected_entity_str = created_entity_id_str or (
+            linked_entity_id_str if created_entity_alias_ids else None
+        )
+        if affected_entity_str is not None:
+            await EntityPairProximityRepository().invalidate_proximity_scopes(
+                session,
+                entity_id=uuid.UUID(affected_entity_str),
+                reason="classify_undo",
+            )
 
         # Delete created entity aliases
         if created_entity_alias_ids:
@@ -2031,7 +2151,12 @@ class TagManagementService:
                 await session.flush()
 
         # If linked_existing_entity_id, we only clear the link (already done above)
-        # and deleted the created aliases (also done above). No entity deletion.
+        # and deleted the created aliases (also done above). No entity deletion, but
+        # the surviving entity lost a visible name.
+        if linked_entity_id_str is not None and created_entity_alias_ids:
+            await EntityMentionRepository().update_entity_counters(
+                session, [uuid.UUID(linked_entity_id_str)]
+            )
 
         new_entity_type = rollback.get("new_entity_type", "unknown")
         return (
@@ -2044,10 +2169,10 @@ class TagManagementService:
     ) -> str:
         """Reverse an orphaned-alias repair.
 
-        Puts each alias back on the merged canonical tag it was stranded on,
-        restoring its previous ``normalized_form``. That reinstates the broken
-        state, which is the point of an undo — the repair may have been run
-        against data someone was mid-way through fixing by hand.
+        Puts each alias back on the merged canonical tag it was stranded on, with
+        that tag's ``normalized_form`` (an alias carries its tag's form). That
+        reinstates the broken state, which is the point of an undo — the repair may
+        have been run against data someone was mid-way through fixing by hand.
 
         Parameters
         ----------
@@ -2061,19 +2186,61 @@ class TagManagementService:
         str
             Human-readable description of what was reversed.
         """
-        entries = (log_entry.rollback_data or {}).get("aliases", [])
+        all_entries = (log_entry.rollback_data or {}).get("aliases", [])
+        # A form fix (Feature 121) isn't undone: its old form is one the database now
+        # refuses (fk_tag_aliases_tag_form). Older entries have no kind: orphans.
+        entries = [e for e in all_entries if e.get("kind", "orphan") == "orphan"]
+        form_fixes = [e for e in all_entries if e.get("kind") == "form"]
+        alias_ids = [uuid.UUID(entry["alias_id"]) for entry in entries]
+        # The tags the aliases leave lose them (register G3); the merged tags they
+        # return to keep their frozen counts. Recounted in id order, as the repair is.
+        left_tags = set(
+            (
+                await session.execute(
+                    select(TagAliasDB.canonical_tag_id).where(
+                        TagAliasDB.id.in_(alias_ids)
+                    )
+                )
+            ).scalars()
+        )
+        # An alias carries its tag's current form (fk_tag_aliases_tag_form), which
+        # may differ from the form logged at repair time; check every previous tag
+        # before writing, so a failed undo changes nothing.
+        previous_forms: dict[uuid.UUID, str] = {}
+        for tag_id in {uuid.UUID(e["previous_canonical_tag_id"]) for e in entries}:
+            previous = await self._canonical_tag_repo.get(session, tag_id)
+            if previous is None:
+                raise ValueError(f"Cannot undo repair: original tag {tag_id} not found")
+            previous_forms[tag_id] = previous.normalized_form
         restored = 0
         for entry in entries:
+            previous_id = uuid.UUID(entry["previous_canonical_tag_id"])
             await session.execute(
                 update(TagAliasDB)
                 .where(TagAliasDB.id == uuid.UUID(entry["alias_id"]))
                 .values(
-                    canonical_tag_id=uuid.UUID(entry["previous_canonical_tag_id"]),
-                    normalized_form=entry["previous_normalized_form"],
+                    canonical_tag_id=previous_id,
+                    normalized_form=previous_forms[previous_id],
                 )
             )
             restored += 1
+        for tag_id in sorted(left_tags):
+            await self._recalculate_counts(session, tag_id)
 
+        if form_fixes:
+            # Reassigned, not mutated in place: SQLAlchemy doesn't track JSONB edits.
+            log_entry.rollback_data = {
+                **log_entry.rollback_data,
+                "aliases": [
+                    {**e, "restored": False} if e.get("kind") == "form" else e
+                    for e in all_entries
+                ],
+            }
+            return (
+                f"Restored {restored} alias(es) to their previous canonical tag; "
+                f"{len(form_fixes)} form fix(es) left in place: restoring them would "
+                f"recreate a mismatch the database refuses"
+            )
         return f"Restored {restored} alias(es) to their previous canonical tag"
 
     async def _undo_deprecate(
@@ -2115,5 +2282,8 @@ class TagManagementService:
 
         tag.status = previous_status
         session.add(tag)
+        # While deprecated its counts weren't maintained (G3 covers active tags), and
+        # the backfill can add aliases to a deprecated tag; recount it as it returns.
+        await self._recalculate_counts(session, canonical_id)
 
         return f"Restored '{tag.normalized_form}' from deprecated to {previous_status}"

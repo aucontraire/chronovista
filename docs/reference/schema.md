@@ -425,6 +425,7 @@ Canonical tag form with normalization and entity linking.
 
 **Constraints:**
 
+- UNIQUE on `id`, `normalized_form` (`uq_canonical_tags_id_normalized_form`)
 - CHECK `chk_canonical_tag_alias_count_positive`: `alias_count >= 0`
 - CHECK `chk_canonical_tag_canonical_form_not_empty`: `canonical_form != ''`
 - CHECK `chk_canonical_tag_entity_type_valid`: `entity_type IN ('person', 'organization', 'place', 'event', 'work', 'product', 'law', 'technical_term', 'concept', 'other', 'topic', 'descriptor') OR entity_type IS NULL`
@@ -459,6 +460,7 @@ Raw tag forms mapped to their canonical representation.
 
 **Constraints:**
 
+- FOREIGN KEY `canonical_tag_id`, `normalized_form` → `canonical_tags.id`, `canonical_tags.normalized_form` (`fk_tag_aliases_tag_form`)
 - CHECK `chk_tag_alias_creation_method_valid`: `creation_method IN ('auto_normalize', 'manual_merge', 'backfill', 'api_create')`
 - CHECK `chk_tag_alias_occurrence_count_positive`: `occurrence_count >= 1`
 

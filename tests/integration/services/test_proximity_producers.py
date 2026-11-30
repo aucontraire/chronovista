@@ -37,18 +37,13 @@ Everything is synthetic: nonsense placeholder names, generated video ids.
 
 from __future__ import annotations
 
-from collections.abc import AsyncGenerator
 from typing import Any, cast
-from unittest.mock import patch
 
 import pytest
-from httpx import ASGITransport, AsyncClient
+from httpx import AsyncClient
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from chronovista.api.deps import get_db
-from chronovista.api.main import app
-from chronovista.db.models import CanonicalTag as CanonicalTagDB
 from chronovista.db.models import EntityAlias as EntityAliasDB
 from chronovista.db.models import EntityMention as EntityMentionDB
 from chronovista.db.models import EntityOperationLog as EntityOperationLogDB
@@ -66,26 +61,17 @@ from chronovista.models.enums import (
     TranscriptType,
 )
 from chronovista.models.video_transcript import VideoTranscriptCreate
-from chronovista.repositories.canonical_tag_repository import CanonicalTagRepository
-from chronovista.repositories.entity_alias_repository import EntityAliasRepository
-from chronovista.repositories.entity_mention_repository import EntityMentionRepository
 from chronovista.repositories.entity_operation_log_repository import (
     EntityOperationLogRepository,
 )
 from chronovista.repositories.entity_video_exclusion_repository import (
     EntityVideoExclusionRepository,
 )
-from chronovista.repositories.named_entity_repository import NamedEntityRepository
-from chronovista.repositories.tag_alias_repository import TagAliasRepository
-from chronovista.repositories.tag_operation_log_repository import (
-    TagOperationLogRepository,
-)
 from chronovista.repositories.video_transcript_repository import (
     VideoTranscriptRepository,
 )
-from chronovista.services.entity_curation_service import EntityCurationService
+from chronovista.services.batch_correction_service import BatchCorrectionService
 from chronovista.services.entity_mention_scan_service import EntityMentionScanService
-from chronovista.services.tag_management import TagManagementService
 from chronovista.services.transcript_whitespace_service import (
     TranscriptWhitespaceBackfillService,
 )
@@ -96,14 +82,17 @@ from tests.factories.mention_world import (
     World,
     add_alias,
     batch_service,
+    curation_service,
     invoke_cli,
     is_current,
     new_batch_id,
     recompute,
     scope_state,
+    seed_tag_link_world,
     seed_world,
     session_factory,
     settle,
+    tag_management_service,
 )
 from tests.factories.proximity_seed import (
     canonical,
@@ -163,34 +152,6 @@ async def _assert_recomputed(
     await recompute(session, monkeypatch, world)
     for language in world.languages:
         assert is_current(await scope_state(session, world.video_id, language))
-
-
-def _curation_service() -> EntityCurationService:
-    return EntityCurationService(
-        named_entity_repo=NamedEntityRepository(),
-        operation_log_repo=EntityOperationLogRepository(),
-        entity_alias_repo=EntityAliasRepository(),
-        entity_mention_repo=EntityMentionRepository(),
-        entity_video_exclusion_repo=EntityVideoExclusionRepository(),
-    )
-
-
-@pytest.fixture
-async def api(db_session: AsyncSession) -> AsyncGenerator[AsyncClient, None]:
-    """The real FastAPI app over ASGI, with ``get_db`` bound to the test session."""
-
-    async def _get_db() -> AsyncGenerator[AsyncSession, None]:
-        yield db_session
-
-    app.dependency_overrides[get_db] = _get_db
-    try:
-        with patch("chronovista.api.deps.youtube_oauth") as oauth:
-            oauth.is_authenticated.return_value = True
-            transport = ASGITransport(app=app)
-            async with AsyncClient(transport=transport, base_url="http://test") as c:
-                yield c
-    finally:
-        app.dependency_overrides.pop(get_db, None)
 
 
 # ---------------------------------------------------------------------------
@@ -335,10 +296,9 @@ class TestBatchCorrectionProducers:
     ) -> None:
         """FR-010 atomicity on the boundary-spanning path (whole-branch review).
 
-        ``_apply_cross_segment_corrections`` commits its mentions per chunk, BEFORE
-        ``apply_to_segments`` reaches its own Step 5 invalidation. A failure in that
-        window (here: the counter update right after the helper) must not leave the
-        committed mentions in a scope still marked current.
+        ``_apply_cross_segment_corrections`` commits its mentions per chunk, before
+        ``apply_to_segments`` goes on to register ASR aliases. A failure in that
+        window must not leave the committed mentions in a scope still marked current.
         Mutation: remove the per-chunk invalidation in the helper.
         """
         world = await seed_world(
@@ -356,21 +316,23 @@ class TestBatchCorrectionProducers:
         async def fails(*_: object, **__: object) -> None:
             raise RuntimeError("failure after the chunk commit")
 
-        monkeypatch.setattr(EntityMentionRepository, "update_entity_counters", fails)
-        with pytest.raises(RuntimeError, match="after the chunk commit"):
-            await batch_service().apply_to_segments(
-                db_session,
-                pattern="Zita Quuks",
-                replacement=A_NAME,
-                segment_ids=[world.seg_a["en"]],
-                correction_type=CorrectionType.PROPER_NOUN,
-                auto_rebuild=False,
-                entity_id=world.a,
-                batch_id=new_batch_id(),
-                cross_segment=True,
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(
+                BatchCorrectionService, "_record_asr_alias_for_batch_replacement", fails
             )
+            with pytest.raises(RuntimeError, match="after the chunk commit"):
+                await batch_service().apply_to_segments(
+                    db_session,
+                    pattern="Zita Quuks",
+                    replacement=A_NAME,
+                    segment_ids=[world.seg_a["en"]],
+                    correction_type=CorrectionType.PROPER_NOUN,
+                    auto_rebuild=False,
+                    entity_id=world.a,
+                    batch_id=new_batch_id(),
+                    cross_segment=True,
+                )
         await db_session.rollback()
-        monkeypatch.undo()
 
         await _assert_invalidated(db_session, world, before)
         await _assert_recomputed(db_session, monkeypatch, world)
@@ -617,7 +579,8 @@ class TestTranscriptRedownload:
 
         Entry point: ``VideoTranscriptRepository.create_or_update(raw_transcript_data=...)``.
         Mutation: remove the ``invalidate_proximity_scopes`` call in
-        ``_create_segments_from_raw_data``.
+        ``create_or_update`` (it marks the scope before the transcript row is written,
+        Feature 121).
         """
         world = await seed_world(db_session)
         await db_session.commit()
@@ -772,7 +735,7 @@ class TestCurationServiceProducers:
         ).scalar_one()
         before = await _revisions(world, db_session)
 
-        removed, _op = await _curation_service().delete_alias(
+        removed, _op = await curation_service().delete_alias(
             db_session, entity=entity, alias=alias, actor=ACTOR
         )
 
@@ -808,7 +771,7 @@ class TestCurationServiceProducers:
         ).scalar_one()
         before = await _revisions(world, db_session)
 
-        removed, _op = await _curation_service().delete_alias(
+        removed, _op = await curation_service().delete_alias(
             db_session, entity=entity, alias=alias, actor=ACTOR
         )
 
@@ -828,7 +791,7 @@ class TestCurationServiceProducers:
         """
         world, alias = await _seed_alias_world(db_session)
         await db_session.commit()
-        service = _curation_service()
+        service = curation_service()
         entity = (
             await db_session.execute(
                 select(NamedEntityDB).where(NamedEntityDB.id == world.a)
@@ -859,7 +822,7 @@ class TestCurationServiceProducers:
         """
         world = await seed_world(db_session, a_alias=False)
         await db_session.commit()
-        service = _curation_service()
+        service = curation_service()
         await settle(db_session, monkeypatch, world)
         assert len(await _records(db_session, world)) == 1
         before = await _revisions(world, db_session)
@@ -930,7 +893,7 @@ class TestCurationServiceProducers:
             ), "precondition"
         before = await _revisions(world, db_session)
 
-        await _curation_service().undo_operation(db_session, op.id, actor=ACTOR)
+        await curation_service().undo_operation(db_session, op.id, actor=ACTOR)
 
         await _assert_invalidated(db_session, world, before)
         await _assert_recomputed(db_session, monkeypatch, world)
@@ -1117,33 +1080,15 @@ class TestTagClassifyLink:
         Entry point: ``TagManagementService.classify``.
         Mutation: remove the ``invalidate_proximity_scopes`` call after the alias create.
         """
-        world = await seed_world(
-            db_session,
-            a_name="Zeta  Quux",
-            a_alias=False,
-            a_mention_text="Zeta Quux",
-        )
-        db_session.add(
-            CanonicalTagDB(
-                canonical_form="Zeta Quux",
-                normalized_form="zeta quux",
-                alias_count=1,
-                video_count=0,
-                status="active",
-            )
-        )
+        world = await seed_tag_link_world(db_session)
         await db_session.commit()
         await settle(db_session, monkeypatch, world)
         assert await _records(db_session, world) == [], "double-space name != mention"
         before = await _revisions(world, db_session)
 
-        result = await TagManagementService(
-            canonical_tag_repo=CanonicalTagRepository(),
-            tag_alias_repo=TagAliasRepository(),
-            named_entity_repo=NamedEntityRepository(),
-            entity_alias_repo=EntityAliasRepository(),
-            operation_log_repo=TagOperationLogRepository(),
-        ).classify(db_session, "zeta quux", EntityType.PERSON, actor=ACTOR)
+        result = await tag_management_service().classify(
+            db_session, "zeta quux", EntityType.PERSON, actor=ACTOR
+        )
 
         assert result is not None
         aliases = (
@@ -1161,6 +1106,32 @@ class TestTagClassifyLink:
         await _assert_invalidated(db_session, world, before)
         await _assert_recomputed(db_session, monkeypatch, world)
         assert len(await _records(db_session, world)) == 1
+
+    async def test_undoing_the_link_removes_the_visible_name(
+        self, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Undo deletes the alias classify added, so the mention stops qualifying.
+
+        Entry point: ``TagManagementService.undo`` of the CREATE operation.
+        Mutation: remove the ``invalidate_proximity_scopes`` call in ``_undo_classify``
+        (Feature 121).
+        """
+        world = await seed_tag_link_world(db_session)
+        await db_session.flush()
+        result = await tag_management_service().classify(
+            db_session, "zeta quux", EntityType.PERSON, actor=ACTOR
+        )
+        await db_session.commit()
+        await settle(db_session, monkeypatch, world)
+        assert len(await _records(db_session, world)) == 1, "linked: the pair counts"
+        before = await _revisions(world, db_session)
+
+        await tag_management_service().undo(db_session, result.operation_id)
+        await db_session.commit()
+
+        await _assert_invalidated(db_session, world, before)
+        await _assert_recomputed(db_session, monkeypatch, world)
+        assert await _records(db_session, world) == []
 
 
 # ---------------------------------------------------------------------------
@@ -1198,7 +1169,7 @@ class TestAtomicity:
                 ).scalar_one()
                 return revision, name
 
-        await _curation_service().update_entity(
+        await curation_service().update_entity(
             db_session, world.a, canonical_name="Wexford Plinth", actor=ACTOR
         )
         in_txn_revision = (await scope_state(db_session, world.video_id)).revision

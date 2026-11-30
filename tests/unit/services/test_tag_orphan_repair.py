@@ -61,8 +61,11 @@ def _service(
     created.id = _uuid()
     log_repo.create = AsyncMock(return_value=created)
 
+    # The key is valid, so the repair skips its validation step (Feature 121).
+    tag_repo = MagicMock()
+    tag_repo.alias_form_key_is_valid = AsyncMock(return_value=True)
     service = TagManagementService(
-        canonical_tag_repo=MagicMock(),
+        canonical_tag_repo=tag_repo,
         tag_alias_repo=MagicMock(),
         named_entity_repo=MagicMock(),
         entity_alias_repo=MagicMock(),
@@ -70,9 +73,17 @@ def _service(
     )
 
     session = MagicMock(spec=AsyncSession)
-    result = MagicMock()
-    result.all.return_value = orphan_rows
-    session.execute = AsyncMock(return_value=result)
+    orphans = MagicMock()
+    orphans.all.return_value = orphan_rows
+    # The second SELECT finds form mismatches (Feature 121); these tests seed none.
+    # Later statements (the UPDATEs, the recount) get a bare result: the integration
+    # tests in test_tag_integrity.py own what they write.
+    no_mismatches = MagicMock()
+    no_mismatches.all.return_value = []
+    results = iter([orphans, no_mismatches])
+    session.execute = AsyncMock(
+        side_effect=lambda *_a, **_k: next(results, MagicMock())
+    )
     session.get = AsyncMock(side_effect=lambda _model, tid: targets.get(tid))
     session.commit = AsyncMock()
     session.rollback = AsyncMock()

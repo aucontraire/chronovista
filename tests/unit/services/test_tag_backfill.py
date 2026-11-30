@@ -958,56 +958,13 @@ class TestRunRecount:
         """When counts are already correct, no updates needed."""
         self._mock_tables_exist(mock_session)
 
-        ct_id_1 = uuid.uuid4()
-        ct_id_2 = uuid.uuid4()
-
-        # Mock alias count query results
-        alias_row_1 = MagicMock()
-        alias_row_1.canonical_tag_id = ct_id_1
-        alias_row_1.alias_count = 3
-
-        alias_row_2 = MagicMock()
-        alias_row_2.canonical_tag_id = ct_id_2
-        alias_row_2.alias_count = 2
-
-        # Mock video count query results
-        video_row_1 = MagicMock()
-        video_row_1.canonical_tag_id = ct_id_1
-        video_row_1.video_count = 10
-
-        video_row_2 = MagicMock()
-        video_row_2.canonical_tag_id = ct_id_2
-        video_row_2.video_count = 5
-
-        # Current counts match new counts exactly
-        current_row_1 = MagicMock()
-        current_row_1.id = ct_id_1
-        current_row_1.alias_count = 3
-        current_row_1.video_count = 10
-
-        current_row_2 = MagicMock()
-        current_row_2.id = ct_id_2
-        current_row_2.alias_count = 2
-        current_row_2.video_count = 5
-
-        alias_result = MagicMock()
-        alias_result.all.return_value = [alias_row_1, alias_row_2]
-
-        video_result = MagicMock()
-        video_result.all.return_value = [video_row_1, video_row_2]
-
-        current_result = MagicMock()
-        current_result.all.return_value = [current_row_1, current_row_2]
-
-        # UPDATE statements still execute even if no rows change
+        # The UPDATEs still run, but write (return) no tag when nothing changed
         update_result = MagicMock()
-        update_result.rowcount = 0
+        update_result.scalars.return_value = []
 
+        # A real run writes directly; the deltas are computed only for a dry run
         mock_session.execute = AsyncMock(
             side_effect=[
-                alias_result,
-                video_result,
-                current_result,
                 update_result,  # alias_count UPDATE
                 update_result,  # video_count UPDATE
             ]
@@ -1016,10 +973,10 @@ class TestRunRecount:
         mock_console = MagicMock()
         await service.run_recount(mock_session, dry_run=False, console=mock_console)
 
-        # With no deltas, "Total updated: 0" should be printed
+        # With nothing written, the run says so (register D3, Feature 121)
         print_calls = [str(c) for c in mock_console.print.call_args_list]
         output = " ".join(print_calls)
-        assert "Total updated: 0" in output
+        assert "All counts are correct." in output
 
         # commit is always called in non-dry-run mode
         mock_session.commit.assert_called_once()
@@ -1033,39 +990,14 @@ class TestRunRecount:
 
         ct_id_1 = uuid.uuid4()
 
-        # New alias count = 5, but current = 3 (stale)
-        alias_row = MagicMock()
-        alias_row.canonical_tag_id = ct_id_1
-        alias_row.alias_count = 5
-
-        # New video count = 15, but current = 10 (stale)
-        video_row = MagicMock()
-        video_row.canonical_tag_id = ct_id_1
-        video_row.video_count = 15
-
-        current_row = MagicMock()
-        current_row.id = ct_id_1
-        current_row.alias_count = 3
-        current_row.video_count = 10
-
-        alias_result = MagicMock()
-        alias_result.all.return_value = [alias_row]
-
-        video_result = MagicMock()
-        video_result.all.return_value = [video_row]
-
-        current_result = MagicMock()
-        current_result.all.return_value = [current_row]
-
-        # UPDATE alias_count, UPDATE video_count each return a result
+        # UPDATE alias_count, UPDATE video_count each return the tag written; one tag
+        # changed in both columns is one tag updated
         update_result = MagicMock()
-        update_result.rowcount = 1
+        update_result.scalars.return_value = [ct_id_1]
 
+        # A real run writes directly; the deltas are computed only for a dry run
         mock_session.execute = AsyncMock(
             side_effect=[
-                alias_result,
-                video_result,
-                current_result,
                 update_result,  # alias_count UPDATE
                 update_result,  # video_count UPDATE
             ]
@@ -1136,22 +1068,15 @@ class TestRunRecount:
     async def test_empty_canonical_tags(
         self, service: TagBackfillService, mock_session: AsyncMock
     ) -> None:
-        """Empty canonical_tags table returns 0 updated with no error."""
+        """An empty canonical_tags table writes nothing and says the counts are correct."""
         self._mock_tables_exist(mock_session)
 
-        # All queries return empty results
-        empty_result = MagicMock()
-        empty_result.all.return_value = []
-
-        # UPDATE statements also return a result
+        # The two UPDATEs return (write) no tag
         update_result = MagicMock()
-        update_result.rowcount = 0
+        update_result.scalars.return_value = []
 
         mock_session.execute = AsyncMock(
             side_effect=[
-                empty_result,  # alias count query
-                empty_result,  # video count query
-                empty_result,  # current counts query
                 update_result,  # alias_count UPDATE
                 update_result,  # video_count UPDATE
             ]
@@ -1160,10 +1085,10 @@ class TestRunRecount:
         mock_console = MagicMock()
         await service.run_recount(mock_session, dry_run=False, console=mock_console)
 
-        # Should report 0 updated
+        # Nothing written: the counts were already correct
         print_calls = [str(c) for c in mock_console.print.call_args_list]
         output = " ".join(print_calls)
-        assert "Total updated: 0" in output
+        assert "All counts are correct." in output
 
     @pytest.mark.asyncio
     async def test_dry_run_correct_counts_message(

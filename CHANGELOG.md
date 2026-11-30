@@ -7,6 +7,54 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.135.0] - 2026-11-29
+
+An entity's mention and video counts now stay correct whatever changes them. Tag counts
+are recounted by the same rule the audit checks, and the database keeps each tag alias in
+step with its tag. Two existing commands repair the tag drift that earlier versions left
+behind.
+
+### Added
+
+- **A database check that an alias carries its tag's normalized form.** It is added
+  unchecked on upgrade, so existing mismatches don't stop the app from starting.
+  `chronovista tags repair-orphans` turns it on once nothing breaks it. After that, a write
+  that would break it is refused with a fixed message pointing to
+  `audit-invariants --check G1`, and nothing is written.
+
+### Changed
+
+- **Entity counts change at once** when an alias is added, renamed or removed (API and
+  CLI), when an entity is renamed or the rename is undone, when a tag is linked to an
+  entity or the link is undone, and when a transcript is downloaded again. Before, they
+  waited for the next scan.
+  Re-downloading a transcript that names the library's most-mentioned entities takes up to
+  about a second longer, because those entities are recounted in full
+  ([#433](https://github.com/aucontraire/chronovista/issues/433)).
+- **Batch corrections and batch reverts count each chunk before it commits,** so a run that
+  stops part-way leaves the counts right for what it committed.
+- **`chronovista tags repair-orphans`** now also gives every alias of an active or deprecated
+  tag its tag's form, recounts the tags it moves aliases to, and then turns on the check
+  above. It reports the form fixes as a count only, and exits 1 when the check can't be
+  turned on. `tags undo` of such a repair restores the moved aliases and leaves the form
+  fixes in place, saying how many. See
+  [Repair tag aliases and counts](https://aucontraire.github.io/chronovista/user-guide/data-audit/#repair-tag-aliases-and-counts).
+- **`chronovista tags recount`** recounts active tags only, with the same queries the `G3`
+  check uses, so its dry run reports exactly what it writes. It writes a 0 for a tag with no
+  aliases or no videos, leaves merged tags' counts as they were, and says "All counts are
+  correct." when there is nothing to write.
+- **The alias-to-entity association ignores aliases on merged tags.**
+
+### Fixed
+
+- **`tags classify --force` and undoing a classify** no longer fail with a database error
+  when the entity being replaced has mentions.
+- **Undoing a merge or split whose original tag no longer exists** fails cleanly: "Undo
+  Failed" in the CLI, 404 from the API. Before, it was a database error.
+- **Database errors from a tag write no longer print the alias's text.**
+- **The generated schema page** shows a foreign key over two columns once, under
+  Constraints. Before, it listed it as two separate single-column keys.
+
 ## [0.134.0] - 2026-11-27
 
 A transcript's correction flag, correction count and full text now always agree with its

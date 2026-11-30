@@ -13,6 +13,7 @@ References
 from __future__ import annotations
 
 import uuid
+from collections.abc import Iterator
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -38,6 +39,18 @@ def service(normalization_service: TagNormalizationService) -> TagBackfillServic
 def mock_session() -> AsyncMock:
     """Provide a mock async database session."""
     return AsyncMock()
+
+
+@pytest.fixture(autouse=True)
+def write_count() -> Iterator[AsyncMock]:
+    """The count writes go through ``_write_active_tag_count`` (Feature 121); its SQL
+    is tested against a real database, so these tests patch it out."""
+    with patch(
+        "chronovista.services.tag_backfill._write_active_tag_count",
+        new_callable=AsyncMock,
+        return_value=set(),
+    ) as mock:
+        yield mock
 
 
 class TestRunIncrementalBackfill:
@@ -406,7 +419,10 @@ class TestRunIncrementalBackfill:
 
     @pytest.mark.asyncio
     async def test_alias_count_updated_after_inserts(
-        self, service: TagBackfillService, mock_session: AsyncMock
+        self,
+        service: TagBackfillService,
+        mock_session: AsyncMock,
+        write_count: AsyncMock,
     ) -> None:
         """alias_count is updated after inserts (FR-006a)."""
         unresolved = [("some tag", 5)]
@@ -437,7 +453,7 @@ class TestRunIncrementalBackfill:
                 "_update_video_counts",
                 new_callable=AsyncMock,
                 return_value=1,
-            ),
+            ) as update_video_counts,
         ):
             mock_repo = mock_repo_cls.return_value
             mock_repo.get_unresolved_tags_with_counts = AsyncMock(
@@ -451,10 +467,10 @@ class TestRunIncrementalBackfill:
 
             await service.run_incremental_backfill(mock_session)
 
-        # session.execute should have been called for the alias_count update
-        # followed by session.commit()
-        mock_session.execute.assert_called()
-        mock_session.commit.assert_called()
+        # The alias count is written by the shared builder, and the video-count step
+        # (whose commit covers both) runs
+        write_count.assert_awaited_once_with(mock_session, "alias_count")
+        update_video_counts.assert_awaited_once_with(mock_session)
 
     @pytest.mark.asyncio
     async def test_batch_processing_with_configurable_batch_size(

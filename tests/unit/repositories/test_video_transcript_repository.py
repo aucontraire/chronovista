@@ -1981,9 +1981,9 @@ class TestSegmentCreationInCreateOrUpdate:
             "snippets": [],
             "source": "youtube_transcript_api",
         }
-        # Feature 116 (T012): the empty path still deletes the existing segments,
-        # so it must invalidate proximity; spy on it so the session's execute()
-        # count below still reflects only the delete.
+        # The empty path still deletes the existing segments. Its caller,
+        # create_or_update, marks the scope and locks and recounts the affected
+        # entities around it (Feature 121), so this method touches neither.
         mark_dirty = AsyncMock()
         repository._proximity_repo = MagicMock(invalidate_proximity_scopes=mark_dirty)
 
@@ -2000,13 +2000,7 @@ class TestSegmentCreationInCreateOrUpdate:
         # Should still call execute to delete any existing segments
         mock_session.execute.assert_called_once()
 
-        # The delete changes this scope's segments, so it is marked stale
-        mark_dirty.assert_awaited_once_with(
-            mock_session,
-            video_id="dQw4w9WgXcQ",
-            language_code="en",
-            reason="transcript_download",
-        )
+        mark_dirty.assert_not_awaited()
 
         # Should not add any segments
         mock_session.add.assert_not_called()

@@ -8,6 +8,7 @@ quality indicators, and specialized queries for transcript management.
 from __future__ import annotations
 
 import logging
+import uuid
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
@@ -28,6 +29,7 @@ from ..models.video_transcript import (
 from ..models.youtube_types import VideoId
 from ..utils.text import normalize_segment_text
 from .base import BaseSQLAlchemyRepository
+from .entity_mention_repository import EntityMentionRepository
 from .entity_pair_proximity_repository import EntityPairProximityRepository
 
 logger = logging.getLogger(__name__)
@@ -50,6 +52,9 @@ class VideoTranscriptRepository(
         # the heaviest mover of transcript mentions, so its (video, language) scope is
         # marked stale for a proximity recompute.
         self._proximity_repo = EntityPairProximityRepository()
+        # Feature 121: the rewrite cascades its mentions away, so their entities are
+        # recounted (register C3).
+        self._mention_repo = EntityMentionRepository()
 
     async def get(
         self, session: AsyncSession, id: tuple[str, str]
@@ -847,6 +852,32 @@ class VideoTranscriptRepository(
                 video_id,
             )
 
+        # An existing transcript was found ignoring case (register T2), so its segments
+        # are rewritten under its stored code, which the segments' foreign key holds.
+        segment_language = existing.language_code if existing else language_code
+        # The same test as _create_segments_from_raw_data's guard: it rewrites the
+        # segments exactly when this is true, so the two must change together.
+        rewrites_segments = raw_transcript_data is not None and isinstance(
+            raw_transcript_data.get("snippets", []), list
+        )
+        affected: list[uuid.UUID] = []
+        if rewrites_segments:
+            # Feature 116 (T012): the segments are deleted and/or recreated, so mark
+            # the scope stale for a proximity recompute. Feature 121: the delete
+            # cascades every mention on them away, so collect their entities while
+            # the segments exist, and lock them; both before the transcript row is
+            # written, in the global lock order (scopes, entities, transcripts).
+            await self._proximity_repo.invalidate_proximity_scopes(
+                session,
+                video_id=video_id,
+                language_code=segment_language,
+                reason="transcript_download",
+            )
+            affected = await self._mention_repo.entity_ids_with_mentions_on_transcript(
+                session, video_id, segment_language
+            )
+            await self._mention_repo.lock_entities(session, affected)
+
         if existing:
             # Update existing transcript
             logger.info(
@@ -878,16 +909,13 @@ class VideoTranscriptRepository(
             await session.flush()
             await session.refresh(db_obj)
 
-        # Create segments from raw_transcript_data if provided. An existing transcript
-        # was found ignoring case (register T2), so its segments are rewritten under
-        # its stored code, which the segments' foreign key holds.
         if raw_transcript_data is not None:
             await self._create_segments_from_raw_data(
-                session,
-                video_id,
-                existing.language_code if existing else language_code,
-                raw_transcript_data,
+                session, video_id, segment_language, raw_transcript_data
             )
+        if rewrites_segments:
+            await self._mention_repo.update_entity_counters(session, affected)
+            await self._mention_repo.update_alias_counters(session, affected)
 
         return db_obj
 
@@ -928,7 +956,8 @@ class VideoTranscriptRepository(
         """
         snippets = raw_data.get("snippets", [])
 
-        # Skip if snippets is not a list or is empty
+        # Skip if snippets is not a list (create_or_update's rewrites_segments mirrors
+        # this) or is empty
         if not isinstance(snippets, list):
             logger.warning(
                 "Skipping segment creation for %s/%s: snippets is not a list",
@@ -937,33 +966,8 @@ class VideoTranscriptRepository(
             )
             return 0
 
-        # Feature 116 (T012): every path past here deletes and/or recreates this
-        # (video, language)'s segments, so mark the scope stale for a proximity
-        # recompute (dedupes against any other marker for the same scope).
-        await self._proximity_repo.invalidate_proximity_scopes(
-            session,
-            video_id=video_id,
-            language_code=language_code,
-            reason="transcript_download",
-        )
-
-        if not snippets:
-            logger.debug(
-                "No snippets to process for %s/%s",
-                video_id,
-                language_code,
-            )
-            # Delete any existing segments (idempotent)
-            await session.execute(
-                delete(TranscriptSegmentDB).where(
-                    and_(
-                        TranscriptSegmentDB.video_id == video_id,
-                        TranscriptSegmentDB.language_code == language_code,
-                    )
-                )
-            )
-            return 0
-
+        # The caller (create_or_update) has marked the scope stale and collected the
+        # entities whose mentions this delete cascades away; it recounts them after.
         # Delete existing segments for idempotent operation
         delete_result = await session.execute(
             delete(TranscriptSegmentDB).where(
@@ -981,6 +985,9 @@ class VideoTranscriptRepository(
                 video_id,
                 language_code,
             )
+        if not snippets:
+            logger.debug("No snippets to process for %s/%s", video_id, language_code)
+            return 0
 
         # Create segments from snippets
         segment_count = 0

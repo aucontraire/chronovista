@@ -41,14 +41,22 @@ removes a redundant row). The recorded link is preferred, so a delete targets ex
 alias's mentions even after a rename; the fold is the fallback for rows created before the
 link was recorded (a one-time `backfill-alias-links` populates those where unambiguous).
 
+A name the speaker stumbled over (*"Bel uh Quorne"*, Feature 122) carries the alias it was
+spoken as, like a fluent match, but its text has the interruption in it. So the recorded link
+is the only way a delete finds it, and it counts by its record rather than its text. A stumble
+over the **canonical name** is linked to the canonical self-alias; deleting that alias leaves it
+in place, because the canonical name still produces it. The CLI's `entities remove-alias`, which
+keeps an alias's mentions rather than deleting them, turns its stumbles back into plain rows,
+so they stop counting the way its fluent mentions do.
+
 ## Why deletion is reversible
 
 Because a delete destroys machine-detected mentions, a wrong click was previously only
 recoverable by re-adding the alias and re-scanning — which cannot reconstruct the exact prior
 state. So a deletion is now recorded as one `alias_delete` operation whose rollback payload
-captures the removed alias and the removed mention rows. Undo re-creates both and recomputes
-the entity's counters, reusing the same operation-log + undo machinery as entity edits and
-re-grounding.
+captures the removed alias and the removed mention rows, including each stumble's kinds. Undo
+re-creates both and recomputes the entity's and the alias's counters, reusing the same
+operation-log + undo machinery as entity edits and re-grounding.
 
 The undo is deliberately conservative:
 

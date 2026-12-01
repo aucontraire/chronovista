@@ -617,12 +617,15 @@ Entity mention records linking named entities to transcript segments.
 | `alias_id` | UUID | yes |  | FK → `entity_aliases.id` |
 | `mention_source` | VARCHAR(20) | no | `transcript` |  |
 | `mention_context` | TEXT | yes |  |  |
+| `gap_kinds` | VARCHAR(12)[] | yes |  |  |
 | `created_at` | TIMESTAMP WITH TIME ZONE | no | `now()` |  |
 
 **Constraints:**
 
 - CHECK `chk_entity_mention_confidence_range`: `confidence >= 0.0 AND confidence <= 1.0`
 - CHECK `chk_entity_mention_detection_method_valid`: `detection_method IN ('rule_match', 'spacy_ner', 'llm_extraction', 'manual', 'user_correction', 'asr_match')`
+- CHECK `chk_entity_mention_gap_kinds_scan_only`: `gap_kinds IS NULL OR detection_method IN ('rule_match', 'asr_match')`
+- CHECK `chk_entity_mention_gap_kinds_valid`: `gap_kinds IS NULL OR (cardinality(gap_kinds) >= 1 AND gap_kinds <@ ARRAY['repeat', 'filler', 'false_start']::varchar[])`
 - CHECK `chk_entity_mention_source_valid`: `mention_source IN ('transcript', 'title', 'description', 'manual')`
 
 **Indexes:**

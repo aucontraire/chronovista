@@ -21,6 +21,7 @@ from chronovista.models.entity_operation_log import (
     EntityOperationLog,
     EntityOperationLogCreate,
     EntityOperationLogUpdate,
+    MentionSnapshot,
 )
 
 
@@ -119,3 +120,34 @@ class TestEntityOperationLogModels:
         assert full.rolled_back is False
         assert full.rollback_data.before.canonical_name == "Openai"
         assert full.rollback_data.changed_fields == ["canonical_name"]
+
+
+class TestMentionSnapshotStumbles:
+    """Feature 122: an alias-delete snapshot carries a stumble's kinds; one written
+    before the feature restores as the fluent row it was."""
+
+    _ROW = {
+        "id": "01900000-0000-7000-8000-000000000001",
+        "entity_id": "01900000-0000-7000-8000-000000000002",
+        "segment_id": 7,
+        "video_id": "vid00000001",
+        "language_code": "en",
+        "mention_text": "Quade uh Marlowe",
+        "detection_method": "rule_match",
+        "match_start": 3,
+        "match_end": 19,
+    }
+
+    def test_a_snapshot_written_before_the_feature_has_no_kinds(self) -> None:
+        assert MentionSnapshot.model_validate(self._ROW).gap_kinds is None
+
+    def test_a_snapshot_keeps_its_kinds_through_json(self) -> None:
+        from chronovista.models.enums import GapKind
+
+        snapshot = MentionSnapshot.model_validate(
+            {**self._ROW, "gap_kinds": ["filler"]}
+        )
+        dumped = snapshot.model_dump(mode="json")
+
+        assert dumped["gap_kinds"] == ["filler"]
+        assert MentionSnapshot.model_validate(dumped).gap_kinds == [GapKind.FILLER]

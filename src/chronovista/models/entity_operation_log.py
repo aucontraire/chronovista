@@ -13,6 +13,8 @@ from datetime import datetime
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from .enums import GapKind
+
 ALLOWED_ENTITY_OPERATION_TYPES = {
     "update",
     "reground",
@@ -152,6 +154,13 @@ class MentionSnapshot(BaseModel):
     mention_context: str | None = Field(default=None, description="Context snippet")
     alias_id: uuid.UUID | None = Field(
         default=None, description="The alias this mention was attributed to"
+    )
+    gap_kinds: list[GapKind] | None = Field(
+        default=None,
+        description=(
+            "How a stumbled name was spoken (Feature 122); absent in logs written "
+            "before it, which restore as fluent mentions, as they were"
+        ),
     )
 
     model_config = ConfigDict(

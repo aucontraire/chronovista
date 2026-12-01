@@ -1,6 +1,6 @@
 # System invariants
 
-*Created 2026-11-25 · Last updated 2026-11-30*
+*Created 2026-11-25 · Last updated 2026-12-01*
 
 This page lists what must stay true in chronovista, whatever a feature changes. Each entry says what the rule is, why
 we know it matters, what enforces it, and how to check it on the data.
@@ -55,7 +55,9 @@ joined by one space.
 - **Status:** Enforced in code: `tests/unit/architecture/test_mention_single_source_fitness.py` and
   `tests/integration/services/test_mention_correction_integrity.py`.
 - **Check:** `M1-mention-reads`. It covers the mention repair's candidate transcripts only: segments with a correction,
-  overlapping mentions of one entity, and corrected middles of names split across segments.
+  overlapping mentions of one entity, corrected middles of names split across segments, and (Feature 122) segments
+  holding a scan-found mention that does not count. That last class includes rows kept deliberately, such as an
+  alias's mentions after `remove-alias`, so they are examined on every run.
 - **Receipt:** #426. On 2026-11-24, 428 production mentions were off their words, because corrections never moved
   existing offsets.
 
@@ -106,11 +108,15 @@ text otherwise. An empty or blank correction is still the correction.
 - A manual mention has no segment, position or end segment.
 - An alias link appears only on a rule-matched mention.
 - A mention's video and language are those of its start and end segments.
+- A stumble record (`gap_kinds`, Feature 122) appears only on a scan-found mention (`rule_match` or `asr_match`), is
+  non-empty, holds only known kinds, and is sorted and distinct.
 
 The rules come from the mention model's validator, which runs only when a mention is created through it. Raw updates
 and bulk inserts bypass it, and the database has no matching constraints.
 
-- **Status:** Partly enforced. The validator covers the create path; the audit covers the data.
+- **Status:** Partly enforced. The validator covers the create path; the audit covers the data. The stumble record's
+  method, emptiness and known kinds are also database constraints (`chk_entity_mention_gap_kinds_*`); its order is
+  checked by the model and the audit only.
 - **Check:** `M9-mention-shape`.
 - **Observation:** 1,172 historical manual mentions carry a confidence value, which the model now forbids (measured
   2026-11-27). Nothing reads it, so it is not checked.
@@ -206,10 +212,16 @@ stored-counter rule decides `mention_count` and `video_count`. They differ only 
 A mention that counts as an association on one page counts on all of them.
 
 - **Home:** `_mention_qualifies_as_association` for associations, and `_mention_counts_toward_totals` for the stored
-  counters. The latter's docstring explains why manual mentions differ.
+  counters. The latter's docstring explains why manual mentions differ. Both take a stumble through one shared gate,
+  `_gap_ok`: it counts when its kinds are all admitted. Which kinds are admitted is read only through
+  `gap_kinds_admitted` and `admitted_gap_kind_values` in `models/enums.py`, also by the scan's own counting decision
+  (`TextMatch.counts`) and the matcher (Feature 122).
 - **Status:** Enforced: `tests/unit/architecture/test_asr_provenance_contract.py`,
   `tests/integration/api/test_videos_entity_filter_seam.py`, and
-  `test_mention_single_source_fitness.py::test_what_counts_has_one_home`.
+  `test_mention_single_source_fitness.py` (`test_what_counts_has_one_home`, `test_admission_is_decided_in_one_place`,
+  `test_both_counting_rules_take_a_stumble_by_the_same_gate`). `tests/integration/services/test_gap_mentions.py`
+  checks that an admitted stumble shows on every surface and a revoked one on none, and that the scan's counting
+  decision equals the database rule.
 - **Check:** none on data; C3 checks the stored counters.
 - **Receipt:** #262. Surfaces disagreed about whether an entity was in a video.
 
@@ -219,13 +231,22 @@ When overlapping mentions of one entity are reduced to one (deduplication, repai
 of them did. Per entity and video, counted occurrences drop only when a row is proven stale or is a duplicate of another
 counted row.
 
-- **Status:** Partly enforced.
+- **Status:** Enforced for an entity's own name inside its own stumble; one deliberate exception (Feature 122).
   - **The repair and the correction rebase** rank a counted row first. That is guarded by
     `tests/unit/repositories/test_mention_span.py`, and by the `TestWhatCountsIsKept` and `TestAuditMentions` classes in
     `tests/integration/services/test_mention_repair.py`.
-  - **`scan --full` still violates it** until disfluency-gap matches count (#405).
-- **Root cause:** two shipped rules conflict. Longest-match-wins keeps a disfluency-gap span over the clean name inside
-  it, and the counting rules do not count gap spans. What the field does about disfluent mentions, and the intended fix:
+  - **`scan --full`, the cross-segment pass and the title scan** keep every counted occurrence of an entity's own
+    name: `test_full_scan_keeps_every_counted_occurrence` and
+    `test_a_full_scan_over_other_writers_rows_keeps_what_counted` in `tests/integration/services/test_gap_mentions.py`
+    check it with the audit and, per occurrence, with `mention_count`. A stumble counts when its kinds are admitted;
+    one that is not admitted is not written, so the clean name inside it is found and counts.
+  - **The deliberate exception:** a stumble, written or not, still hides another entity's name inside it, as before
+    (arbitration between entities is unchanged). A later `scan --full` that brings that stumble into arbitration can
+    therefore take a counted mention from the other entity.
+  - **Not covered:** `--sources description` (one row per distinct text), and the audit's own measure is per
+    (entity, segment).
+- **Before Feature 122:** two shipped rules conflicted. Longest-match-wins kept a disfluency-gap span over the clean
+  name inside it, and the counting rules did not count gap spans (#405). How the field treats disfluent mentions:
   [Disfluency-tolerant matching](entity-name-matching.md#what-the-field-does-and-where-we-stand).
 - **Check:** `chronovista entities audit-mentions --save <file>` before the change and `--compare <file>` after it. It
   measures what a known-good snapshot lost, which is the opposite of a violation check.
@@ -318,7 +339,9 @@ same transaction. Every correction path takes locks in this order, so a writer t
 The evidence panel and the proximity computation use the same mentions.
 
 - **Home:** `positioned_transcript_mention_qualifies` (three call sites).
-- **Status:** Enforced: `test_proximity_single_source_fitness.py`.
+- **Status:** Enforced: `test_proximity_single_source_fitness.py`. The rule includes admitted stumbles (Feature 122),
+  so the proximity rule version derives from the admitted kinds (`122.0+<kinds>`): a release that changes them marks
+  every scope stale.
 - **Check:** none on data; that guard.
 - **Receipt:** Feature 117.
 

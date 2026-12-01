@@ -627,6 +627,8 @@ class TestMentionChecks:
             "video",
             "language",
             "end_segment_language",
+            "gap_kinds_unsorted",
+            "gap_kinds_repeated",
         ],
     )
     async def test_m9_mention_shape(self, db_session: AsyncSession, arm: str) -> None:
@@ -675,6 +677,19 @@ class TestMentionChecks:
             fields.update(detection_method="asr_match", alias_id=alias_id)
             with pytest.raises(ValidationError):
                 EntityMentionCreate.model_validate(fields)
+        elif arm in ("gap_kinds_unsorted", "gap_kinds_repeated"):
+            # Feature 122: the database constraints allow these; only the model and
+            # the audit see them.
+            fields.update(
+                mention_text="Zeta Zeta Quux",
+                gap_kinds=(
+                    ["repeat", "filler"]
+                    if arm == "gap_kinds_unsorted"
+                    else ["filler", "filler"]
+                ),
+            )
+            with pytest.raises(ValidationError):
+                EntityMentionCreate.model_validate(fields)
         elif arm == "video":
             fields.update(video_id=other_video)
         else:
@@ -696,6 +711,29 @@ class TestMentionChecks:
         after = await _keys(db_session, "M9-mention-shape")
 
         assert after - before == {str(bad.id)}
+
+    async def test_m9_accepts_a_valid_stumble_record(
+        self, db_session: AsyncSession
+    ) -> None:
+        """No false positive: kinds sorted as the writer sorts them pass the check,
+        which compares them with the database's own ordering (Feature 122)."""
+        before = await _keys(db_session, "M9-mention-shape")
+        world = await seed_world(db_session, a_mentioned=False, languages=("en",))
+        db_session.add(
+            EntityMentionDB(
+                entity_id=world.a,
+                video_id=world.video_id,
+                language_code="en",
+                segment_id=world.seg_a["en"],
+                mention_text="Zeta uh Ze Zeta Quux",
+                detection_method="rule_match",
+                mention_source="transcript",
+                gap_kinds=sorted(["repeat", "filler", "false_start"]),
+            )
+        )
+        await db_session.flush()
+
+        assert await _keys(db_session, "M9-mention-shape") == before
 
     async def test_m1_m2_come_from_the_repair_plan(
         self, db_session: AsyncSession

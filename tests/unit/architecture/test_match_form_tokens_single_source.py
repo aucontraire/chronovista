@@ -91,6 +91,9 @@ _SANCTIONED_TOKEN_RE_SCOPES = frozenset(
         "gap_form_seqs",  # ordered sequences from folded forms
         "_collect_gap_matches",  # TEXT side: tokenises segment text
         "_scan_cross_segment",  # TEXT side: present_tokens from transcript text
+        # TEXT side (Feature 122): tokenises one matched span to re-derive its gap
+        # against gap_form_seqs, the same way _collect_gap_matches found it.
+        "_match_provenance",
     }
 )
 

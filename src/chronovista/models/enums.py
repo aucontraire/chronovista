@@ -7,6 +7,7 @@ type safety and validation.
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from enum import Enum
 
 
@@ -579,6 +580,55 @@ ALIAS_LINKABLE_DETECTION_METHODS: frozenset[DetectionMethod] = frozenset(
 NAME_EXEMPT_DETECTION_METHODS: frozenset[DetectionMethod] = frozenset(
     {DetectionMethod.MANUAL, DetectionMethod.ASR_MATCH}
 )
+
+
+class GapKind(str, Enum):
+    """How a speaker stumbled inside a name the disfluency-gap matcher found (Feature 122).
+
+    A stumbled mention records two independent facts. ``detection_method`` says which
+    form matched (one of the entity's names, or a registered ASR-error form); its
+    ``gap_kinds`` say how it was spoken. A fluent mention has no kinds.
+
+    The matcher allows one interruption between each pair of adjacent name words and
+    classifies it by the first test that admits it, in this order:
+
+    1. ``FILLER``: a listed filler word or phrase for the transcript's language.
+    2. ``FALSE_START``: a prefix (two or more characters) of the next name word.
+    3. ``REPEAT``: a repeat of the previous name word.
+
+    A name of three or more words can carry gaps of different kinds, and its mention
+    records every kind it used.
+
+    A kind counts only when it is in ``ADMITTED_GAP_KINDS``, applied at detection and at
+    counting alike. Detection does not emit a stumble with a non-admitted kind, so the
+    clean name inside it is found instead (C2); the counting rules do not count a stored
+    one. The set is decided by a precision review and changes only with a release.
+    Revoking a kind is a release, then ``entities repair-mentions`` (transcripts: it
+    moves each row of that kind back to its clean name), then a title and description
+    ``scan --full``. Admitting one later is a release, then a ``scan --full`` before any
+    incremental scan, which would otherwise record the stumble beside the clean name
+    already stored.
+    """
+
+    REPEAT = "repeat"
+    FILLER = "filler"
+    FALSE_START = "false_start"
+
+
+# Read only through the two functions below, so tests can set it and a guard can
+# count every place that decides admission.
+ADMITTED_GAP_KINDS: frozenset[GapKind] = frozenset()
+
+
+def gap_kinds_admitted(kinds: Iterable[GapKind | str]) -> bool:
+    """Whether every stumble kind in ``kinds`` is admitted (see :class:`GapKind`)."""
+    admitted = {kind.value for kind in ADMITTED_GAP_KINDS}
+    return all(GapKind(kind).value in admitted for kind in kinds)
+
+
+def admitted_gap_kind_values() -> list[str]:
+    """The admitted stumble kinds as stored values, for the SQL counting rules."""
+    return sorted(kind.value for kind in ADMITTED_GAP_KINDS)
 
 
 class MentionSource(str, Enum):

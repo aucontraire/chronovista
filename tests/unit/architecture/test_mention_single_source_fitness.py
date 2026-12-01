@@ -30,6 +30,8 @@ import ast
 import re
 from pathlib import Path
 
+import pytest
+
 import chronovista
 
 _SRC = Path(chronovista.__file__).parent
@@ -76,10 +78,12 @@ def test_only_the_predicate_compares_a_slice_to_mention_text() -> None:
 
 
 # Corrections locating a name: the batch writer's widening helper, the rebase's
-# single-segment and split-name re-pointing, and the repair's relocation.
+# single-segment and split-name re-pointing, and the repair's relocation. The repair's
+# stumbled-row step (Feature 122) adds two: finding each row again with every kind
+# admitted, and finding the clean name inside a stumble as the scan would.
 _EXPECTED_DETECTION_CALLS = {
     "services/batch_correction_service.py": 1,
-    "services/mention_repair_service.py": 1,
+    "services/mention_repair_service.py": 3,
     "services/transcript_correction_service.py": 2,
 }
 
@@ -224,3 +228,192 @@ def test_the_alias_arms_read_only_live_tags_aliases() -> None:
         if reason == _USES_PREDICATE and "alias_on_live_tag()" not in found.get(key, "")
     ]
     assert missing == [], f"alias arms without alias_on_live_tag(): {missing}"
+
+
+def _innermost_functions_containing(path: Path, needle: str) -> list[str]:
+    """The innermost function around each occurrence of ``needle`` in ``path``."""
+    source = path.read_text(encoding="utf-8")
+    functions = [
+        node
+        for node in ast.walk(ast.parse(source))
+        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef)
+    ]
+    lines = source.splitlines()
+    found: list[str] = []
+    for number, line in enumerate(lines, start=1):
+        for _ in range(line.count(needle)):
+            around = [
+                f for f in functions if f.lineno <= number <= (f.end_lineno or f.lineno)
+            ]
+            found.append(
+                min(around, key=lambda f: (f.end_lineno or 0) - f.lineno).name
+                if around
+                else "<module>"
+            )
+    return sorted(found)
+
+
+def test_a_matchs_provenance_has_one_home() -> None:
+    """Which form matched, its alias and how it was spoken are decided in one place.
+
+    Feature 122 (research R4): the four scan writers (``detect_in_text``, the
+    cross-segment pass, the title/description scan, the batch scan) each copied the
+    fold-key rule, so a stumble's provenance was wrong in all four. They now call
+    ``_match_provenance``; the per-form table it reads (``gap_form_seqs``) is the only
+    other place that maps a form to its alias.
+
+    Mutation: inline ``fold_key in pat.asr_folds`` back into one writer, or add a fifth
+    caller, and this test goes red.
+    """
+    scan = _SRC / "services" / "entity_mention_scan_service.py"
+    assert _count("_match_provenance(", exclude="def _match_provenance(") == {
+        "services/entity_mention_scan_service.py": 4
+    }
+    assert _innermost_functions_containing(scan, "_match_provenance(") == [
+        "_match_provenance",
+        "_match_text_for_video",
+        "_scan_batch",
+        "_scan_cross_segment",
+        "detect_in_text",
+    ]
+    assert _count("in pattern.asr_folds") == {
+        "services/entity_mention_scan_service.py": 1
+    }
+    assert _innermost_functions_containing(scan, "in pattern.asr_folds") == [
+        "_match_provenance"
+    ]
+    assert _count("in pat.asr_folds") == {}
+    assert _innermost_functions_containing(scan, "alias_id_by_fold.get(") == [
+        "_match_provenance",
+        "gap_form_seqs",
+    ]
+    assert _count("alias_id_by_fold.get(") == {
+        "services/entity_mention_scan_service.py": 2
+    }
+    # Each writer stores how the name was spoken; dropping it records a stumble as
+    # fluent, the defect this feature fixes.
+    assert _count("gap_kinds=provenance.gap_kinds") == {
+        "services/entity_mention_scan_service.py": 4
+    }
+
+
+def _innermost_functions_using(name: str) -> list[tuple[str, str]]:
+    """``(file, innermost function)`` of every read of ``name`` in code (not text).
+
+    A read is a loaded ``Name`` or an ``Attribute`` with that name; docstrings and
+    comments do not count. ``docs/`` is skipped, as :func:`_count` does.
+    """
+    found: list[tuple[str, str]] = []
+    for path in sorted(_SRC.rglob("*.py")):
+        if "docs" in path.relative_to(_SRC).parts:
+            continue
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        functions = [
+            node
+            for node in ast.walk(tree)
+            if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef)
+        ]
+        for node in ast.walk(tree):
+            is_read = (
+                isinstance(node, ast.Name)
+                and node.id == name
+                and isinstance(node.ctx, ast.Load)
+            ) or (isinstance(node, ast.Attribute) and node.attr == name)
+            if not is_read:
+                continue
+            around = [
+                f
+                for f in functions
+                if f.lineno <= node.lineno <= (f.end_lineno or f.lineno)
+            ]
+            innermost = (
+                min(around, key=lambda f: (f.end_lineno or 0) - f.lineno).name
+                if around
+                else "<module>"
+            )
+            found.append((path.relative_to(_SRC).as_posix(), innermost))
+    return sorted(found)
+
+
+def test_admission_is_decided_in_one_place() -> None:
+    """Which stumble kinds count is read through two named functions (Feature 122).
+
+    ``ADMITTED_GAP_KINDS`` must apply at detection AND at counting alike: applied at
+    counting alone, a revoked repeat would keep displacing the clean name inside it
+    (C2). Reading it only through ``gap_kinds_admitted`` (Python) and
+    ``admitted_gap_kind_values`` (the SQL bind) lets this test list every decision:
+
+    - ``_collect_gap_matches``: the matcher emits only admitted stumbles;
+    - ``detect_in_text``: ``TextMatch.counts``, the scan's counting decision;
+    - ``MentionRepairService._plan_stumbles``: the repair relabels or moves a row;
+    - ``_gap_ok``: both SQL counting rules;
+    - ``proximity_service`` (module level): the measurement-rule version, so changing
+      the admitted kinds marks every proximity scope stale.
+
+    Mutation: read the constant anywhere else, or decide admission in a new place,
+    and this test goes red.
+    """
+    assert _innermost_functions_using("ADMITTED_GAP_KINDS") == [
+        ("models/enums.py", "admitted_gap_kind_values"),
+        ("models/enums.py", "gap_kinds_admitted"),
+    ]
+    assert [
+        caller
+        for caller in _innermost_functions_using("gap_kinds_admitted")
+        if caller[0] != "models/enums.py"
+    ] == [
+        ("services/entity_mention_scan_service.py", "_collect_gap_matches"),
+        ("services/entity_mention_scan_service.py", "detect_in_text"),
+        ("services/mention_repair_service.py", "_plan_stumbles"),
+    ]
+    assert _innermost_functions_using("admitted_gap_kind_values") == [
+        ("repositories/entity_mention_repository.py", "_gap_ok"),
+        ("services/proximity_service.py", "<module>"),
+    ]
+
+
+def test_both_counting_rules_take_a_stumble_by_the_same_gate() -> None:
+    """The association rule and the stored-counter rule share the stumble arm (C1).
+
+    Structural only: it pins that both rules call the shared gate and carry the arm.
+    Whether they combine them correctly is behaviour, held by
+    ``tests/integration/services/test_gap_mentions.py::TestEverySurfaceCounts``.
+
+    Mutation: delete ``_gap_ok(mention)`` or ``mention.gap_kinds.is_not(None)`` from
+    either rule and this test goes red.
+    """
+    repo = _SRC / "repositories" / "entity_mention_repository.py"
+    assert _innermost_functions_containing(repo, "_gap_ok(mention)") == [
+        "_mention_counts_toward_totals",
+        "_mention_qualifies_as_association",
+    ]
+    assert _innermost_functions_containing(repo, "mention.gap_kinds.is_not(None)") == [
+        "_mention_counts_toward_totals",
+        "_mention_qualifies_as_association",
+    ]
+
+
+def test_the_proximity_rule_version_carries_the_admitted_kinds(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Changing which stumble kinds count changes what is evidence, so it must change
+    the version every stored proximity scope was computed under (register P2)."""
+    import importlib
+
+    from chronovista.models import enums
+    from chronovista.models.enums import GapKind
+    from chronovista.services import proximity_service
+
+    try:
+        monkeypatch.setattr(enums, "ADMITTED_GAP_KINDS", frozenset())
+        assert importlib.reload(proximity_service).MEASUREMENT_RULE_VERSION == "122.0"
+        monkeypatch.setattr(
+            enums, "ADMITTED_GAP_KINDS", frozenset({GapKind.REPEAT, GapKind.FILLER})
+        )
+        assert (
+            importlib.reload(proximity_service).MEASUREMENT_RULE_VERSION
+            == "122.0+filler,repeat"
+        )
+    finally:
+        monkeypatch.undo()
+        importlib.reload(proximity_service)

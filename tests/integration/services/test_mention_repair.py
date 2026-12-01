@@ -13,6 +13,7 @@ from __future__ import annotations
 import re
 import uuid
 from pathlib import Path
+from unittest.mock import AsyncMock
 
 import pytest
 from sqlalchemy import delete, select
@@ -21,19 +22,27 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from chronovista.db.models import EntityAlias as EntityAliasDB
 from chronovista.db.models import EntityMention as EntityMentionDB
 from chronovista.db.models import NamedEntity as NamedEntityDB
+from chronovista.models.enums import GapKind
 from chronovista.repositories.entity_mention_repository import (
     EntityMentionRepository,
     MentionRelabel,
 )
+from chronovista.services import mention_repair_service
 from chronovista.services.mention_audit_service import compare, take_snapshot
 from chronovista.services.mention_repair_service import MentionRepairService
 from tests.factories.mention_world import (
+    A_FILLER,
+    A_FIRST,
+    A_LAST,
     A_NAME,
+    A_REPEAT,
     B_NAME,
     GARBLE,
     SURNAME,
     World,
     add_alias,
+    add_asr_form,
+    admit,
     apply_text,
     assert_mentions_ok,
     correct,
@@ -41,9 +50,11 @@ from tests.factories.mention_world import (
     is_current,
     make_entity,
     mark_corrected,
+    mentions,
     new_video_id,
     place,
     positioned,
+    refetch_mention,
     scan,
     scope_state,
     seed_segments,
@@ -52,6 +63,7 @@ from tests.factories.mention_world import (
     set_text,
     settle,
     snapshot,
+    stored_mention_count,
 )
 from tests.factories.proximity_seed import (
     seed_mention,
@@ -285,6 +297,7 @@ class TestRelabel:
                     mention_text=A_NAME,
                     detection_method="rule_match",
                     alias_id=alias_id,
+                    gap_kinds=None,
                 )
             ],
         )
@@ -347,15 +360,6 @@ class TestWhatCountsIsKept:
 
     _TEXT = f"we saw {A_NAME.split(' ')[0]} {A_NAME} here"
 
-    async def _counted(self, session: AsyncSession, entity_id: uuid.UUID) -> int | None:
-        return (
-            await session.execute(
-                select(NamedEntityDB.mention_count)
-                .where(NamedEntityDB.id == entity_id)
-                .execution_options(populate_existing=True)
-            )
-        ).scalar_one()
-
     async def test_a_counted_name_is_kept_over_a_longer_gap_span(
         self, db_session: AsyncSession
     ) -> None:
@@ -390,7 +394,7 @@ class TestWhatCountsIsKept:
             ("rule_match", A_NAME, clean_at, clean_at + len(A_NAME))
         ]
         assert report.duplicates_removed == 1
-        assert await self._counted(db_session, a) == 1
+        assert await stored_mention_count(db_session, a) == 1
         assert compare(before, await take_snapshot(db_session)).holds
 
     async def test_a_stale_counted_row_moves_past_a_gap_span_onto_the_name(
@@ -430,7 +434,7 @@ class TestWhatCountsIsKept:
             ("user_correction", A_NAME, clean_at, clean_at + len(A_NAME))
         ]
         assert (report.stale_moved, report.duplicates_removed) == (1, 1)
-        assert await self._counted(db_session, a) == 1
+        assert await stored_mention_count(db_session, a) == 1
 
 
 class TestAuditMentions:
@@ -1240,14 +1244,7 @@ class TestRunningIt:
             db_session, video_ids=[video], dry_run=False
         )
 
-        count = (
-            await db_session.execute(
-                select(NamedEntityDB.mention_count)
-                .where(NamedEntityDB.id == a)
-                .execution_options(populate_existing=True)
-            )
-        ).scalar_one()
-        assert count == 1
+        assert await stored_mention_count(db_session, a) == 1
         assert not is_current(await scope_state(db_session, video))
 
     async def _seed_every_kind_of_repair(self, session: AsyncSession) -> World:
@@ -1336,6 +1333,12 @@ class TestRunningIt:
             "stale_moved": 1,
             "stale_removed": 1,
             "duplicates_removed": 1,
+            "gap_relabelled": 0,
+            "gap_relabelled_by_kind": {},
+            "gap_relabelled_to_error_form": 0,
+            "gap_unadmitted_moved": 0,
+            "gap_unadmitted_removed": 0,
+            "gap_not_reproduced": 0,
             "entities_changed": 3,
             "scopes_invalidated": 1,
         }
@@ -1541,3 +1544,557 @@ class TestRepairCommand:
             + await positioned(db_session, second.video_id)
         }
         assert by_video == {first.video_id: 11, second.video_id: 7}
+
+
+# ---------------------------------------------------------------------------
+# Feature 122: stumbled rows (contracts/cli-repair-mentions.md)
+# ---------------------------------------------------------------------------
+
+
+async def _legacy_stumble(
+    session: AsyncSession, text: str, stumble: str
+) -> tuple[World, uuid.UUID]:
+    """A transcript holding ``stumble`` as the pre-Feature-122 scan stored it:
+    ``rule_match``, the words as spoken, no stumble record (so it does not count)."""
+    world = await seed_world(session, a_mentioned=False, a_segment_text=text)
+    start = text.index(stumble)
+    await place(
+        session,
+        entity_id=world.a,
+        video_id=world.video_id,
+        segment_id=world.seg_a["en"],
+        start=start,
+        mention_text=stumble,
+    )
+    [row] = await mentions(session, world.a, world.seg_a["en"])
+    return world, row.id
+
+
+class TestStumbledRows:
+    """US4 (FR-011–FR-013): each outcome of the stumbled-row step."""
+
+    async def test_an_admitted_stumble_is_relabelled_in_place(
+        self, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        admit(monkeypatch, GapKind.FILLER)
+        world, row_id = await _legacy_stumble(
+            db_session, f"so {A_FILLER} said", A_FILLER
+        )
+        before = await take_snapshot(db_session)
+
+        report = await _repair(db_session, world.video_id)
+
+        row = await refetch_mention(db_session, row_id)
+        assert row is not None
+        assert (row.mention_text, row.detection_method, row.gap_kinds) == (
+            A_FILLER,
+            "rule_match",
+            ["filler"],
+        )
+        assert (row.match_start, row.match_end) == (3, 3 + len(A_FILLER))
+        assert report["gap_relabelled"] == 1
+        assert report["gap_relabelled_by_kind"] == {"filler": 1}
+        assert await stored_mention_count(db_session, world.a) == 1
+        assert compare(before, await take_snapshot(db_session)).holds
+
+    async def test_a_stumble_over_an_error_form_becomes_an_asr_match(
+        self, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        admit(monkeypatch, GapKind.FILLER)
+        garbled = f"{A_FIRST} uh {GARBLE.split(' ')[1]}"
+        world, row_id = await _legacy_stumble(db_session, f"so {garbled} said", garbled)
+        await add_asr_form(db_session, world.a, GARBLE)
+
+        report = await _repair(db_session, world.video_id)
+
+        row = await refetch_mention(db_session, row_id)
+        assert row is not None
+        assert (row.detection_method, row.alias_id, row.gap_kinds) == (
+            "asr_match",
+            None,
+            ["filler"],
+        )
+        assert (report["gap_relabelled"], report["gap_relabelled_to_error_form"]) == (
+            1,
+            1,
+        )
+
+    async def test_a_stumble_of_a_kind_not_admitted_moves_to_the_clean_name(
+        self, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        admit(monkeypatch)
+        world, row_id = await _legacy_stumble(
+            db_session, f"so {A_REPEAT} said", A_REPEAT
+        )
+
+        report = await _repair(db_session, world.video_id)
+
+        row = await refetch_mention(db_session, row_id)
+        assert row is not None
+        assert (row.mention_text, row.gap_kinds) == (A_NAME, None)
+        assert (row.match_start, row.match_end) == (
+            3 + len(A_FIRST) + 1,
+            3 + len(A_REPEAT),
+        )
+        assert report["gap_unadmitted_moved"] == 1
+        assert await stored_mention_count(db_session, world.a) == 1
+
+    async def test_a_stumble_of_a_kind_not_admitted_with_no_clean_name_goes(
+        self, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        admit(monkeypatch)
+        world, row_id = await _legacy_stumble(
+            db_session, f"so {A_FILLER} said", A_FILLER
+        )
+        before = await take_snapshot(db_session)
+
+        report = await _repair(db_session, world.video_id)
+
+        assert await refetch_mention(db_session, row_id) is None
+        assert report["gap_unadmitted_removed"] == 1
+        assert compare(before, await take_snapshot(db_session)).holds
+
+    async def test_a_stumble_whose_clean_name_already_has_a_row_goes(
+        self, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """M2: the clean row is kept and no second row appears for one occurrence."""
+        admit(monkeypatch)
+        world, row_id = await _legacy_stumble(
+            db_session, f"so {A_REPEAT} said", A_REPEAT
+        )
+        await place(
+            db_session,
+            entity_id=world.a,
+            video_id=world.video_id,
+            segment_id=world.seg_a["en"],
+            start=3 + len(A_FIRST) + 1,
+            mention_text=A_NAME,
+        )
+
+        report = await _repair(db_session, world.video_id)
+
+        assert await refetch_mention(db_session, row_id) is None
+        assert [
+            m.mention_text
+            for m in await mentions(db_session, world.a, world.seg_a["en"])
+        ] == [A_NAME]
+        # The overlap step keeps the counted clean row first (C2) and reports it.
+        assert (report["duplicates_removed"], report["gap_unadmitted_removed"]) == (
+            1,
+            0,
+        )
+        await assert_mentions_ok(db_session, world.video_id)
+
+    async def test_a_row_not_found_again_is_left_and_reported(
+        self, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The renamed-alias case: the text reads, but no form produces it now."""
+        admit(monkeypatch, GapKind.FILLER)
+        stale_name = f"Kwip {A_LAST}"
+        world, row_id = await _legacy_stumble(
+            db_session, f"so {stale_name} said", stale_name
+        )
+
+        report = await _repair(db_session, world.video_id)
+
+        row = await refetch_mention(db_session, row_id)
+        assert row is not None and row.gap_kinds is None
+        assert report["gap_not_reproduced"] == 1
+        assert report["transcripts_examined"] == 1
+
+    async def test_a_stumble_across_two_segments_is_relabelled(
+        self, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        admit(monkeypatch, GapKind.REPEAT)
+        a, video, first, second = await seed_segments(
+            db_session, f"we saw {A_FIRST} {A_FIRST}", f"{A_LAST} replied"
+        )
+        await place(
+            db_session,
+            entity_id=a,
+            video_id=video,
+            segment_id=first,
+            start=len("we saw "),
+            mention_text=A_REPEAT,
+            end=len(A_LAST),
+            end_segment_id=second,
+        )
+
+        report = await _repair(db_session, video)
+
+        [row] = await mentions(db_session, a, first)
+        assert (row.end_segment_id, row.gap_kinds) == (second, ["repeat"])
+        assert report["gap_relabelled_by_kind"] == {"repeat": 1}
+        assert await stored_mention_count(db_session, a) == 1
+
+    async def test_a_split_stumble_whose_clean_name_is_in_one_segment_is_replaced(
+        self, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A move keeps its segments, so a row is written where the clean name is."""
+        admit(monkeypatch)
+        a, video, first, second = await seed_segments(
+            db_session, f"we saw {A_FIRST}", f"{A_NAME} replied"
+        )
+        await place(
+            db_session,
+            entity_id=a,
+            video_id=video,
+            segment_id=first,
+            start=len("we saw "),
+            mention_text=A_REPEAT,
+            end=len(A_NAME),
+            end_segment_id=second,
+        )
+
+        report = await _repair(db_session, video)
+
+        assert await mentions(db_session, a, first) == []
+        [row] = await mentions(db_session, a, second)
+        assert (row.mention_text, row.end_segment_id, row.gap_kinds) == (
+            A_NAME,
+            None,
+            None,
+        )
+        assert report["gap_unadmitted_moved"] == 1
+        assert await stored_mention_count(db_session, a) == 1
+        await assert_mentions_ok(db_session, video)
+
+    async def test_revoking_a_kind_moves_its_rows_back_and_they_count(
+        self, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """FR-014a revocation: release (the set shrinks), then the repair."""
+        admit(monkeypatch, GapKind.REPEAT)
+        world = await seed_world(
+            db_session, a_mentioned=False, a_segment_text=f"so {A_REPEAT} said"
+        )
+        await scan(db_session, world.video_id, [world.a], full=True)
+        [stumble] = await mentions(db_session, world.a, world.seg_a["en"])
+        assert stumble.gap_kinds == ["repeat"]
+
+        admit(monkeypatch)
+        await _repair(db_session, world.video_id)
+
+        row = await refetch_mention(db_session, stumble.id)
+        assert row is not None
+        assert (row.mention_text, row.gap_kinds, row.alias_id) == (
+            A_NAME,
+            None,
+            stumble.alias_id,
+        )
+        assert await stored_mention_count(db_session, world.a) == 1
+
+    async def test_a_stumble_gives_way_to_an_admitted_stumble_inside_it(
+        self, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Phase 7 review F2: what the scan finds inside counts, stumble or not."""
+        admit(monkeypatch, GapKind.REPEAT)
+        world = await seed_world(
+            db_session,
+            a_mentioned=False,
+            a_name="Al Bo Cy",
+            a_segment_text="so Al uh Bo Bo Cy said",
+        )
+        alias_id = await add_alias(db_session, world.a, "Bo Cy")
+        await place(
+            db_session,
+            entity_id=world.a,
+            video_id=world.video_id,
+            segment_id=world.seg_a["en"],
+            start=3,
+            mention_text="Al uh Bo Bo Cy",
+        )
+
+        report = await _repair(db_session, world.video_id)
+
+        [row] = await mentions(db_session, world.a, world.seg_a["en"])
+        assert (row.mention_text, row.gap_kinds, row.alias_id) == (
+            "Bo Bo Cy",
+            ["repeat"],
+            alias_id,
+        )
+        assert report["gap_unadmitted_moved"] == 1
+        assert await stored_mention_count(db_session, world.a) == 1
+
+    async def _split_stumble_over_an_inner_stumble(
+        self, session: AsyncSession
+    ) -> tuple[uuid.UUID, uuid.UUID, str, int, int]:
+        """ "Al uh" | "Bo Bo Cy said", stored as one pre-Feature-122 row. With only
+        repeats admitted the outer stumble (filler + repeat) gives way to the inner
+        "Bo Bo Cy", which lies wholly in the second segment."""
+        entity = await make_entity(session, "Al Bo Cy")
+        alias_id = await add_alias(session, entity, "Bo Cy")
+        video = new_video_id()
+        await seed_video(session, video)
+        first = await seed_segment(session, video, "en", 10.0, 0)
+        second = await seed_segment(session, video, "en", 14.0, 1)
+        await set_text(session, first, "so Al uh")
+        await set_text(session, second, "Bo Bo Cy said")
+        await place(
+            session,
+            entity_id=entity,
+            video_id=video,
+            segment_id=first,
+            start=3,
+            mention_text="Al uh Bo Bo Cy",
+            end=len("Bo Bo Cy"),
+            end_segment_id=second,
+        )
+        return entity, alias_id, video, first, second
+
+    async def test_a_split_stumble_is_replaced_by_an_inner_stumble_with_its_kinds(
+        self, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        admit(monkeypatch, GapKind.REPEAT)
+        entity, alias_id, video, first, second = (
+            await self._split_stumble_over_an_inner_stumble(db_session)
+        )
+
+        report = await _repair(db_session, video)
+
+        assert await mentions(db_session, entity, first) == []
+        [row] = await mentions(db_session, entity, second)
+        assert (row.mention_text, row.gap_kinds, row.alias_id, row.end_segment_id) == (
+            "Bo Bo Cy",
+            ["repeat"],
+            alias_id,
+            None,
+        )
+        assert report["gap_unadmitted_moved"] == 1
+        assert await stored_mention_count(db_session, entity) == 1
+        await assert_mentions_ok(db_session, video)
+
+    async def test_a_dropped_replacement_row_stops_the_run(
+        self, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A replacement the insert drops would lose its occurrence while the report
+        said it moved; the run raises instead (Phase 7 review F6)."""
+        admit(monkeypatch, GapKind.REPEAT)
+        _e, _a, video, _f, _s = await self._split_stumble_over_an_inner_stumble(
+            db_session
+        )
+        monkeypatch.setattr(
+            EntityMentionRepository,
+            "bulk_create_with_conflict_skip",
+            AsyncMock(return_value=0),
+        )
+
+        with pytest.raises(RuntimeError, match="replacement row"):
+            await MentionRepairService().repair(
+                db_session, video_ids=[video], dry_run=False
+            )
+
+    async def test_a_transcript_with_only_a_stumble_is_a_candidate(
+        self, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """FR-011: no correction, no overlap, no split name — just an uncounted row."""
+        admit(monkeypatch, GapKind.FILLER)
+        world, _row_id = await _legacy_stumble(
+            db_session, f"so {A_FILLER} said", A_FILLER
+        )
+
+        candidates = await EntityMentionRepository().mention_repair_candidates(
+            db_session, video_ids=[world.video_id]
+        )
+
+        assert [segment for segment, _v, _l in candidates] == [world.seg_a["en"]]
+
+
+class TestStumbledRowsRunSafely:
+    """D2, D3, C2, and an interrupted run, across every outcome (FR-012, FR-013)."""
+
+    # (canonical name, segment texts, stumble, the segment its stumble ends in)
+    _ROWS = (
+        (A_NAME, [f"so {A_FILLER} said"], A_FILLER, 0),  # relabelled (filler)
+        ("Al Bo Cyan", ["so Al uh Bo Cy Cyan said"], "Al uh Bo Cy Cyan", 0),  # mixed
+        ("Ora Vell", ["so Ora Ora Vell said"], "Ora Ora Vell", 0),  # moved
+        ("Ike Moor", ["we saw Ike", "Ike Moor replied"], "Ike Ike Moor", 1),  # replaced
+        ("Uma Lark", ["so Kwip Lark said"], "Kwip Lark", 0),  # not found again
+    )
+
+    async def _library(self, session: AsyncSession) -> list[tuple[uuid.UUID, str]]:
+        """One video per row of ``_ROWS``, each holding its stumble as the
+        pre-Feature-122 scan stored it. ``(entity, video)``."""
+        library = []
+        for name, texts, stumble, end_index in self._ROWS:
+            entity = await make_entity(session, name)
+            video = new_video_id()
+            await seed_video(session, video)
+            segments = []
+            for i, text in enumerate(texts):
+                segment = await seed_segment(session, video, "en", 10.0 + 4 * i, i)
+                await set_text(session, segment, text)
+                segments.append(segment)
+            joined = " ".join(texts)
+            start = joined.index(stumble)
+            if end_index == 0:
+                await place(
+                    session,
+                    entity_id=entity,
+                    video_id=video,
+                    segment_id=segments[0],
+                    start=start,
+                    mention_text=stumble,
+                )
+            else:
+                await place(
+                    session,
+                    entity_id=entity,
+                    video_id=video,
+                    segment_id=segments[0],
+                    start=start,
+                    mention_text=stumble,
+                    end=start + len(stumble) - len(texts[0]) - 1,
+                    end_segment_id=segments[end_index],
+                )
+            library.append((entity, video))
+        return library
+
+    async def _report(
+        self, session: AsyncSession, videos: list[str], *, dry_run: bool
+    ) -> dict[str, object]:
+        return (
+            await MentionRepairService().repair(
+                session, video_ids=videos, dry_run=dry_run
+            )
+        ).model_dump(exclude={"dry_run"})
+
+    async def test_a_dry_run_equals_the_real_run_and_a_second_run_writes_nothing(
+        self, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        admit(monkeypatch, GapKind.FILLER, GapKind.FALSE_START)
+        library = await self._library(db_session)
+        videos = [video for _e, video in library]
+        before = await take_snapshot(db_session)
+        rows_before = [await snapshot(db_session, v) for v in videos]
+
+        dry = await self._report(db_session, videos, dry_run=True)
+        assert [await snapshot(db_session, v) for v in videos] == rows_before
+
+        real = await self._report(db_session, videos, dry_run=False)
+
+        assert real == dry
+        assert real["gap_relabelled_by_kind"] == {"filler": 1, "mixed": 1}
+        assert (
+            real["gap_relabelled"],
+            real["gap_unadmitted_moved"],
+            real["gap_not_reproduced"],
+        ) == (2, 2, 1)
+        assert compare(before, await take_snapshot(db_session)).holds
+        assert [await stored_mention_count(db_session, e) for e, _v in library] == [
+            1,
+            1,
+            1,
+            1,
+            0,
+        ]
+        for video in videos:
+            await assert_mentions_ok(db_session, video)
+        rows_after = [await snapshot(db_session, v) for v in videos]
+
+        second = await self._report(db_session, videos, dry_run=False)
+
+        assert [await snapshot(db_session, v) for v in videos] == rows_after
+        assert second["gap_not_reproduced"] == 1
+        assert (
+            second["gap_relabelled"],
+            second["gap_unadmitted_moved"],
+            second["gap_unadmitted_removed"],
+            second["entities_changed"],
+        ) == (0, 0, 0, 0)
+
+    async def test_removals_preview_exactly_and_do_not_repeat(
+        self, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The remove path: nothing admitted, a filler stumble has no clean name."""
+        admit(monkeypatch)
+        library = await self._library(db_session)
+        videos = [library[0][1]]
+
+        dry = await self._report(db_session, videos, dry_run=True)
+        real = await self._report(db_session, videos, dry_run=False)
+        second = await self._report(db_session, videos, dry_run=False)
+
+        assert real == dry
+        assert real["gap_unadmitted_removed"] == 1
+        assert second["gap_unadmitted_removed"] == second["entities_changed"] == 0
+
+    async def test_an_interrupted_run_is_finished_by_a_rerun(
+        self, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """FR-013: every commit is complete, and a rerun picks up the rest."""
+        admit(monkeypatch, GapKind.FILLER, GapKind.FALSE_START)
+        library = await self._library(db_session)
+        videos = [video for _e, video in library]
+        await db_session.commit()
+        monkeypatch.setattr(mention_repair_service, "_COMMIT_EVERY", 1)
+        real_commit = db_session.commit
+        commits = 0
+
+        async def commit_once() -> None:
+            nonlocal commits
+            commits += 1
+            if commits == 2:
+                raise RuntimeError("interrupted")
+            await real_commit()
+
+        monkeypatch.setattr(db_session, "commit", commit_once)
+        with pytest.raises(RuntimeError, match="interrupted"):
+            await MentionRepairService().repair(
+                db_session, video_ids=videos, dry_run=False
+            )
+        await db_session.rollback()
+        monkeypatch.setattr(db_session, "commit", real_commit)
+
+        # The committed part is complete: each entity's stored count is a recount.
+        for entity, video in library:
+            spans = await EntityMentionRepository().transcript_mention_spans(
+                db_session, transcript=(video, "en")
+            )
+            assert await stored_mention_count(db_session, entity) == sum(
+                span.counts for span in spans
+            )
+
+        rerun = await MentionRepairService().repair(
+            db_session, video_ids=videos, dry_run=False
+        )
+
+        assert rerun.gap_relabelled + rerun.gap_unadmitted_moved == 3
+        assert [await stored_mention_count(db_session, e) for e, _v in library] == [
+            1,
+            1,
+            1,
+            1,
+            0,
+        ]
+        for video in videos:
+            await assert_mentions_ok(db_session, video)
+
+
+class TestStumbledRowsCommand:
+    """T047: the command reports the stumbled-row step (counts only)."""
+
+    async def test_the_summary_reports_reclassified_stumbles_by_kind(
+        self,
+        db_session: AsyncSession,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        admit(monkeypatch, GapKind.FILLER)
+        world, _row_id = await _legacy_stumble(
+            db_session, f"so {A_FILLER} said", A_FILLER
+        )
+        capsys.readouterr()
+
+        await invoke_cli(
+            monkeypatch,
+            db_session,
+            ["repair-mentions", "--video-id", world.video_id],
+        )
+
+        # The panel wraps long lines and draws borders between them.
+        out = " ".join(re.sub("[│╭╮╰╯─]", " ", capsys.readouterr().out).split())
+        assert "Stumbled mentions reclassified: 1 (filler 1)" in out
+        assert "over a speech-recognition error form: 0" in out
+        assert "does not count: 0 moved to the clean name · 0 removed" in out
+        assert "not found again (unchanged): 0" in out
+        assert A_NAME not in out and world.video_id not in out

@@ -97,7 +97,9 @@ from chronovista.models.enums import (
     SCAN_DETECTION_METHODS,
     AvailabilityStatus,
     EvidenceScope,
+    GapKind,
     MentionSource,
+    admitted_gap_kind_values,
 )
 from chronovista.repositories.base import BaseSQLAlchemyRepository
 from chronovista.repositories.canonical_tag_repository import alias_on_live_tag
@@ -168,20 +170,59 @@ def _visible_names_subquery(
     return union(canonical, alias).subquery()
 
 
+def _gap_ok(mention: type[EntityMentionDB]) -> ColumnElement[bool]:
+    """A mention was spoken fluently, or every kind of stumble in it is admitted.
+
+    The admitted kinds (``GapKind``) are bound when the statement executes, not when it
+    is built, because some statements using this rule are built once at import.
+    """
+    admitted = bindparam(
+        "admitted_gap_kinds",
+        callable_=admitted_gap_kind_values,
+        type_=ARRAY(String(12)),
+        unique=True,
+    )
+    return or_(mention.gap_kinds.is_(None), mention.gap_kinds.contained_by(admitted))
+
+
+def _stumble_kept_by_canonical_name(
+    entity_id: uuid.UUID, alias_name: str
+) -> ColumnElement[bool]:
+    """A stumble that removing the alias ``alias_name`` must leave alone.
+
+    A stumble over the canonical name (Feature 122) is linked to the self-alias, whose
+    text is the canonical name, but its own text has the interruption in it, so no
+    text comparison protects it. Removing the self-alias leaves the canonical name,
+    which still produces the stumble.
+    """
+    removing_the_self_alias = (
+        select(NamedEntityDB.id)
+        .where(
+            NamedEntityDB.id == entity_id,
+            _folded(NamedEntityDB.canonical_name) == _folded(literal(alias_name)),
+        )
+        .exists()
+    )
+    return and_(EntityMentionDB.gap_kinds.is_not(None), removing_the_self_alias)
+
+
 def _mention_qualifies_as_association(
     visible_names: Subquery, mention: type[EntityMentionDB] = EntityMentionDB
 ) -> ColumnElement[bool]:
     """Predicate: a mention row counts as a real entity->video association.
 
     The ONE committed qualification rule, shared by every association surface so a
-    mention that counts on one counts on all of them (#262). A row qualifies when:
+    mention that counts on one counts on all of them (#262). A row qualifies when
+    its stumble kinds, if any, are all admitted (:func:`_gap_ok`, Feature 122) and:
 
     - its text folds to one of the entity's **visible names** (the name arm —
       canonical name or a non-ASR alias), OR
     - its ``detection_method`` is **name-exempt** (``manual`` — hand-asserted, no
       text anchor; ``asr_match`` — a recovered ASR-error form whose text is a
       garble by construction but whose provenance vouches for it). See
-      ``NAME_EXEMPT_DETECTION_METHODS``.
+      ``NAME_EXEMPT_DETECTION_METHODS``, OR
+    - it is a **stumble** (``gap_kinds`` set): its text has the interruption in it,
+      but the matcher found a name or an error form across it.
 
     This separates **qualification** ("is this mention real?") from **display**
     ("is its text a name?"): a name-exempt row qualifies here but still DISPLAYS
@@ -191,9 +232,13 @@ def _mention_qualifies_as_association(
     with no join match. ``mention`` is the (possibly aliased) mention entity the
     predicate is evaluated for; a self-join passes each alias in turn.
     """
-    return or_(
-        _folded(mention.mention_text) == visible_names.c.name_lower,
-        mention.detection_method.in_(NAME_EXEMPT_DETECTION_METHODS),
+    return and_(
+        _gap_ok(mention),
+        or_(
+            _folded(mention.mention_text) == visible_names.c.name_lower,
+            mention.detection_method.in_(NAME_EXEMPT_DETECTION_METHODS),
+            mention.gap_kinds.is_not(None),
+        ),
     )
 
 
@@ -202,18 +247,23 @@ def _mention_counts_toward_totals(
 ) -> ColumnElement[bool]:
     """Predicate: a mention counts toward the stored ``mention_count`` / ``video_count``.
 
-    The one stored-counter rule: its text folds to one of the entity's visible names,
-    or it is a recovered ``asr_match`` (the garble, admitted by provenance, FR-014).
-    Unlike :func:`_mention_qualifies_as_association` it does NOT exempt ``manual``:
-    a hand-linked row counts only when its text is a visible name, so a manual-only
-    entity keeps ``mention_count == 0`` on the per-video surfaces that read it. A
-    disfluency-gap match (Feature 111) does not count: its text is no name. Callers
-    LEFT OUTER JOIN ``visible_names`` on entity_id + folded text, or evaluate it
-    inside an EXISTS bounded to the mention's entity (:data:`_MENTION_SPAN_COLUMNS`).
+    The one stored-counter rule: its stumble kinds, if any, are all admitted
+    (:func:`_gap_ok`), and its text folds to one of the entity's visible names, or it
+    is a recovered ``asr_match`` (the garble, admitted by provenance, FR-014), or it is
+    a stumble (Feature 122). Unlike :func:`_mention_qualifies_as_association` it does
+    NOT exempt ``manual``: a hand-linked row counts only when its text is a visible
+    name, so a manual-only entity keeps ``mention_count == 0`` on the per-video
+    surfaces that read it. Callers LEFT OUTER JOIN ``visible_names`` on entity_id +
+    folded text, or evaluate it inside an EXISTS bounded to the mention's entity
+    (:data:`_MENTION_SPAN_COLUMNS`).
     """
-    return or_(
-        _folded(mention.mention_text) == visible_names.c.name_lower,
-        mention.detection_method == "asr_match",
+    return and_(
+        _gap_ok(mention),
+        or_(
+            _folded(mention.mention_text) == visible_names.c.name_lower,
+            mention.detection_method == "asr_match",
+            mention.gap_kinds.is_not(None),
+        ),
     )
 
 
@@ -230,7 +280,9 @@ def positioned_transcript_mention_qualifies(
     - transcript-sourced and anchored to a segment (positioned), and
     - not a ``manual`` assertion (manual is name-exempt for association, but has no position), and
     - real by the association rule (:func:`_mention_qualifies_as_association`): its folded text is
-      one of the entity's visible names, or its detection method is name-exempt (``asr_match``).
+      one of the entity's visible names, or its detection method is name-exempt (``asr_match``), or
+      it is a stumble (``gap_kinds`` set), and any stumble kinds it has are all admitted
+      (Feature 122).
 
     The caller owns the rest of the join: ``visible_names`` must be LEFT OUTER JOINed **for this
     alias** (``entity_id = mention.entity_id`` and the folded text equal), the segment join must
@@ -306,18 +358,23 @@ class PassageText(NamedTuple):
     segments: list[PassageSegment]
 
 
-def _counts_column() -> ColumnElement[bool]:
-    """Whether the selected mention counts toward the stored totals, as a column."""
+def _counts() -> ColumnElement[bool]:
+    """Whether the selected mention counts toward the stored totals."""
     names = _visible_names_subquery(None)
     return exists(
         select(literal(1))
         .select_from(names)
         .where(
             names.c.entity_id == EntityMentionDB.entity_id,
-            # Every entity has its canonical name here, so the method arm holds too.
+            # Every entity has its canonical name here, so the rule's other arms hold too.
             _mention_counts_toward_totals(names),
         )
-    ).label("counts")
+    )
+
+
+def _counts_column() -> ColumnElement[bool]:
+    """Whether the selected mention counts toward the stored totals, as a column."""
+    return _counts().label("counts")
 
 
 # The columns a MentionSpan is built from, in its field order.
@@ -333,6 +390,8 @@ _MENTION_SPAN_COLUMNS = (
     EntityMentionDB.mention_text,
     EntityMentionDB.detection_method,
     _counts_column(),
+    EntityMentionDB.alias_id,
+    EntityMentionDB.gap_kinds,
 )
 
 
@@ -360,6 +419,14 @@ class MentionRelabel(NamedTuple):
     mention_text: str
     detection_method: str
     alias_id: uuid.UUID | None
+    gap_kinds: list[GapKind] | None
+    """How it was spoken (Feature 122); ``None`` writes a fluent mention. Required, so a
+    caller that forgets it cannot turn a stumble into a fluent row."""
+
+
+def _stored_gap_kinds(kinds: Sequence[GapKind | str] | None) -> list[str] | None:
+    """Stumble kinds as the column stores them (enum values), or None."""
+    return None if kinds is None else [GapKind(kind).value for kind in kinds]
 
 
 class MentionSpan(NamedTuple):
@@ -376,12 +443,14 @@ class MentionSpan(NamedTuple):
     mention_text: str
     detection_method: str
     counts: bool
+    alias_id: uuid.UUID | None = None
+    gap_kinds: list[str] | None = None
 
     def survivor_rank(self) -> tuple[int, int, int, str]:
         """Order for which of two mentions of one occurrence is kept (#426).
 
         A mention that counts toward the entity's totals first, so keeping one row
-        never loses a counted occurrence (a disfluency-gap match is
+        never loses a counted occurrence (a stumble of a kind that is not admitted is
         longer than the clean name inside it but does not count). Then the longer
         name (a full name over a fragment, a split name over an alias inside it), then
         a correction over a scan match (a person tagged it), then the oldest row (ids
@@ -436,15 +505,9 @@ def _entity_counter_recount(entity_ids: list[uuid.UUID] | None) -> Subquery:
     # the filter, and the page matches use (the #262 single-definition rule).
     visible_names = _visible_names_subquery(entity_ids)
 
-    # The stored totals count DETECTED mentions, not associations. A mention
-    # counts when its text folds to a visible name OR it is a recovered
-    # ``asr_match`` (the garble, admitted by provenance — FR-014). Unlike
-    # association membership this does NOT exempt ``manual`` via a method arm:
-    # a hand-linked row counts only when its text is a visible name (its
-    # canonical name), never a non-visible manual row — preserving the pre-ASR
-    # counting rule so a manual-only entity keeps ``mention_count == 0`` on the
-    # per-video surfaces that read it. LEFT OUTER JOIN so a recovered garble,
-    # which matches no visible name, still counts via the method arm below.
+    # The stored totals count DETECTED mentions, not associations, by
+    # _mention_counts_toward_totals. LEFT OUTER JOIN so a row whose text matches no
+    # visible name (a recovered garble, a stumble) can still count by another arm.
     stmt = (
         select(
             EntityMentionDB.entity_id,
@@ -555,6 +618,7 @@ class EntityMentionRepository(
                 v["detection_method"] = v["detection_method"].value
             if hasattr(v.get("mention_source"), "value"):
                 v["mention_source"] = v["mention_source"].value
+            v["gap_kinds"] = _stored_gap_kinds(v.get("gap_kinds"))
 
         stmt = insert(EntityMentionDB).values(values).on_conflict_do_nothing()
         result = await session.execute(stmt)
@@ -969,7 +1033,9 @@ class EntityMentionRepository(
         - start and end segments of a cross-segment mention that a single-segment
           mention of the same entity overlaps there;
         - the start segment of a cross-segment mention with a corrected middle
-          segment.
+          segment;
+        - segments holding a positioned, scan-found mention that does not count (a
+          stumble recorded before Feature 122, or one of a kind no longer admitted).
 
         Parameters
         ----------
@@ -1075,6 +1141,15 @@ class EntityMentionRepository(
                 ),
             )
         )
+        uncounted = select(
+            EntityMentionDB.segment_id.label("segment_id"),
+            *_transcript_of(EntityMentionDB),
+        ).where(
+            EntityMentionDB.mention_source == "transcript",
+            EntityMentionDB.match_start.is_not(None),
+            EntityMentionDB.detection_method.in_(SCAN_DETECTION_METHODS),
+            ~_counts(),
+        )
         candidates = union(
             corrected,
             corrected_end,
@@ -1082,6 +1157,7 @@ class EntityMentionRepository(
             in_span_start,
             in_span_end,
             corrected_middle,
+            uncounted,
         ).subquery()
         # Each arm carries its mention's transcript (entity_mentions stores it), so
         # no join back to the 4M-row segments table is needed: on the production
@@ -1238,7 +1314,7 @@ class EntityMentionRepository(
     async def relabel_mentions(
         self, session: AsyncSession, relabels: Sequence[MentionRelabel]
     ) -> int:
-        """Set what re-pointed mentions read as: text, method, alias (#426).
+        """Set what re-pointed mentions read as: text, method, alias, stumble kinds (#426).
 
         Parameters
         ----------
@@ -1260,6 +1336,7 @@ class EntityMentionRepository(
                     mention_text=relabel.mention_text,
                     detection_method=relabel.detection_method,
                     alias_id=relabel.alias_id,
+                    gap_kinds=_stored_gap_kinds(relabel.gap_kinds),
                 )
             )
         return len(relabels)
@@ -1309,6 +1386,51 @@ class EntityMentionRepository(
         if entity_ids is not None:
             stmt = stmt.where(EntityMentionDB.entity_id.in_(entity_ids))
         return list((await session.execute(stmt)).scalars().all())
+
+    async def unstamp_alias_stumbles(
+        self,
+        session: AsyncSession,
+        *,
+        entity_id: uuid.UUID,
+        alias_id: uuid.UUID,
+        alias_name: str,
+    ) -> int:
+        """Make an alias's stumbles plain, uncounted rows before the alias goes.
+
+        The CLI keeps an alias's mentions when it removes the alias: a fluent one stops
+        counting because its text is no longer a visible name. A stumble (Feature 122)
+        counts by its record, not its text, so this clears the record instead and it
+        stops counting the same way. Stumbles over the canonical name are kept. Call it
+        before deleting the alias, which clears the ``alias_id`` it selects by, and
+        after marking the proximity scopes stale (P1).
+
+        Parameters
+        ----------
+        session : AsyncSession
+            Active async session; the caller recounts and commits.
+        entity_id : uuid.UUID
+            The entity the alias belongs to.
+        alias_id : uuid.UUID
+            The alias about to be removed.
+        alias_name : str
+            Its text, to recognise the canonical self-alias.
+
+        Returns
+        -------
+        int
+            Number of stumbles made plain.
+        """
+        result = await session.execute(
+            update(EntityMentionDB)
+            .where(
+                EntityMentionDB.entity_id == entity_id,
+                EntityMentionDB.alias_id == alias_id,
+                EntityMentionDB.gap_kinds.is_not(None),
+                ~_stumble_kept_by_canonical_name(entity_id, alias_name),
+            )
+            .values(gap_kinds=None)
+        )
+        return int(result.rowcount)
 
     async def select_mentions_for_alias_removal(
         self,
@@ -1361,6 +1483,7 @@ class EntityMentionRepository(
             EntityMentionDB.entity_id == entity_id,
             EntityMentionDB.detection_method.in_(ALIAS_LINKABLE_DETECTION_METHODS),
             ~canonical_covers,
+            ~_stumble_kept_by_canonical_name(entity_id, alias_name),
             or_(
                 EntityMentionDB.alias_id == alias_id,
                 and_(
@@ -1436,6 +1559,7 @@ class EntityMentionRepository(
                     mention_source=s.mention_source,
                     mention_context=s.mention_context,
                     alias_id=s.alias_id,
+                    gap_kinds=_stored_gap_kinds(s.gap_kinds),
                 )
             )
             restored += 1
@@ -1737,7 +1861,9 @@ class EntityMentionRepository(
 
         A manual mention has no segment, position or end segment; an alias link only
         appears on a rule match; a mention's video and language are its start and end
-        segments'. Not checked here, deliberately: the model also forbids a confidence
+        segments'; a stumble record (Feature 122) appears only on a scan row and is
+        sorted and distinct, which the database constraints do not check. Not checked
+        here, deliberately: the model also forbids a confidence
         or language on a manual mention, a transcript mention without a segment, and an
         end segment without a spanning method. The confidence rule has historical
         violations (an observation); the others have none in production.
@@ -1762,6 +1888,20 @@ class EntityMentionRepository(
                     and_(
                         EntityMentionDB.alias_id.is_not(None),
                         EntityMentionDB.detection_method != "rule_match",
+                    ),
+                    and_(
+                        EntityMentionDB.gap_kinds.is_not(None),
+                        or_(
+                            EntityMentionDB.detection_method.not_in(
+                                SCAN_DETECTION_METHODS
+                            ),
+                            text(
+                                "entity_mentions.gap_kinds IS DISTINCT FROM ARRAY("
+                                "SELECT DISTINCT kind FROM "
+                                "unnest(entity_mentions.gap_kinds) AS kind "
+                                "ORDER BY kind)::varchar[]"
+                            ),
+                        ),
                     ),
                     and_(
                         start.id.is_not(None),
@@ -1795,7 +1935,8 @@ class EntityMentionRepository(
 
         For each alias belonging to the given entities, counts how many
         mentions have a ``mention_text`` that matches the alias name
-        (case-insensitive) and writes the count back to
+        (case-insensitive), plus the stumbles linked to it whose kinds are admitted
+        (Feature 122), and writes the count back to
         ``entity_aliases.occurrence_count``.
 
         It takes no lock of its own: every caller recounts the same entities with
@@ -1819,7 +1960,11 @@ class EntityMentionRepository(
                 _folded(EntityMentionDB.mention_text).label("mention_lower"),
                 func.count().label("cnt"),
             )
-            .where(EntityMentionDB.entity_id.in_(entity_ids))
+            .where(
+                EntityMentionDB.entity_id.in_(entity_ids),
+                # Stumbles are counted by their alias link, below.
+                EntityMentionDB.gap_kinds.is_(None),
+            )
             .group_by(
                 EntityMentionDB.entity_id,
                 _folded(EntityMentionDB.mention_text),
@@ -1862,6 +2007,24 @@ class EntityMentionRepository(
             .values(occurrence_count=0)
         )
         await session.execute(zero_stmt)
+
+        # A stumble spoken as an alias (Feature 122) has the interruption in its text,
+        # so it is counted by its alias link, when its kinds are admitted.
+        stumbles = (
+            select(EntityMentionDB.alias_id, func.count().label("cnt"))
+            .where(
+                EntityMentionDB.entity_id.in_(entity_ids),
+                EntityMentionDB.gap_kinds.is_not(None),
+                _gap_ok(EntityMentionDB),
+            )
+            .group_by(EntityMentionDB.alias_id)
+            .subquery()
+        )
+        await session.execute(
+            update(EntityAliasDB)
+            .where(EntityAliasDB.id == stumbles.c.alias_id)
+            .values(occurrence_count=EntityAliasDB.occurrence_count + stumbles.c.cnt)
+        )
 
     # Category mapping for detection methods → source categories.
     #
@@ -1928,8 +2091,7 @@ class EntityMentionRepository(
         # when it optimistically removes an association. Counting them here
         # would silently break that removal.
         # Bring this per-video breakdown under the ONE shared association rule, so
-        # a row counts here exactly when it counts on every other surface (#262):
-        # a visible-name match OR a name-exempt method (manual / asr_match).
+        # a row counts here exactly when it counts on every other surface (#262).
         visible_names = _visible_names_subquery(None)
         countable_mention = case(
             (EntityMentionDB.detection_method == "manual", null()),

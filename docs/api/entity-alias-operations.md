@@ -16,9 +16,10 @@ Delete an alias and its auto-detected associations, as a **reversible** operatio
 - Removes the entity's auto-detected (`rule_match`) mentions of the alias — preferring the
   recorded `alias_id` provenance link, falling back to the case/accent fold for un-linked rows
   (keeping mentions another surviving alias still covers).
-- **Preserves** hand-made (`manual`) and correction-derived (`user_correction`) mentions, and any mention whose text folds to the entity's **canonical name** (that name survives the deletion — so deleting the canonical self-alias removes no mentions).
+- **Preserves** hand-made (`manual`) and correction-derived (`user_correction`) mentions, and any mention whose text folds to the entity's **canonical name** (that name survives the deletion — so deleting the canonical self-alias removes no mentions, including stumbles over the canonical name).
+- A mention of a name the speaker **stumbled** over (`gap_kinds` set, Feature 122) is selected by its `alias_id` link only, since its text has the interruption in it.
 - Recomputes the entity's mention/video counters.
-- Records one `alias_delete` operation capturing the removed alias + mentions.
+- Records one `alias_delete` operation capturing the removed alias + mentions (each mention's `gap_kinds` included).
 
 ### Response — 200 OK
 
@@ -40,7 +41,8 @@ Delete an alias and its auto-detected associations, as a **reversible** operatio
 ## POST /api/v1/entities/operations/{operation_id}/undo
 
 The existing entity-operation undo route, which also reverses an `alias_delete` operation:
-re-creates the alias and re-inserts the removed mentions, then recomputes counters. No body.
+re-creates the alias and re-inserts the removed mentions (stumbles keep their `gap_kinds`), then
+recomputes the entity's and the alias's counters. No body.
 
 ### Response — 200 OK
 

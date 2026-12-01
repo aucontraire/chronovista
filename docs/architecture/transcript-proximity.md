@@ -47,7 +47,8 @@ the numbers never counted, or count passages they can't open. Both use one rule,
 - comes from a transcript and is anchored to a segment (a manual video-level tag has no position);
 - is not a `manual` assertion;
 - is *real*: its text matches one of the entity's **visible names** (its canonical name or an alias),
-  or it was recovered from a known speech-recognition error (`asr_match`); and
+  or it was recovered from a known speech-recognition error (`asr_match`), or it is a name the speaker
+  stumbled over (*"Quade uh Marlowe"*) whose kinds of stumble are admitted ([how](entity-name-matching.md#disfluency-tolerant-matching)); and
 - is not excluded: a manual "not about this" exclusion of the entity for that video removes it.
 
 Each end of a pair is checked separately. A single-source guard (a test in
@@ -78,7 +79,8 @@ Each scope has a state in `proximity_scope_states`:
 | **stale** | the transcript, its mentions, or an entity's names changed since it was computed |
 
 A scope is current when its `computed_revision` equals its `revision` and it was computed under the
-current rules version. **"Not computed" and "zero records" are different answers**, and consumers can
+current rules version. The version carries the admitted stumble kinds (for example `122.0+filler`), so a
+release that admits or revokes a kind marks every scope stale without anyone bumping it by hand. **"Not computed" and "zero records" are different answers**, and consumers can
 tell them apart.
 
 ### What makes a scope stale
@@ -96,7 +98,8 @@ stale **in the same transaction as the change** (so a change that fails to commi
 | Alias added, renamed, or removed; canonical name changed; undoing a rename or alias removal; a tag linked to an existing entity | every scope the entity appears in |
 
 A name or alias change matters even when no mention row changes. Removing an alias leaves its mentions
-in place, but their text is no longer a visible name, so they stop counting. Deleting an entity, video,
+in place, but their text is no longer a visible name, so they stop counting; a stumble spoken as that
+alias counts by its record rather than its text, so the removal turns it back into a plain row too. Deleting an entity, video,
 or segment needs no hook: the database cascades remove the records with them.
 
 The set of call sites is pinned by a guard test, so adding or removing an invalidation call fails the

@@ -607,6 +607,9 @@ class EntityCurationService:
             session, entity_id=entity.id, reason="alias_undo"
         )
         await self._entity_mention_repo.update_entity_counters(session, [entity.id])
+        # The restored alias's count came from the snapshot; recount it, since what
+        # counts may have changed since the delete (Feature 122: admitted kinds).
+        await self._entity_mention_repo.update_alias_counters(session, [entity.id])
         await self._operation_log_repo.mark_rolled_back(session, log_entry.id)
         logger.info(
             "Alias deletion undone: op=%s entity=%s restored=%d skipped=%d actor=%s",

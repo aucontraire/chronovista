@@ -37,8 +37,11 @@ from uuid_utils import uuid7
 
 from chronovista.db.models import EntityMention as EntityMentionDB
 from chronovista.models.entity_mention import EntityMentionCreate
-from chronovista.models.enums import DetectionMethod, EvidenceScope
-from chronovista.repositories.entity_mention_repository import EntityMentionRepository
+from chronovista.models.enums import DetectionMethod, EvidenceScope, GapKind
+from chronovista.repositories.entity_mention_repository import (
+    EntityMentionRepository,
+    MentionRelabel,
+)
 from tests.factories.entity_mention_factory import (
     EntityMentionCreateFactory,
     create_entity_mention,
@@ -1301,11 +1304,11 @@ class TestUpdateAliasCounters:
         repository: EntityMentionRepository,
         mock_session: MagicMock,
     ) -> None:
-        """Two UPDATE statements are issued: one for real counts, one for zeroing.
+        """Three UPDATE statements: real counts, zeroing, then admitted stumbles.
 
         The repository sets occurrence_count for aliases that have matching
-        mention_text rows, then separately zeros out aliases with no matches
-        for any alias belonging to the provided entity IDs.
+        mention_text rows, zeros out aliases with no matches, then adds the
+        stumbles linked to each alias whose kinds are admitted (Feature 122).
         """
         entity_ids = [_uuid(), _uuid()]
 
@@ -1315,8 +1318,15 @@ class TestUpdateAliasCounters:
 
         await repository.update_alias_counters(mock_session, entity_ids=entity_ids)
 
-        # Exactly two UPDATE round-trips should have occurred
-        assert mock_session.execute.call_count == 2
+        assert mock_session.execute.call_count == 3
+        stumbles = str(
+            mock_session.execute.call_args_list[2]
+            .args[0]
+            .compile(dialect=pg_dialect.dialect())
+        )
+        assert "SET occurrence_count=(entity_aliases.occurrence_count +" in stumbles
+        assert "gap_kinds IS NOT NULL" in stumbles
+        assert "gap_kinds <@" in stumbles
 
     async def test_update_statements_target_entity_aliases_table(
         self,
@@ -4529,3 +4539,71 @@ class TestQualificationExclusionSymmetry:
         sql = await self._exclusion_sql(EvidenceScope.TRANSCRIPT)
         assert "canonical_tags" not in sql
         assert "video_tags" not in sql
+
+
+class TestGapKindsWrites:
+    """Feature 122: the stumble record reaches the database on every write path.
+
+    The Cross-Feature Data Contract rule: inspect the SQL, not just the call count.
+    """
+
+    @staticmethod
+    def _session() -> MagicMock:
+        session = MagicMock(spec=AsyncSession)
+        result = MagicMock()
+        result.rowcount = 1
+        session.execute = AsyncMock(return_value=result)
+        return session
+
+    async def test_relabel_sets_the_stumble_record(self) -> None:
+        session = self._session()
+        await EntityMentionRepository().relabel_mentions(
+            session,
+            [
+                MentionRelabel(
+                    id=_uuid(),
+                    mention_text="Quade uh Marlowe",
+                    detection_method="rule_match",
+                    alias_id=None,
+                    gap_kinds=[GapKind.FILLER],
+                )
+            ],
+        )
+        stmt = session.execute.call_args.args[0]
+        compiled = stmt.compile(dialect=pg_dialect.dialect())
+        assert "gap_kinds" in str(compiled)
+        assert compiled.params["gap_kinds"] == ["filler"]
+
+    async def test_relabel_to_a_fluent_match_clears_the_record(self) -> None:
+        session = self._session()
+        await EntityMentionRepository().relabel_mentions(
+            session,
+            [
+                MentionRelabel(
+                    id=_uuid(),
+                    mention_text="Quade Marlowe",
+                    detection_method="rule_match",
+                    alias_id=None,
+                    gap_kinds=None,
+                )
+            ],
+        )
+        compiled = session.execute.call_args.args[0].compile(
+            dialect=pg_dialect.dialect()
+        )
+        assert "gap_kinds" in str(compiled)
+        assert compiled.params["gap_kinds"] is None
+
+    async def test_insert_stores_the_record_as_values(self) -> None:
+        session = self._session()
+        mention = create_entity_mention_create(
+            mention_text="Quade Quade Marlowe", gap_kinds=[GapKind.REPEAT]
+        )
+        await EntityMentionRepository().bulk_create_with_conflict_skip(
+            session, [mention]
+        )
+        compiled = session.execute.call_args.args[0].compile(
+            dialect=pg_dialect.dialect()
+        )
+        assert "gap_kinds" in str(compiled)
+        assert ["repeat"] in compiled.params.values()

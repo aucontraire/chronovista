@@ -12,6 +12,13 @@ ASR engines frequently misrecognize proper nouns, acronyms, and names — especi
 - **Batch revert** to undo corrections
 - **Dry-run mode** to preview all changes before applying
 
+**Correct what was misheard, not how it was said.** A correction should make the transcript say what the speaker
+said, so fix a misheard word and leave fillers, repeats and false starts in place. Since 0.136.0 a name the speaker
+stumbled over (*"Quade uh Marlowe"*) can count as a mention of that entity in its own right, when its kind of stumble
+is one the release counts, so deleting the *uh* to make the name match would make the transcript less faithful for
+nothing. Correcting a misheard word inside a
+stumble (*"Quade uh Marlo"* to *"Quade uh Marlowe"*) keeps the mention and records it as a stumble over the name.
+
 ---
 
 ## Quick Start

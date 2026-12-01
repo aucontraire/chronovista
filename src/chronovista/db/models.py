@@ -2287,6 +2287,12 @@ class EntityMention(Base):
     # Context snippet (~150 chars) around the match — populated for description mentions only
     mention_context: Mapped[str | None] = mapped_column(Text, nullable=True)
 
+    # How the name was spoken (Feature 122, GapKind): NULL for a fluent occurrence,
+    # otherwise the sorted stumble kinds the disfluency-gap match used.
+    gap_kinds: Mapped[list[str] | None] = mapped_column(
+        ARRAY(String(12)), nullable=True
+    )
+
     # Timestamps
     created_at: Mapped[datetime.datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
@@ -2351,6 +2357,15 @@ class EntityMention(Base):
         CheckConstraint(
             "mention_source IN ('transcript', 'title', 'description', 'manual')",
             name="chk_entity_mention_source_valid",
+        ),
+        CheckConstraint(
+            "gap_kinds IS NULL OR (cardinality(gap_kinds) >= 1 AND gap_kinds "
+            "<@ ARRAY['repeat', 'filler', 'false_start']::varchar[])",
+            name="chk_entity_mention_gap_kinds_valid",
+        ),
+        CheckConstraint(
+            "gap_kinds IS NULL OR detection_method IN ('rule_match', 'asr_match')",
+            name="chk_entity_mention_gap_kinds_scan_only",
         ),
         Index("ix_entity_mentions_entity_id", "entity_id"),
         Index("ix_entity_mentions_segment_id", "segment_id"),

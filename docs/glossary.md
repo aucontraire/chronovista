@@ -147,10 +147,13 @@ Project-specific terminology used throughout chronovista documentation and code.
 :   An alternative surface form for an entity — nickname, abbreviation, translation, former name. Matched alongside the canonical name when scanning. Aliases are what make detection work and also what makes it over-match.
 
 **Detection method**
-:   *How* a text mention was found, recorded per row and orthogonal to **provenance source**. `rule_match` is a clean canonical-name or alias match; `asr_match` is a recovery from a confirmed ASR-error form; `user_correction` comes from a user's transcript correction; `spacy_ner` and `llm_extraction` are model pipelines; `manual` is hand-asserted and not text-anchored. All values except `manual` are *transcript-derived* and counted as transcript appearances.
+:   *How* a text mention was found, recorded per row and orthogonal to **provenance source**. `rule_match` is a canonical-name or alias match (fluent, or a **stumble** over one); `asr_match` is a recovery from a confirmed ASR-error form; `user_correction` comes from a user's transcript correction; `spacy_ner` and `llm_extraction` are model pipelines; `manual` is hand-asserted and not text-anchored. All values except `manual` are *transcript-derived* and counted as transcript appearances.
 
 **ASR-error form**
 :   A garbled transcription a human has confirmed stands for an entity (stored in `entity_asr_errors`) — e.g. an auto-caption rendering of a spoken name that no clean alias would match. Admitting these recovers mentions, but each is gated (must be multi-word, carry no one-character token, and not be all common words) because a garble is low-signal. A matched ASR-error form produces an `asr_match` mention with no alias link.
+
+**Stumble (disfluency gap)**
+:   A name the speaker interrupted: a **repeat** (*Quade Quade Marlowe*), a **filler** (*Quade uh Marlowe*), or a **false start** (*Quade Mar Marlowe*). The scan finds it across the interruption and stores the words as spoken, with the kinds of stumble it used in `gap_kinds` beside the form it matched (`detection_method`, `alias_id`). A stumble counts when every kind it used is **admitted**: the admitted kinds are decided by a precision review and change only with a release. A stumble of a kind that is not admitted is not recorded, so the clean name inside it is found instead.
 
 **Longest-match-wins arbitration**
 :   The rule that resolves overlapping matches at a position in favour of the longest one, so a shorter name (*Marlowe*) loses to a longer name that contains it (*Quade Marlowe*). Per-segment and cross-segment (boundary-spanning) matches compete in a single pool, so a spanning match suppresses exactly the in-segment matches it overlaps and no others.

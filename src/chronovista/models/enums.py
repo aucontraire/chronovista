@@ -616,8 +616,12 @@ class GapKind(str, Enum):
 
 
 # Read only through the two functions below, so tests can set it and a guard can
-# count every place that decides admission.
-ADMITTED_GAP_KINDS: frozenset[GapKind] = frozenset()
+# count every place that decides admission. Decided by the Feature 122 precision
+# review (2026-12-01): filler 97/97, false start 25/25 (every row reviewed), repeat
+# 49/50 (a seeded sample), each at or above the 98% bar.
+ADMITTED_GAP_KINDS: frozenset[GapKind] = frozenset(
+    {GapKind.FILLER, GapKind.FALSE_START, GapKind.REPEAT}
+)
 
 
 def gap_kinds_admitted(kinds: Iterable[GapKind | str]) -> bool:

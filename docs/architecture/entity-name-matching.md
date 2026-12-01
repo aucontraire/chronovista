@@ -263,7 +263,9 @@ Four practices follow from the literature:
 **Where chronovista stands (2026-12-01, Feature 122).**
 
 - **Practice 1 and 2:** a stumble counts, on every surface, when its kinds are
-  admitted. Each row records its kinds beside the form it matched, so counting can
+  admitted. Since 0.136.0 all three are: the 2026-12-01 review found every filler
+  and false-start stumble in the library to be a true mention (97 and 25 rows), and
+  49 of a 50-row sample of repeats (98%, the bar). Each row records its kinds beside the form it matched, so counting can
   depend on the kind: a kind is admitted only after a precision review (practice 3),
   and `ADMITTED_GAP_KINDS` is the one place that decides, read at detection and at
   counting alike.

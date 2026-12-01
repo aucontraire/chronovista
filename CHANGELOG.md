@@ -11,8 +11,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 A name the speaker stumbled over (*"Quade uh Marlowe"*, *"Quade Quade Marlowe"*,
 *"Quade Mar Marlowe"*) can now count as a mention of that entity, on every page and in
-every count, when its kind of stumble is one this release counts, and it keeps which name
-or misheard form it was. A full rescan no longer loses a count where a speaker repeated a
+every count, and it keeps which name or misheard form it was. This release counts all
+three kinds of stumble (repeat, filler and false start), each reviewed for precision first. A full rescan no longer loses a count where a speaker repeated a
 name ([#405](https://github.com/aucontraire/chronovista/issues/405)).
 
 ### Added

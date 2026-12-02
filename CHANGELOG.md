@@ -7,6 +7,54 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.136.0] - 2026-12-01
+
+A name the speaker stumbled over (*"Quade uh Marlowe"*, *"Quade Quade Marlowe"*,
+*"Quade Mar Marlowe"*) can now count as a mention of that entity, on every page and in
+every count, and it keeps which name or misheard form it was. This release counts all
+three kinds of stumble (repeat, filler and false start), each reviewed for precision first. A full rescan no longer loses a count where a speaker repeated a
+name ([#405](https://github.com/aucontraire/chronovista/issues/405)).
+
+### Added
+
+- **Each mention records how it was spoken.** A stumble keeps its words as spoken, the
+  name or registered misheard form it matched, the alias it was spoken as, and the kinds of
+  stumble it used (repeat, filler, false start). An upgrade adds one empty column; it
+  changes no data.
+- **`chronovista entities repair-mentions` reclassifies stumbles stored by earlier
+  versions.** Each one found again as a stumble of a kind that counts is relabelled in place;
+  one of a kind that does not count gives way to the clean name inside it, or goes when there
+  is none; one not found again is left alone and reported. The summary has a line for each,
+  and a dry run reports exactly what the real run does. See
+  [Check your data](https://aucontraire.github.io/chronovista/user-guide/data-audit/#reclassify-stumbled-over-names).
+
+### Changed
+
+- **Which kinds of stumble count is decided in a release**, after a precision review, and
+  applies everywhere at once: the scan records only stumbles of those kinds, and every count
+  and page reads the same list. A stumble of a kind that does not count is not recorded, so
+  the clean name inside it is found and counts instead. A different entity whose name sits
+  inside a stumble still gains nothing from it, as before.
+- **Undoing misheard-form recoveries also removes stumbles over misheard forms**, and
+  deleting an alias removes the stumbles spoken as it. Undoing that deletion restores them
+  as stumbles and recounts the alias. `entities remove-alias`, which keeps an alias's
+  mentions, makes its stumbles stop counting as its other mentions do.
+- **Proximity is recomputed for every transcript** after upgrading, because which mentions
+  count as evidence changed; it runs in the background.
+- **Alias counts** include the stumbles spoken as that alias.
+
+### Fixed
+
+- **A full rescan no longer turns a counted name into an uncounted one** where a speaker
+  repeated it.
+- **A stumble over a registered misheard form now records that form**, so undoing
+  misheard-form recoveries reaches it.
+- **The stumble matcher no longer tolerates stumbles of a case-sensitive alias**, whose case
+  it cannot check.
+- **Undoing an alias deletion recounts the alias** instead of restoring its old count.
+- **A plain `pytest` no longer runs the Docker tests**, which rebuild and restart the
+  production stack; run them with `pytest -m docker`.
+
 ## [0.135.0] - 2026-11-29
 
 An entity's mention and video counts now stay correct whatever changes them. Tag counts

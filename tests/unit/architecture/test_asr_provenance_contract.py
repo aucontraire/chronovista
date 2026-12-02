@@ -176,3 +176,26 @@ def test_all_association_surfaces_use_the_shared_qualification() -> None:
         f"visible-name-only filter) — the surface-by-surface drift that reintroduces "
         f"the #262 bug."
     )
+
+
+def test_the_stumble_kind_contract_is_committed() -> None:
+    """Feature 122's contract lives where the next matcher or counting change will look.
+
+    It governs future features: the order the matcher classifies a gap, that a row
+    records every kind it used, and that admission applies at detection AND counting
+    (applying it at counting alone broke C2: a revoked repeat would keep displacing
+    the clean name inside it). Its absence from committed code is what let #405's
+    "gap rows never count" sit unnoticed between Features 111 and 122.
+
+    Mutation: delete a sentence below from ``GapKind``'s docstring and this goes red.
+    """
+    from chronovista.models.enums import GapKind
+
+    doc = " ".join((GapKind.__doc__ or "").split())
+    for phrase in (
+        "by the first test that admits it, in this order",
+        "records every kind it used",
+        "applied at detection and at counting alike",
+        "ADMITTED_GAP_KINDS",
+    ):
+        assert phrase in doc, f"GapKind's docstring lost: {phrase!r}"

@@ -89,6 +89,15 @@ Each mention records a `detection_method`. Two matter here:
 - `rule_match` — matched a canonical name or alias (a clean name match);
 - `asr_match` — matched an admitted ASR-error form (a recovery).
 
+A mention records a second, independent fact beside it: **how it was spoken**.
+`gap_kinds` is `NULL` for a fluent occurrence, and otherwise the sorted set of
+stumble kinds (`repeat`, `filler`, `false_start`) the disfluency-gap match used
+(Feature 122). The two never merge into one value: *"Quade uh Marlowe"* is a
+`rule_match` with `gap_kinds = {filler}` and the alias it was spoken as, and a
+stumble over a registered ASR form is an `asr_match` with its kinds. So the
+`asr_match` revert below removes stumbles over garbles too, and deleting an alias
+removes the stumbles spoken as it, with no change to either operation.
+
 Provenance lives on `detection_method`, never on `alias_id`: an `asr_match` row
 always has `alias_id IS NULL` (an ASR garble is not a name, so it links to no
 alias — the model enforces this). Keeping the two values distinct is what makes a
@@ -141,7 +150,9 @@ Every surface that answers "which videos mention this entity, and how often?"
 entity breakdown, the video-side panel, the provenance filter) gates on one shared
 rule: a mention **qualifies as an association** when its text folds to a visible
 name OR its detection method is **name-exempt** — `manual` (hand-asserted) or
-`asr_match` (recovered). That rule lives in one place
+`asr_match` (recovered) — OR it is a **stumble** (`gap_kinds` set), and in every
+case any stumble kinds it has are **admitted** (`ADMITTED_GAP_KINDS`, decided by a
+precision review; Feature 122). That rule lives in one place
 (`_mention_qualifies_as_association`) that every surface reads, so a recovered
 mention counts on all of them or none (the "#262" class of bug, where one surface
 counts a mention another doesn't).
@@ -175,6 +186,13 @@ They are now a **single pool**: the cross-segment pass already arbitrates spanni
 and in-segment matches together, and when a spanning match wins it **suppresses**
 exactly the in-segment mentions it overlaps — and only those. A non-overlapping
 occurrence of the shorter name elsewhere in the transcript is kept untouched.
+
+A stumble of a kind that is not admitted is not written, but it still takes part
+in arbitration as a **shadow**: it wins its place exactly as it did before stumbles
+were admitted by kind, so another entity's name inside it stays hidden (*Marlowe*,
+a different entity, inside *"Quade uh Marlowe"*), in one segment or split across
+two. A shadow never hides its own entity's clean name inside it, so a repeat of a
+non-admitted kind leaves the clean *Quade Marlowe* found and counted (C2).
 
 Matching and writing are split on purpose: the pool is widened to *match* every
 competing span, then narrowed to the *write* scope after arbitration, so a
@@ -242,27 +260,36 @@ Four practices follow from the literature:
    the stored text is the garble, the detection method is the provenance, and the
    row counts by provenance and can be reverted.
 
-**Where chronovista stands (2026-11-25).**
+**Where chronovista stands (2026-12-01, Feature 122).**
 
-- **What we follow:** the gap matcher finds all three kinds and stores the raw span,
-  stumble included, so highlights are faithful.
-- **What we don't:**
-  - A gap match is recorded as `rule_match` with its raw text. Its text is not a
-    registered name, so it **does not count**: no `mention_count`, no
-    entity→video link, no proximity evidence. That breaks practices 1 and 2.
-  - Longest-match-wins keeps the gap span over a clean name inside it, so a repeat
-    turns a counted mention into an uncounted one, and every `scan --full` does
-    this again.
-  - The gap span does not record the form it matched (#405), which practice 4 needs.
+- **Practice 1 and 2:** a stumble counts, on every surface, when its kinds are
+  admitted. Since 0.136.0 all three are: the 2026-12-01 review found every filler
+  and false-start stumble in the library to be a true mention (97 and 25 rows), and
+  49 of a 50-row sample of repeats (98%, the bar). Each row records its kinds beside the form it matched, so counting can
+  depend on the kind: a kind is admitted only after a precision review (practice 3),
+  and `ADMITTED_GAP_KINDS` is the one place that decides, read at detection and at
+  counting alike.
+- **Practice 4:** the stored text is the words as spoken, stumble included, so
+  highlights stay faithful; `detection_method` and `alias_id` record which form
+  matched, and `gap_kinds` how it was spoken.
+- **A kind that is not admitted** is not emitted, so the clean name inside it is
+  found and counts instead (C2). Revoking a kind later is a release, then
+  `entities repair-mentions`, which moves that kind's rows back to their clean names,
+  then a title and description `scan --full`. Admitting one later is a release, then
+  a `scan --full` before any incremental scan.
+- **Names removed later.** A stumble counts by its record, not its text, so every
+  path that removes a name clears that name's stumbles: deleting an alias removes
+  them (undo restores them), and `entities remove-alias` turns them back into plain
+  rows that no longer count. A stumble over the canonical name survives deleting the
+  self-alias.
+- **Known limits**, each corrected by the next `scan --full`: a stumble over words two
+  aliases share is linked to neither, so removing those aliases never reaches it; and
+  the gap matcher gives no stumble tolerance to a case-sensitive alias, whose case it
+  cannot check.
 
-**The intended fix:**
-1. Measure the precision of the existing gap matches by kind (practice 3).
-2. Give gap matches their own provenance, carrying the fluent form they matched.
-3. Count them by provenance, as `asr_match` rows are counted.
-
-Until then, the mention repair keeps a counted row over an uncounted one, and a
-`scan --full` should be bracketed by `entities audit-mentions --save` and
-`--compare`.
+Rows stored before Feature 122 (`rule_match`, the stumble's words, no kinds) are
+reclassified by `entities repair-mentions`, which relabels each one it finds again
+as a stumble and reports the rest.
 
 ## Correction-time disambiguation
 

@@ -780,6 +780,7 @@ def _relabel(mention_id: uuid.UUID, match: TextMatch) -> MentionRelabel:
         mention_text=match.mention_text,
         detection_method=match.detection_method.value,
         alias_id=match.alias_id,
+        gap_kinds=match.gap_kinds,
     )
 
 

@@ -62,7 +62,11 @@ from chronovista.models.entity_pair_proximity import (
     RebuildOutcome,
     ScopeFilter,
 )
-from chronovista.models.enums import LanguageCode, LanguagePreferenceType
+from chronovista.models.enums import (
+    LanguageCode,
+    LanguagePreferenceType,
+    admitted_gap_kind_values,
+)
 from chronovista.repositories.entity_mention_repository import (
     EntityMentionRepository,
     PassageText,
@@ -78,8 +82,13 @@ from chronovista.repositories.user_language_preference_repository import (
 # The measurement-rule version recorded with every published scope and run. Bump it
 # whenever the qualification rule, the self-join shape, or the window policy
 # changes: every scope computed under an older version then reads as stale and is
-# recomputed (Feature 117, FR-020).
-MEASUREMENT_RULE_VERSION = "117.0"
+# recomputed (Feature 117, FR-020). The admitted stumble kinds are part of the
+# qualification rule (Feature 122), so a release that changes them changes the
+# version too, without anyone remembering to bump it.
+_ADMITTED_GAP_KINDS = ",".join(admitted_gap_kind_values())
+MEASUREMENT_RULE_VERSION = "122.0" + (
+    f"+{_ADMITTED_GAP_KINDS}" if _ADMITTED_GAP_KINDS else ""
+)
 
 # Records are stored for every close co-mention out to this outer window; the
 # 15/30/60 s windows are read-time predicates over it, so the window is not an enum.

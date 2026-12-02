@@ -15,6 +15,14 @@ same rules, one transcript at a time:
    that counts toward the entity's totals first, so the repair never loses a counted
    occurrence, then the longer name.
 
+3. A mention that reads as its text but does not count (Feature 122) is looked for
+   again with every stumble kind admitted. Found as a stumble whose kinds are all
+   admitted, it is relabelled in place (method, alias, kinds). Found as a stumble of a
+   kind not admitted, it gives way to what the scan finds inside it (the clean name,
+   or a shorter stumble of admitted kinds): it moves there, or, when that lies in other
+   segments, is replaced by a row there; it goes when nothing counting is inside. Not
+   found as a stumble, it is left as it is and reported.
+
 Positions are compared in the transcript's assembled text, so a split name and an
 alias inside either of its halves are seen to overlap.
 """
@@ -29,7 +37,8 @@ from collections.abc import AsyncIterator, Sequence
 from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from chronovista.models.enums import SCAN_DETECTION_METHODS
+from chronovista.models.entity_mention import EntityMentionCreate
+from chronovista.models.enums import SCAN_DETECTION_METHODS, gap_kinds_admitted
 from chronovista.repositories.entity_mention_repository import (
     EntityMentionRepository,
     MentionMove,
@@ -57,6 +66,18 @@ class MentionRepairReport(BaseModel):
     stale_moved: int = 0
     stale_removed: int = 0
     duplicates_removed: int = 0
+    gap_relabelled: int = 0
+    """Stumbles found again with every kind admitted, relabelled so they count."""
+    gap_relabelled_by_kind: dict[str, int] = {}
+    """``gap_relabelled`` by its kind: repeat, filler, false_start, or mixed."""
+    gap_relabelled_to_error_form: int = 0
+    """Of ``gap_relabelled``, stumbles over a registered error form (``asr_match``)."""
+    gap_unadmitted_moved: int = 0
+    """Stumbles of a kind not admitted that gave way to the clean name inside them."""
+    gap_unadmitted_removed: int = 0
+    """Stumbles of a kind not admitted with no free clean name inside them."""
+    gap_not_reproduced: int = 0
+    """Uncounted rows not found again as a stumble; left as they are."""
     entities_changed: int = 0
     scopes_invalidated: int = 0
     dry_run: bool = True
@@ -75,6 +96,12 @@ class _TranscriptPlan(BaseModel):
     removals: list[uuid.UUID] = []
     moves: list[MentionMove] = []
     relabels: list[MentionRelabel] = []
+    inserts: list[EntityMentionCreate] = []
+    gap_relabelled_by_kind: dict[str, int] = {}
+    gap_relabelled_to_error_form: int = 0
+    gap_unadmitted_moved: int = 0
+    gap_unadmitted_removed: int = 0
+    gap_not_reproduced: int = 0
     entities: set[uuid.UUID] = set()
     stale_moved: int = 0
     stale_removed: int = 0
@@ -114,6 +141,15 @@ class MentionRepairService:
             report.stale_moved += plan.stale_moved
             report.stale_removed += plan.stale_removed
             report.duplicates_removed += plan.duplicates_removed
+            for kind, n in plan.gap_relabelled_by_kind.items():
+                report.gap_relabelled += n
+                report.gap_relabelled_by_kind[kind] = (
+                    report.gap_relabelled_by_kind.get(kind, 0) + n
+                )
+            report.gap_relabelled_to_error_form += plan.gap_relabelled_to_error_form
+            report.gap_unadmitted_moved += plan.gap_unadmitted_moved
+            report.gap_unadmitted_removed += plan.gap_unadmitted_removed
+            report.gap_not_reproduced += plan.gap_not_reproduced
             if not plan.entities:
                 continue
             report.scopes_invalidated += 1
@@ -129,6 +165,16 @@ class MentionRepairService:
             await self._mentions.delete_mentions_by_ids(session, plan.removals)
             await self._mentions.move_mention_offsets(session, plan.moves)
             await self._mentions.relabel_mentions(session, plan.relabels)
+            inserted = await self._mentions.bulk_create_with_conflict_skip(
+                session, plan.inserts
+            )
+            if inserted != len(plan.inserts):
+                # Each replaced row was deleted above; a dropped insert would lose
+                # its occurrence while the report says it moved.
+                raise RuntimeError(
+                    f"mention repair: {len(plan.inserts) - inserted} replacement "
+                    f"row(s) conflicted in {video_id}/{language_code}"
+                )
             pending |= plan.entities
             uncommitted += 1
             if uncommitted >= _COMMIT_EVERY:
@@ -291,7 +337,143 @@ class MentionRepairService:
                     plan.duplicate_ids.add(mention_id)
                 continue
             kept.append(mention_id)
+
+        # 3. Uncounted scan rows that read as their text: stumbles (Feature 122).
+        await self._plan_stumbles(
+            session, plan, index, video_id, language_code, kept, placed, current
+        )
         return plan
+
+    async def _plan_stumbles(
+        self,
+        session: AsyncSession,
+        plan: _TranscriptPlan,
+        index: TranscriptTextIndex,
+        video_id: str,
+        language_code: str,
+        kept: list[uuid.UUID],
+        placed: dict[uuid.UUID, tuple[int, int]],
+        current: dict[uuid.UUID, MentionSpan],
+    ) -> None:
+        """Relabel, give way, or report each kept row that does not count."""
+        uncounted = [
+            mention_id
+            for mention_id in kept
+            if not current[mention_id].counts
+            and current[mention_id].detection_method in SCAN_DETECTION_METHODS
+        ]
+        if not uncounted:
+            return
+        entity_ids = sorted({current[i].entity_id for i in uncounted}, key=str)
+        every_kind = {
+            (m.entity_id, m.match_start, m.match_end): m
+            for m in await self._detector.detect_in_text(
+                session,
+                text=index.text,
+                language_code=language_code,
+                entity_ids=entity_ids,
+                admit_all=True,
+            )
+        }
+        counting = [
+            m
+            for m in await self._detector.detect_in_text(
+                session,
+                text=index.text,
+                language_code=language_code,
+                entity_ids=entity_ids,
+            )
+            if m.counts
+        ]
+        for mention_id in uncounted:
+            span = current[mention_id]
+            lo, hi = placed[mention_id]
+            found = every_kind.get((span.entity_id, lo, hi))
+            if found is None or found.gap_kinds is None:
+                plan.gap_not_reproduced += 1
+                continue
+            plan.entities.add(span.entity_id)
+            if gap_kinds_admitted(found.gap_kinds):
+                plan.relabels.append(
+                    MentionRelabel(
+                        id=mention_id,
+                        mention_text=span.mention_text,
+                        detection_method=found.detection_method.value,
+                        alias_id=found.alias_id,
+                        gap_kinds=found.gap_kinds,
+                    )
+                )
+                kind = (
+                    found.gap_kinds[0].value if len(found.gap_kinds) == 1 else "mixed"
+                )
+                plan.gap_relabelled_by_kind[kind] = (
+                    plan.gap_relabelled_by_kind.get(kind, 0) + 1
+                )
+                if found.detection_method.value == "asr_match":
+                    plan.gap_relabelled_to_error_form += 1
+                continue
+            # A kind not admitted: give way to what the scan finds inside it, a clean
+            # name or a shorter stumble of admitted kinds. (A row the entity already
+            # has inside it was kept over this one as a duplicate in step 2.)
+            inner = next(
+                (
+                    m
+                    for m in counting
+                    if m.entity_id == span.entity_id
+                    and lo <= m.match_start
+                    and m.match_end <= hi
+                ),
+                None,
+            )
+            if inner is None:
+                plan.removals.append(mention_id)
+                plan.gap_unadmitted_removed += 1
+                continue
+            plan.gap_unadmitted_moved += 1
+            anchor = index.resolve_span(inner.match_start, inner.match_end)
+            relabel = MentionRelabel(
+                id=mention_id,
+                mention_text=inner.mention_text,
+                detection_method=inner.detection_method.value,
+                alias_id=inner.alias_id,
+                gap_kinds=inner.gap_kinds,
+            )
+            if (anchor.segment_id, anchor.end_segment_id) == (
+                span.segment_id,
+                span.end_segment_id,
+            ):
+                plan.moves.append(
+                    MentionMove(
+                        id=mention_id,
+                        match_start=anchor.match_start,
+                        match_end=anchor.match_end,
+                        start_changed=anchor.match_start != span.match_start,
+                    )
+                )
+                plan.relabels.append(relabel)
+                continue
+            # The clean name lies in other segments: a move keeps segments, so the
+            # row is replaced by one there.
+            plan.removals.append(mention_id)
+            plan.inserts.append(
+                EntityMentionCreate(
+                    entity_id=span.entity_id,
+                    segment_id=anchor.segment_id,
+                    end_segment_id=anchor.end_segment_id,
+                    video_id=video_id,
+                    language_code=language_code,
+                    mention_text=inner.mention_text,
+                    detection_method=inner.detection_method,
+                    confidence=1.0,
+                    match_start=anchor.match_start,
+                    match_end=anchor.match_end,
+                    mention_context=EntityMentionScanService._extract_context_snippet(
+                        index.text, inner.match_start, inner.match_end
+                    ),
+                    alias_id=inner.alias_id,
+                    gap_kinds=inner.gap_kinds,
+                )
+            )
 
     async def _free_occurrence(
         self,
@@ -326,15 +508,23 @@ class MentionRepairService:
                 segment_id=span.segment_id,
             ):
                 relabel = None
-                if (match.mention_text, match.detection_method.value) != (
+                if (
+                    match.mention_text,
+                    match.detection_method.value,
+                    match.alias_id,
+                    [k.value for k in match.gap_kinds] if match.gap_kinds else None,
+                ) != (
                     span.mention_text,
                     span.detection_method,
+                    span.alias_id,
+                    span.gap_kinds,
                 ):
                     relabel = MentionRelabel(
                         id=span.id,
                         mention_text=match.mention_text,
                         detection_method=match.detection_method.value,
                         alias_id=match.alias_id,
+                        gap_kinds=match.gap_kinds,
                     )
                 options.append(
                     (match.match_start, match.match_end, relabel, match.counts)

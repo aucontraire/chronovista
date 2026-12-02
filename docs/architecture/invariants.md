@@ -1,6 +1,6 @@
 # System invariants
 
-*Created 2026-11-25 · Last updated 2026-11-29*
+*Created 2026-11-25 · Last updated 2026-12-02*
 
 This page lists what must stay true in chronovista, whatever a feature changes. Each entry says what the rule is, why
 we know it matters, what enforces it, and how to check it on the data.
@@ -55,7 +55,9 @@ joined by one space.
 - **Status:** Enforced in code: `tests/unit/architecture/test_mention_single_source_fitness.py` and
   `tests/integration/services/test_mention_correction_integrity.py`.
 - **Check:** `M1-mention-reads`. It covers the mention repair's candidate transcripts only: segments with a correction,
-  overlapping mentions of one entity, and corrected middles of names split across segments.
+  overlapping mentions of one entity, corrected middles of names split across segments, and (Feature 122) segments
+  holding a scan-found mention that does not count. That last class includes rows kept deliberately, such as an
+  alias's mentions after `remove-alias`, so they are examined on every run.
 - **Receipt:** #426. On 2026-11-24, 428 production mentions were off their words, because corrections never moved
   existing offsets.
 
@@ -106,11 +108,15 @@ text otherwise. An empty or blank correction is still the correction.
 - A manual mention has no segment, position or end segment.
 - An alias link appears only on a rule-matched mention.
 - A mention's video and language are those of its start and end segments.
+- A stumble record (`gap_kinds`, Feature 122) appears only on a scan-found mention (`rule_match` or `asr_match`), is
+  non-empty, holds only known kinds, and is sorted and distinct.
 
 The rules come from the mention model's validator, which runs only when a mention is created through it. Raw updates
 and bulk inserts bypass it, and the database has no matching constraints.
 
-- **Status:** Partly enforced. The validator covers the create path; the audit covers the data.
+- **Status:** Partly enforced. The validator covers the create path; the audit covers the data. The stumble record's
+  method, emptiness and known kinds are also database constraints (`chk_entity_mention_gap_kinds_*`); its order is
+  checked by the model and the audit only.
 - **Check:** `M9-mention-shape`.
 - **Observation:** 1,172 historical manual mentions carry a confidence value, which the model now forbids (measured
   2026-11-27). Nothing reads it, so it is not checked.
@@ -126,13 +132,14 @@ and bulk inserts bypass it, and the database has no matching constraints.
 
 - **Home:** `TranscriptSegmentRepository.finalize_transcripts`, the only writer of the flag and the count. It
   recomputes both from the segments, by the check's own count.
-- **Status:** Violated on the data until the repair runs (measured 2026-11-27: 80 flags, 346 counts). The writers are
-  enforced (Feature 120).
+- **Status:** Enforced (Feature 120). The drift measured on 2026-11-27 (80 flags, 346 counts) was repaired on
+  production on 2026-11-27, and the check held on 2026-11-30.
   - `tests/unit/architecture/test_transcript_finalizer_fitness.py` pins the finalizer as the sole writer. It also
     checks that every batch commit point finalizes, after marking its scopes.
   - `tests/integration/services/test_transcript_rules.py` drives every correction path, including the region-coded
     matrix and concurrent corrections.
-  - `chronovista corrections repair-metadata` repairs the existing drift once.
+  - `chronovista corrections repair-metadata` repairs drift from before Feature 120, on any library that has not
+    run it.
 - **Check:** `T1-correction-flag` and `T1-correction-count`.
 - **Receipt:** the 2026-11-26 invariant sweep.
   - Every flag mismatch was a transcript whose language code has a region (for example `es-MX`). The correction
@@ -182,12 +189,12 @@ space in segment order, by the rule the full-text rebuild uses.
 - **Home:** `TranscriptSegmentRepository.finalize_transcripts`. It writes the text by the same builder the check uses,
   and only for a transcript that is corrected now or was until that call, so a never-corrected transcript keeps its
   download-time text.
-- **Status:** Violated on the data until the repair runs (measured 2026-11-27: 133 transcripts). The writers are
-  enforced (Feature 120).
+- **Status:** Enforced (Feature 120). The drift measured on 2026-11-27 (133 transcripts) was repaired on production
+  on 2026-11-27, and the check held on 2026-11-30.
   - Every correction path finalizes the text: single and batch, apply and revert, cross-segment, `rebuild-text` and
     the whitespace backfill. `TestFullTextEveryPath` and `TestBatchPathsKeepMetadata` cover them, and the finalizer
     guard above pins the writer.
-  - `repair-metadata` repairs the existing drift once.
+  - `repair-metadata` repairs drift from before Feature 120, on any library that has not run it.
 - **Check:** `T7-stored-full-text`.
 - **Observation:** 392 uncorrected transcripts also differ from the rebuild rule (measured 2026-11-27). Their text was
   built at download by another rule, and some was later normalized. They are out of T7's scope.
@@ -205,10 +212,16 @@ stored-counter rule decides `mention_count` and `video_count`. They differ only 
 A mention that counts as an association on one page counts on all of them.
 
 - **Home:** `_mention_qualifies_as_association` for associations, and `_mention_counts_toward_totals` for the stored
-  counters. The latter's docstring explains why manual mentions differ.
+  counters. The latter's docstring explains why manual mentions differ. Both take a stumble through one shared gate,
+  `_gap_ok`: it counts when its kinds are all admitted. Which kinds are admitted is read only through
+  `gap_kinds_admitted` and `admitted_gap_kind_values` in `models/enums.py`, also by the scan's own counting decision
+  (`TextMatch.counts`) and the matcher (Feature 122).
 - **Status:** Enforced: `tests/unit/architecture/test_asr_provenance_contract.py`,
   `tests/integration/api/test_videos_entity_filter_seam.py`, and
-  `test_mention_single_source_fitness.py::test_what_counts_has_one_home`.
+  `test_mention_single_source_fitness.py` (`test_what_counts_has_one_home`, `test_admission_is_decided_in_one_place`,
+  `test_both_counting_rules_take_a_stumble_by_the_same_gate`). `tests/integration/services/test_gap_mentions.py`
+  checks that an admitted stumble shows on every surface and a revoked one on none, and that the scan's counting
+  decision equals the database rule.
 - **Check:** none on data; C3 checks the stored counters.
 - **Receipt:** #262. Surfaces disagreed about whether an entity was in a video.
 
@@ -218,19 +231,38 @@ When overlapping mentions of one entity are reduced to one (deduplication, repai
 of them did. Per entity and video, counted occurrences drop only when a row is proven stale or is a duplicate of another
 counted row.
 
-- **Status:** Partly enforced.
+- **Status:** Enforced for an entity's own name inside its own stumble; one deliberate exception (Feature 122).
   - **The repair and the correction rebase** rank a counted row first. That is guarded by
     `tests/unit/repositories/test_mention_span.py`, and by the `TestWhatCountsIsKept` and `TestAuditMentions` classes in
     `tests/integration/services/test_mention_repair.py`.
-  - **`scan --full` still violates it** until disfluency-gap matches count (#405).
-- **Root cause:** two shipped rules conflict. Longest-match-wins keeps a disfluency-gap span over the clean name inside
-  it, and the counting rules do not count gap spans. What the field does about disfluent mentions, and the intended fix:
+  - **`scan --full`, the cross-segment pass and the title scan** keep every counted occurrence of an entity's own
+    name: `test_full_scan_keeps_every_counted_occurrence` and
+    `test_a_full_scan_over_other_writers_rows_keeps_what_counted` in `tests/integration/services/test_gap_mentions.py`
+    check it with the audit and, per occurrence, with `mention_count`. A stumble counts when its kinds are admitted;
+    one that is not admitted is not written, so the clean name inside it is found and counts.
+  - **The deliberate exception: arbitration between entities.** C2 covers an entity's own counted occurrences, not
+    which of two entities owns a stretch of words. Longest-match-wins gives it to the longer name, as before, so
+    another entity's shorter name inside it does not count. That longer name can be a fluent name or a stumble,
+    written or not.
+  - **So a full scan can lower counts that a single-entity scan left.** A single-entity scan writes its entity's
+    rows without removing another entity's overlapping row, so both can count until the next `scan --full`
+    arbitrates between them. An exclusion pattern added after a row was written works the same way. On a
+    production copy (2026-12-01), a full rescan removed 61 such counted (entity, segment) pairs: 57 by arbitration
+    and 4 by exclusion, and none involving a stumble. Trace each loss the audit reports to one of these causes.
+  - **Not covered:** `--sources description` (one row per distinct text), and the audit's own measure is per
+    (entity, segment).
+- **Before Feature 122:** two shipped rules conflicted. Longest-match-wins kept a disfluency-gap span over the clean
+  name inside it, and the counting rules did not count gap spans (#405). How the field treats disfluent mentions:
   [Disfluency-tolerant matching](entity-name-matching.md#what-the-field-does-and-where-we-stand).
 - **Check:** `chronovista entities audit-mentions --save <file>` before the change and `--compare <file>` after it. It
   measures what a known-good snapshot lost, which is the opposite of a violation check.
 - **Receipt:** the #426 repair on production, 2026-11-24.
   - 28 occurrences across 21 entities stopped counting, and 6 entities lost a video from `video_count`.
   - Every row-level check passed. The owner found it by looking at an entity's per-video counts.
+- **Held on production, 2026-12-02** (Feature 122, #405): `repair-mentions` counted 340 stumbles (218 repeat, 97
+  filler, 25 false start). Against the snapshot taken before it, 0 counted occurrences and 0 links were lost, and
+  467 counted (entity, segment) pairs and 110 (entity, video) links were gained. The dry run matched the real run,
+  and a second run wrote nothing.
 
 ### C3: Stored entity counters equal a recount
 
@@ -261,8 +293,8 @@ keeps its aliases by design, and they keep its form.
 - **Home:** the database. `fk_tag_aliases_tag_form` is a foreign key from `(canonical_tag_id, normalized_form)` to the
   tag's `(id, normalized_form)`. The rule's query form is `alias_form_differs()`, shared by the check, the repair and
   the key's violation count.
-- **Status:** Violated on the data until the repair runs (measured 2026-11-27: 7 aliases). The writers are enforced
-  (Feature 121).
+- **Status:** Enforced (Feature 121). The 7 aliases measured on 2026-11-27 were repaired on production on
+  2026-11-29, the key is validated there, and the check held on 2026-11-30.
   - The migration adds the key `NOT VALID`, so it checks every new or changed alias at once.
     `chronovista tags repair-orphans` fixes the existing aliases and then validates the key.
   - A write the key refuses prints a fixed message, never the alias's text.
@@ -286,10 +318,10 @@ one of its aliases' raw forms. A merged tag's counts are deliberately frozen.
 
 - **Home:** `tag_alias_count_query` and `tag_video_count_query`, shared by every writer and the audit. They are
   guarded by `tests/unit/architecture/test_tag_recount_single_source_fitness.py`.
-- **Status:** Violated on the data until the repair runs (measured 2026-11-27: 7 tags). The writers are enforced
-  (Feature 121): `tags recount` writes 0s and leaves merged tags alone, and the orphan repair recounts the tags it
-  moves aliases to. `tags recount` repairs the existing drift; its dry run equals its real run, and a second run
-  changes nothing.
+- **Status:** Enforced (Feature 121): `tags recount` writes 0s and leaves merged tags alone, and the orphan repair
+  recounts the tags it moves aliases to. `tags recount` repairs drift from before Feature 121; its dry run equals its
+  real run, and a second run changes nothing. The 7 tags measured on 2026-11-27 were repaired on production on
+  2026-11-29, and the check held on 2026-11-30.
 - **Check:** `G3-tag-counters`.
 - **Receipt:** the 2026-11-26 invariant sweep. The orphan-alias repair (#185) moved aliases without recounting.
 
@@ -317,7 +349,10 @@ same transaction. Every correction path takes locks in this order, so a writer t
 The evidence panel and the proximity computation use the same mentions.
 
 - **Home:** `positioned_transcript_mention_qualifies` (three call sites).
-- **Status:** Enforced: `test_proximity_single_source_fitness.py`.
+- **Status:** Enforced: `test_proximity_single_source_fitness.py`. The rule includes admitted stumbles (Feature 122),
+  so the proximity rule version derives from the admitted kinds (`122.0+<kinds>`): a release that changes them marks
+  every scope stale. On production on 2026-12-02 the API's worker recomputed all 3,384 scopes under
+  `122.0+false_start,filler,repeat` by itself, in 8½ minutes.
 - **Check:** none on data; that guard.
 - **Receipt:** Feature 117.
 

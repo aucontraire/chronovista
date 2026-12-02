@@ -45,6 +45,7 @@ from chronovista.models.enums import (
     DiscoveryMethod,
     EntityAliasType,
     EntityType,
+    GapKind,
 )
 from chronovista.models.named_entity import NamedEntityCreate
 from chronovista.models.wikipedia_image import FallbackOutcome
@@ -595,12 +596,21 @@ def remove_alias(
             )
             removed_name = found.alias_name
             occurrences = found.occurrence_count
-            await alias_repo.delete(session, id=found.id)
             # Feature 117: the mentions remain, but their text is no longer a
-            # visible name, so they stop qualifying as proximity evidence.
+            # visible name, so they stop qualifying as proximity evidence. Marked
+            # before any mention is rewritten (P1).
             await EntityPairProximityRepository().invalidate_proximity_scopes(
                 session, entity_id=found.entity_id, reason="alias_delete"
             )
+            # Feature 122: a stumble counts by its record, not its text; make the
+            # alias's stumbles plain so they stop counting too.
+            await EntityMentionRepository().unstamp_alias_stumbles(
+                session,
+                entity_id=found.entity_id,
+                alias_id=found.id,
+                alias_name=found.alias_name,
+            )
+            await alias_repo.delete(session, id=found.id)
             await EntityMentionRepository().update_entity_counters(
                 session, [found.entity_id]
             )
@@ -1813,6 +1823,12 @@ def repair_mentions(
     affected counters and marks their proximity for recompute. Running it
     again changes nothing.
 
+    It also reclassifies mentions of a name the speaker stumbled over
+    ("Quade uh Marlowe"): each is recorded as found across a disfluency gap,
+    with the form it matched, so it counts like a clean mention. A stumbled
+    mention the matcher no longer finds is left as it is and reported.
+    Run it while no scan or batch correction is running.
+
     Run it once after upgrading, with --dry-run first, and take a database
     backup before the real run. It is a separate operator step, deliberately
     not a migration (which the container applies on every deploy).
@@ -1829,11 +1845,26 @@ def repair_mentions(
             if dry_run:
                 await session.rollback()
 
+        by_kind = " · ".join(
+            f"{key.replace('_', ' ')} {report.gap_relabelled_by_kind[key]}"
+            for key in (*(kind.value for kind in GapKind), "mixed")
+            if report.gap_relabelled_by_kind.get(key, 0) > 0
+        )
+        kinds = f"   ({by_kind})" if by_kind else ""
         summary = (
             f"[bold]Transcripts examined:[/bold] {report.transcripts_examined}\n"
             f"[bold]Stale mentions moved to their words:[/bold] {report.stale_moved}\n"
             f"[bold]Stale mentions removed:[/bold] {report.stale_removed}\n"
             f"[bold]Duplicate mentions removed:[/bold] {report.duplicates_removed}\n"
+            f"[bold]Stumbled mentions reclassified:[/bold] "
+            f"{report.gap_relabelled}{kinds}\n"
+            f"  [bold]…of them over a speech-recognition error form:[/bold] "
+            f"{report.gap_relabelled_to_error_form}\n"
+            f"[bold]Stumbled mentions of a kind that does not count:[/bold] "
+            f"{report.gap_unadmitted_moved} moved to the clean name · "
+            f"{report.gap_unadmitted_removed} removed\n"
+            f"[bold]Stumbled mentions not found again (unchanged):[/bold] "
+            f"{report.gap_not_reproduced}\n"
             f"[bold]Entities recounted:[/bold] {report.entities_changed}\n"
             f"[bold]Transcripts marked for proximity recompute:[/bold] "
             f"{report.scopes_invalidated}"

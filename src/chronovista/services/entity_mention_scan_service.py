@@ -19,7 +19,7 @@ from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
 from functools import cached_property
 from types import SimpleNamespace
-from typing import Any, NamedTuple
+from typing import Any, NamedTuple, cast
 
 from sqlalchemy import Select, func, or_, select, text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -35,7 +35,9 @@ from chronovista.models.entity_mention import EntityMentionCreate
 from chronovista.models.enums import (
     SCAN_DETECTION_METHODS,
     DetectionMethod,
+    GapKind,
     MentionSource,
+    gap_kinds_admitted,
 )
 from chronovista.repositories.entity_asr_error_repository import (
     EntityAsrErrorRepository,
@@ -387,7 +389,7 @@ def _find_gap_spans(
     form_tokens: tuple[str, ...],
     filler_tokens: frozenset[tuple[str, ...]],
     max_filler_len: int,
-) -> list[tuple[int, int]]:
+) -> list[tuple[int, int, tuple[GapKind, ...]]]:
     """Find gap-tolerant occurrences of *form_tokens* in a token stream.
 
     Scans ``seg_tokens`` left to right for the ordered token sequence
@@ -416,13 +418,17 @@ def _find_gap_spans(
     max_filler_len : int
         The largest token count across ``filler_tokens`` (>= 1).
 
+    Each gap is classified by the first test that admits it, in the order above:
+    filler (a listed phrase included), false start, repeat (Feature 122,
+    :class:`GapKind`).
+
     Returns
     -------
-    list[tuple[int, int]]
-        ``(start_index, end_index)`` inclusive token-index pairs, one per
-        gap-using match.
+    list[tuple[int, int, tuple[GapKind, ...]]]
+        ``(start_index, end_index, kinds)``: inclusive token indexes and the sorted,
+        distinct stumble kinds the match used, one per gap-using match.
     """
-    spans: list[tuple[int, int]] = []
+    spans: list[tuple[int, int, tuple[GapKind, ...]]] = []
     n = len(seg_tokens)
     flen = len(form_tokens)
     i = 0
@@ -431,7 +437,7 @@ def _find_gap_spans(
             i += 1
             continue
         si = i + 1
-        used_gap = False
+        kinds: set[GapKind] = set()
         ok = True
         for fi in range(1, flen):
             following = form_tokens[fi]
@@ -444,13 +450,16 @@ def _find_gap_spans(
             # a repeat of the preceding name token.
             if si + 1 < n and seg_tokens[si + 1] == following:
                 interrupter = seg_tokens[si]
-                if (
-                    (interrupter,) in filler_tokens
-                    or (len(interrupter) >= 2 and following.startswith(interrupter))
-                    or interrupter == preceding
-                ):
+                kind: GapKind | None = None
+                if (interrupter,) in filler_tokens:
+                    kind = GapKind.FILLER
+                elif len(interrupter) >= 2 and following.startswith(interrupter):
+                    kind = GapKind.FALSE_START
+                elif interrupter == preceding:
+                    kind = GapKind.REPEAT
+                if kind is not None:
                     si += 2
-                    used_gap = True
+                    kinds.add(kind)
                     continue
             # Enumerated multi-word filler phrase (the only >1-token gap).
             matched_phrase = False
@@ -461,15 +470,15 @@ def _find_gap_spans(
                     and tuple(seg_tokens[si : si + k]) in filler_tokens
                 ):
                     si += k + 1
-                    used_gap = True
+                    kinds.add(GapKind.FILLER)
                     matched_phrase = True
                     break
             if matched_phrase:
                 continue
             ok = False
             break
-        if ok and used_gap:
-            spans.append((i, si - 1))
+        if ok and kinds:
+            spans.append((i, si - 1, tuple(sorted(kinds, key=lambda k: k.value))))
             i = si
         else:
             i += 1
@@ -582,6 +591,22 @@ class ScanResult:
     completed: bool = False
 
 
+class _GapForm(NamedTuple):
+    """One token sequence the gap matcher scans for, with its provenance."""
+
+    tokens: tuple[str, ...]
+    is_asr: bool
+    alias_id: uuid.UUID | None
+
+
+class MatchProvenance(NamedTuple):
+    """Which form a match is and how it was spoken (Feature 122, research R1/R4)."""
+
+    detection_method: DetectionMethod
+    alias_id: uuid.UUID | None
+    gap_kinds: list[GapKind] | None
+
+
 @dataclass
 class _EntityPattern:
     """Pre-compiled pattern data for a single named entity."""
@@ -605,13 +630,16 @@ class _EntityPattern:
     # ``rule_match`` and its alias id.
     asr_folds: frozenset[str] = frozenset()
     exclusion_patterns: list[str] = field(default_factory=list)
+    # Names that opted into case-sensitive matching (#177). The gap matcher works in
+    # casefolded tokens, so these get no stumble tolerance (Feature 122).
+    case_sensitive_names: frozenset[str] = frozenset()
     # True when at least one alias opted into case-sensitive matching (#177).
     # The pattern then carries per-alternative `(?i:...)` scopes and MUST be
     # compiled without the global IGNORECASE flag, which would override them.
     has_case_sensitive_alias: bool = False
 
     @cached_property
-    def gap_form_seqs(self) -> frozenset[tuple[str, ...]]:
+    def gap_form_seqs(self) -> tuple[_GapForm, ...]:
         """Multi-token token sequences the disfluency-gap matcher scans for.
 
         A pure function of this entity's own names and ASR folds -- it reads
@@ -623,17 +651,34 @@ class _EntityPattern:
         results. Names fold+tokenise via ``_tokens``; ``asr_folds`` are already
         fold+casefold so they tokenise directly. Single-token forms are dropped:
         a one-token name has no interior boundary for a gap.
+
+        Each sequence carries its provenance by the contiguous rules (Feature 122,
+        research R3): a sequence a real name produces is never an ASR form, and it
+        links to an alias only when exactly one alias produces it. The order is
+        fixed (names first, then by tokens) because the first sequence that spans
+        a stumble decides it, in :meth:`EntityMentionScanService._collect_gap_matches`
+        and in :func:`_match_provenance` alike.
         """
-        seqs: set[tuple[str, ...]] = set()
+        name_aliases: dict[tuple[str, ...], set[uuid.UUID | None]] = {}
         for name in (self.canonical_name, *self.alias_names):
+            if name in self.case_sensitive_names:
+                continue
             toks = tuple(_tokens(name))
             if len(toks) >= 2:
-                seqs.add(toks)
+                fold_key = _fold_diacritics(name)[0].casefold()
+                name_aliases.setdefault(toks, set()).add(
+                    self.alias_id_by_fold.get(fold_key)
+                )
+        asr_seqs: set[tuple[str, ...]] = set()
         for fold in self.asr_folds:
             toks = tuple(_TOKEN_RE.findall(fold))
-            if len(toks) >= 2:
-                seqs.add(toks)
-        return frozenset(seqs)
+            if len(toks) >= 2 and toks not in name_aliases:
+                asr_seqs.add(toks)
+        names = [
+            _GapForm(toks, False, next(iter(ids)) if len(ids) == 1 else None)
+            for toks, ids in sorted(name_aliases.items())
+        ]
+        return (*names, *(_GapForm(toks, True, None) for toks in sorted(asr_seqs)))
 
 
 def _compile_entity_regex(pattern: _EntityPattern) -> re.Pattern[str]:
@@ -733,7 +778,63 @@ def _build_entity_pattern(
         alias_id_by_fold=alias_id_by_fold or {},
         asr_folds=asr_folds,
         exclusion_patterns=exclusion_patterns,
+        case_sensitive_names=frozenset(case_sensitive_names),
         has_case_sensitive_alias=any_case_sensitive,
+    )
+
+
+def _match_provenance(
+    pattern: _EntityPattern, matched_text: str, language: str | None
+) -> MatchProvenance:
+    """The one home for a match's provenance (Feature 122, research R4).
+
+    A contiguous match is one of the entity's forms whole: it is an ``asr_match`` when
+    its fold is a registered ASR form, else a ``rule_match`` with the alias it folds to.
+    A stumble is re-derived from its own tokens: the first of the pattern's gap forms
+    (:attr:`_EntityPattern.gap_form_seqs`) that spans all of them decides its method,
+    alias and kinds, so this agrees with what the matcher emitted.
+
+    Parameters
+    ----------
+    pattern : _EntityPattern
+        The matched entity's pattern.
+    matched_text : str
+        The matched span as written.
+    language : str | None
+        The text's language, selecting the filler words (``None`` for titles).
+
+    Returns
+    -------
+    MatchProvenance
+        The detection method, alias id and stumble kinds to store.
+    """
+    folded = _fold_diacritics(matched_text)[0]
+    fold_key = folded.casefold()
+    tokens = [token.casefold() for token in _TOKEN_RE.findall(folded)]
+    # A stumble has at least two name words and an interruption; a form's own
+    # tokens are a contiguous occurrence of that form.
+    forms = pattern.gap_form_seqs
+    if len(tokens) >= 3 and tuple(tokens) not in {form.tokens for form in forms}:
+        fillers = _filler_tokens_for_language(language)
+        max_filler_len = max((len(t) for t in fillers), default=1)
+        for form in forms:
+            spans = _find_gap_spans(tokens, form.tokens, fillers, max_filler_len)
+            if spans and spans[0][:2] == (0, len(tokens) - 1):
+                return MatchProvenance(
+                    (
+                        DetectionMethod.ASR_MATCH
+                        if form.is_asr
+                        else DetectionMethod.RULE_MATCH
+                    ),
+                    form.alias_id,
+                    list(spans[0][2]),
+                )
+    is_asr = fold_key in pattern.asr_folds
+    return MatchProvenance(
+        DetectionMethod.ASR_MATCH if is_asr else DetectionMethod.RULE_MATCH,
+        # Only a rule match links to an alias (an ASR form is not a name).
+        None if is_asr else pattern.alias_id_by_fold.get(fold_key),
+        None,
     )
 
 
@@ -747,8 +848,10 @@ class TextMatch(NamedTuple):
     detection_method: DetectionMethod
     alias_id: uuid.UUID | None
     counts: bool
-    """Whether the stored row would count toward the entity's totals: it is one of
-    the entity's names or ASR forms, not a disfluency-gap span (Feature 111)."""
+    """Whether the stored row would count toward the entity's totals, by the
+    stored-counter rule: one of the entity's names or ASR forms whole, or a stumble
+    whose kinds are all admitted (Feature 122)."""
+    gap_kinds: list[GapKind] | None = None
 
 
 class EntityMentionScanService:
@@ -809,6 +912,7 @@ class EntityMentionScanService:
         entity_ids: Sequence[uuid.UUID],
         segment_id: int | None = None,
         arbitrate_with_neighbours: bool = True,
+        admit_all: bool = False,
     ) -> list[TextMatch]:
         """Where the scan would find these entities in one segment's text (#426).
 
@@ -835,6 +939,10 @@ class EntityMentionScanService:
             as a scan does. ``False`` finds these entities' names even where another
             entity's equally long name overlaps them: for a correction a person
             tagged with this entity, whose choice another name must not override.
+        admit_all : bool, optional
+            ``True`` finds stumbles of every kind, admitted or not, so a caller can
+            classify existing rows (the mention repair, the precision review). Scan
+            writers never pass it (Feature 122).
 
         Returns
         -------
@@ -859,32 +967,32 @@ class EntityMentionScanService:
             SimpleNamespace(id=segment_id, language_code=language_code),
             False,
             write_scope,
+            admit_all=admit_all,
         )
         regex_of = {pattern.entity_id: regex for pattern, regex in compiled}
         result: list[TextMatch] = []
         for entity_id, start, end, matched_text, pattern in matches:
-            folded = _fold_diacritics(matched_text)[0]
-            fold_key = folded.casefold()
-            is_asr = fold_key in pattern.asr_folds
+            provenance = _match_provenance(pattern, matched_text, language_code)
             result.append(
                 TextMatch(
                     entity_id=entity_id,
                     match_start=start,
                     match_end=end,
                     mention_text=matched_text,
-                    detection_method=(
-                        DetectionMethod.ASR_MATCH
-                        if is_asr
-                        else DetectionMethod.RULE_MATCH
-                    ),
-                    # Only a rule match links to an alias (an ASR form is not a name).
-                    alias_id=None if is_asr else pattern.alias_id_by_fold.get(fold_key),
+                    detection_method=provenance.detection_method,
+                    alias_id=provenance.alias_id,
                     # The entity's own pattern matches a name or ASR form whole; a
-                    # gap span has the interrupting word in it.
+                    # stumble counts when its kinds are admitted.
                     counts=(
-                        entity_id in regex_of
-                        and regex_of[entity_id].fullmatch(folded) is not None
+                        gap_kinds_admitted(provenance.gap_kinds)
+                        if provenance.gap_kinds is not None
+                        else entity_id in regex_of
+                        and regex_of[entity_id].fullmatch(
+                            _fold_diacritics(matched_text)[0]
+                        )
+                        is not None
                     ),
+                    gap_kinds=provenance.gap_kinds,
                 )
             )
         return result
@@ -1463,15 +1571,14 @@ class EntityMentionScanService:
                     )
             # Feature 111 US3 (FR-010): additively add disfluency-gap matches,
             # scoped to the same per-transcript candidate entities as the regex.
-            raw_matches.extend(
-                self._collect_gap_matches(
-                    folded_text,
-                    offset_map,
-                    index.text,
-                    [p for p, _ in compiled_patterns if p.entity_id in candidates],
-                    lang,
-                )
+            gap_matches, shadows = self._collect_gap_matches(
+                folded_text,
+                offset_map,
+                index.text,
+                [p for p, _ in compiled_patterns if p.entity_id in candidates],
+                lang,
             )
+            raw_matches.extend(gap_matches)
             if not raw_matches:
                 # A transcript that matches NOTHING skips the per-transcript --full
                 # delete below. A spanning mention only disappears here if its
@@ -1488,8 +1595,9 @@ class EntityMentionScanService:
                 language_code=lang,
                 start_time=segs[0].start_time,
             )
+            winning_shadows: list[tuple[uuid.UUID, int, int]] = []
             surviving, lmw_skips = self._apply_longest_match_wins(
-                raw_matches, log_row, dry_run
+                raw_matches, log_row, dry_run, shadows, winning_shadows
             )
             result.skipped_longest_match += lmw_skips
             final_matches, ep_skips = self._apply_exclusion_patterns(
@@ -1563,9 +1671,16 @@ class EntityMentionScanService:
             # so they must now be deleted — but ONLY the ones that overlap a
             # surviving spanning match. A non-overlapping in-segment match (e.g. a
             # far, same-name occurrence) overlaps no spanning span and is kept.
-            spanning_spans = [
-                (m_start, m_end)
+            # A spanning stumble of a non-admitted kind (Feature 122) is not written,
+            # but it still wins its place as before: it hides another entity's name
+            # inside it, never its own entity's clean name (C2). Owner None: a match.
+            spanning_spans: list[tuple[int, int, uuid.UUID | None]] = [
+                (m_start, m_end, None)
                 for _eid, m_start, m_end, _txt, _pat in final_matches
+                if index.resolve_span(m_start, m_end).end_segment_id is not None
+            ] + [
+                (m_start, m_end, owner)
+                for owner, m_start, m_end in winning_shadows
                 if index.resolve_span(m_start, m_end).end_segment_id is not None
             ]
             suppression_targets: list[tuple[int, uuid.UUID, int, int]] = []
@@ -1575,8 +1690,8 @@ class EntityMentionScanService:
                     if anchor.end_segment_id is not None:
                         continue  # a spanning match is not a per-segment-pass row
                     if any(
-                        s_start < m_end and s_end > m_start
-                        for s_start, s_end in spanning_spans
+                        s_start < m_end and s_end > m_start and owner != entity_id
+                        for s_start, s_end, owner in spanning_spans
                     ):
                         suppression_targets.append(
                             (
@@ -1619,7 +1734,13 @@ class EntityMentionScanService:
                 anchor = index.resolve_span(m_start, m_end)
                 if anchor.end_segment_id is None:
                     continue  # single-segment; owned by the per-segment pass
-                fold_key = _fold_diacritics(matched_text)[0].casefold()
+                # A boundary-crossing ASR-error form keeps its asr_match provenance
+                # (spanning asr_match is a valid transcript writer — see
+                # SPANNING_DETECTION_METHODS), so recovered spanning mentions stay
+                # revertible/auditable (FR-014/SC-009) instead of masquerading as
+                # rule_match. The cross-segment --full delete covers asr_match too,
+                # so the re-insert is idempotent.
+                provenance = _match_provenance(pat, matched_text, lang)
                 mentions.append(
                     EntityMentionCreate(
                         entity_id=entity_id,
@@ -1628,26 +1749,15 @@ class EntityMentionScanService:
                         video_id=video_id,
                         language_code=lang,
                         mention_text=matched_text,
-                        # A boundary-crossing ASR-error form keeps its asr_match
-                        # provenance (spanning asr_match is a valid transcript
-                        # writer — see SPANNING_DETECTION_METHODS), so recovered
-                        # spanning mentions stay revertible/auditable (FR-014/
-                        # SC-009) instead of masquerading as rule_match. The
-                        # cross-segment --full delete covers asr_match too, so the
-                        # re-insert is idempotent. ``alias_id`` stays NULL for a
-                        # garble fold (asr folds are excluded from alias_id_by_fold).
-                        detection_method=(
-                            DetectionMethod.ASR_MATCH
-                            if fold_key in pat.asr_folds
-                            else DetectionMethod.RULE_MATCH
-                        ),
+                        detection_method=provenance.detection_method,
                         confidence=1.0,
                         match_start=anchor.match_start,
                         match_end=anchor.match_end,
                         mention_context=self._extract_context_snippet(
                             index.text, m_start, m_end
                         ),
-                        alias_id=pat.alias_id_by_fold.get(fold_key),
+                        alias_id=provenance.alias_id,
+                        gap_kinds=provenance.gap_kinds,
                     )
                 )
                 if dry_run and result.dry_run_matches is not None:
@@ -2302,15 +2412,14 @@ class EntityMentionScanService:
         # Feature 111 US3 (FR-010): additively add disfluency-gap matches the
         # contiguous regex missed. Title/description carry no language, so only
         # the language-independent false-start / repeat tolerances apply here.
-        raw_matches.extend(
-            self._collect_gap_matches(
-                folded_text,
-                offset_map,
-                text,
-                [p for p, _ in compiled_patterns],
-                None,
-            )
+        gap_matches, shadows = self._collect_gap_matches(
+            folded_text,
+            offset_map,
+            text,
+            [p for p, _ in compiled_patterns],
+            None,
         )
+        raw_matches.extend(gap_matches)
 
         if not raw_matches:
             return mentions, previews
@@ -2319,7 +2428,7 @@ class EntityMentionScanService:
         # Create a minimal row-like object for logging
         _row = type("_Row", (), {"id": video_id})()
         surviving_matches, _ = self._apply_longest_match_wins(
-            raw_matches, _row, dry_run
+            raw_matches, _row, dry_run, shadows
         )
 
         # Step 3: Exclusion pattern filtering
@@ -2353,24 +2462,21 @@ class EntityMentionScanService:
             # raw offsets above, so the snippet reads as it was written.
             context = self._extract_context_snippet(text, m_start, m_end)
 
-            fold_key = _fold_diacritics(matched_text)[0].casefold()
+            provenance = _match_provenance(pat, matched_text, None)
             mention = EntityMentionCreate(
                 entity_id=entity_id,
                 segment_id=None,
                 video_id=video_id,
                 language_code=None,
                 mention_text=matched_text,
-                detection_method=(
-                    DetectionMethod.ASR_MATCH
-                    if fold_key in pat.asr_folds
-                    else DetectionMethod.RULE_MATCH
-                ),
+                detection_method=provenance.detection_method,
                 confidence=1.0,
                 match_start=m_start,
                 match_end=m_end,
                 mention_source=mention_source,
                 mention_context=context,
-                alias_id=pat.alias_id_by_fold.get(fold_key),
+                alias_id=provenance.alias_id,
+                gap_kinds=provenance.gap_kinds,
             )
             mentions.append(mention)
 
@@ -2930,18 +3036,14 @@ class EntityMentionScanService:
                     skipped += 1
                     continue
 
-                fold_key = _fold_diacritics(matched_text)[0].casefold()
+                provenance = _match_provenance(pat, matched_text, row.language_code)
                 mention = EntityMentionCreate(
                     entity_id=entity_id,
                     segment_id=row.id,
                     video_id=row.video_id,
                     language_code=row.language_code,
                     mention_text=matched_text,
-                    detection_method=(
-                        DetectionMethod.ASR_MATCH
-                        if fold_key in pat.asr_folds
-                        else DetectionMethod.RULE_MATCH
-                    ),
+                    detection_method=provenance.detection_method,
                     confidence=1.0,
                     match_start=m_start,
                     match_end=m_end,
@@ -2952,7 +3054,8 @@ class EntityMentionScanService:
                     mention_context=self._extract_context_snippet(
                         effective_text, m_start, m_end
                     ),
-                    alias_id=pat.alias_id_by_fold.get(fold_key),
+                    alias_id=provenance.alias_id,
+                    gap_kinds=provenance.gap_kinds,
                 )
                 new_mentions.append(mention)
 
@@ -3049,6 +3152,8 @@ class EntityMentionScanService:
         row: Any,
         dry_run: bool,
         write_scope: set[uuid.UUID] | None,
+        *,
+        admit_all: bool = False,
     ) -> tuple[list[tuple[uuid.UUID, int, int, str, _EntityPattern]], int, int]:
         """Detect entity names in one segment's text (the scan's matching rule).
 
@@ -3086,15 +3191,15 @@ class EntityMentionScanService:
 
         # Feature 111 US3 (FR-010): additively add disfluency-gap matches the
         # contiguous regex missed, scoped to the same candidate patterns.
-        raw_matches.extend(
-            self._collect_gap_matches(
-                folded_text,
-                offset_map,
-                effective_text,
-                patterns,
-                row.language_code,
-            )
+        gap_matches, shadows = self._collect_gap_matches(
+            folded_text,
+            offset_map,
+            effective_text,
+            patterns,
+            row.language_code,
+            admit_all=admit_all,
         )
+        raw_matches.extend(gap_matches)
 
         if not raw_matches:
             return [], 0, 0
@@ -3103,7 +3208,7 @@ class EntityMentionScanService:
         # Step 2: Longest-match-wins disambiguation
         # ----------------------------------------------------------
         surviving_matches, lmw_skips = self._apply_longest_match_wins(
-            raw_matches, row, dry_run
+            raw_matches, row, dry_run, shadows
         )
 
         # ----------------------------------------------------------
@@ -3130,7 +3235,12 @@ class EntityMentionScanService:
         raw_text: str,
         patterns: list[_EntityPattern],
         language: str | None,
-    ) -> list[tuple[uuid.UUID, int, int, str, _EntityPattern]]:
+        *,
+        admit_all: bool = False,
+    ) -> tuple[
+        list[tuple[uuid.UUID, int, int, str, _EntityPattern]],
+        list[tuple[uuid.UUID, int, int]],
+    ]:
         """Additively detect names interrupted by a bounded disfluency gap.
 
         Feature 111 US3 (FR-010). The ``\\b``-anchored entity regex matches only
@@ -3169,12 +3279,20 @@ class EntityMentionScanService:
             The segment's candidate entity patterns (already pre-filtered).
         language : str | None
             The segment's language code, selecting the filler set.
+        admit_all : bool, optional
+            ``True`` emits stumbles of every kind. By default a stumble is emitted
+            only when its kinds are all admitted (Feature 122). A non-admitted one is
+            returned as a shadow instead, and searched for a shorter stumble of the
+            same form inside it, which may be admitted. The first gap form that spans
+            a stumble decides its kinds, as in :func:`_match_provenance`.
 
         Returns
         -------
-        list[tuple[uuid.UUID, int, int, str, _EntityPattern]]
-            Gap-match tuples ``(entity_id, raw_start, raw_end, matched_text,
-            pattern)``, deduplicated by ``(entity_id, raw_start, raw_end)``.
+        tuple[list[tuple], list[tuple[uuid.UUID, int, int]]]
+            The emitted gap-match tuples ``(entity_id, raw_start, raw_end,
+            matched_text, pattern)``, deduplicated by ``(entity_id, raw_start,
+            raw_end)``; and the shadows ``(entity_id, raw_start, raw_end)`` for
+            :meth:`_apply_longest_match_wins`.
         """
         filler_tokens = _filler_tokens_for_language(language)
         max_filler_len = max((len(t) for t in filler_tokens), default=1)
@@ -3186,42 +3304,57 @@ class EntityMentionScanService:
             seg_tokens.append(match.group(0).casefold())
             tok_spans.append((match.start(), match.end()))
         if not seg_tokens:
-            return []
+            return [], []
 
         results: list[tuple[uuid.UUID, int, int, str, _EntityPattern]] = []
+        shadows: list[tuple[uuid.UUID, int, int]] = []
         seen: set[tuple[uuid.UUID, int, int]] = set()
         for pattern in patterns:
             # ``gap_form_seqs`` is precomputed and cached per pattern (a pure
             # function of the entity's names/ASR folds) -- hoisted out of this
             # per-segment loop; see _EntityPattern.gap_form_seqs.
-            for form_tokens in pattern.gap_form_seqs:
-                for start_idx, end_idx in _find_gap_spans(
-                    seg_tokens, form_tokens, filler_tokens, max_filler_len
-                ):
-                    f_start = tok_spans[start_idx][0]
-                    f_end = tok_spans[end_idx][1]
-                    raw_start = offset_map[f_start]
-                    raw_end = offset_map[f_end - 1] + 1
-                    key = (pattern.entity_id, raw_start, raw_end)
-                    if key in seen:
-                        continue
-                    seen.add(key)
-                    results.append(
-                        (
-                            pattern.entity_id,
-                            raw_start,
-                            raw_end,
-                            raw_text[raw_start:raw_end],
-                            pattern,
+            for form in pattern.gap_form_seqs:
+                # (token offset, tokens) windows to search; a non-admitted stumble
+                # queues the tokens after its first, where a shorter one may start.
+                windows = [(0, seg_tokens)]
+                while windows:
+                    offset, tokens = windows.pop()
+                    for start_idx, end_idx, kinds in _find_gap_spans(
+                        tokens, form.tokens, filler_tokens, max_filler_len
+                    ):
+                        start_idx, end_idx = start_idx + offset, end_idx + offset
+                        f_start = tok_spans[start_idx][0]
+                        f_end = tok_spans[end_idx][1]
+                        raw_start = offset_map[f_start]
+                        raw_end = offset_map[f_end - 1] + 1
+                        key = (pattern.entity_id, raw_start, raw_end)
+                        if key in seen:
+                            continue
+                        seen.add(key)
+                        if not admit_all and not gap_kinds_admitted(kinds):
+                            shadows.append(key)
+                            windows.append(
+                                (start_idx + 1, seg_tokens[start_idx + 1 : end_idx + 1])
+                            )
+                            continue
+                        results.append(
+                            (
+                                pattern.entity_id,
+                                raw_start,
+                                raw_end,
+                                raw_text[raw_start:raw_end],
+                                pattern,
+                            )
                         )
-                    )
-        return results
+        return results, shadows
 
     @staticmethod
     def _apply_longest_match_wins(
         raw_matches: list[tuple[uuid.UUID, int, int, str, _EntityPattern]],
         row: Any,
         dry_run: bool,
+        shadows: Sequence[tuple[uuid.UUID, int, int]] = (),
+        winning_shadows: list[tuple[uuid.UUID, int, int]] | None = None,
     ) -> tuple[list[tuple[uuid.UUID, int, int, str, _EntityPattern]], int]:
         """Disambiguate overlapping matches using longest-match-wins.
 
@@ -3233,6 +3366,15 @@ class EntityMentionScanService:
             The segment row (used for logging).
         dry_run : bool
             Whether this is a dry-run.
+        shadows : Sequence[tuple[uuid.UUID, int, int]], optional
+            Stumbles of a non-admitted kind (Feature 122): ``(entity_id, start,
+            end)``. A shadow takes part in arbitration as it did before stumbles
+            were admitted by kind, so another entity's name inside it still loses,
+            but it is never returned and never blocks its own entity's clean name
+            inside it (C2).
+        winning_shadows : list | None, optional
+            When given, every shadow that won its place is appended to it, for a
+            caller that must also suppress rows another pass already wrote there.
 
         Returns
         -------
@@ -3240,24 +3382,41 @@ class EntityMentionScanService:
             (surviving_matches, skip_count)
         """
         # Sort by length descending, then start ascending for stability
+        # (match, is_shadow); a shadow's match carries no text or pattern.
+        candidates: list[
+            tuple[tuple[uuid.UUID, int, int, str, _EntityPattern | None], bool]
+        ] = [(match, False) for match in raw_matches]
+        candidates += [((e, start, end, "", None), True) for e, start, end in shadows]
         sorted_matches = sorted(
-            raw_matches,
-            key=lambda m: (-(m[2] - m[1]), m[1]),
+            candidates,
+            key=lambda c: (-(c[0][2] - c[0][1]), c[0][1]),
         )
 
-        # Store claimed intervals as (start, end) tuples for O(k) overlap checks
-        # where k = number of claimed intervals, avoiding O(n) set operations on
-        # character positions.
-        claimed_intervals: list[tuple[int, int]] = []
+        # Store claimed intervals as (start, end, shadow owner) tuples for O(k)
+        # overlap checks where k = number of claimed intervals, avoiding O(n) set
+        # operations on character positions. The owner is None for a real match.
+        claimed_intervals: list[tuple[int, int, uuid.UUID | None]] = []
         surviving: list[tuple[uuid.UUID, int, int, str, _EntityPattern]] = []
         skip_count = 0
 
-        for entity_id, m_start, m_end, matched_text, pattern in sorted_matches:
+        for (
+            entity_id,
+            m_start,
+            m_end,
+            matched_text,
+            pattern,
+        ), shadow in sorted_matches:
             # Check overlap against all claimed intervals
             overlaps = any(
-                c_start < m_end and c_end > m_start
-                for c_start, c_end in claimed_intervals
+                c_start < m_end and c_end > m_start and owner != entity_id
+                for c_start, c_end, owner in claimed_intervals
             )
+            if shadow:
+                if not overlaps:
+                    claimed_intervals.append((m_start, m_end, entity_id))
+                    if winning_shadows is not None:
+                        winning_shadows.append((entity_id, m_start, m_end))
+                continue
             if overlaps:
                 skip_count += 1
                 if dry_run:
@@ -3275,8 +3434,12 @@ class EntityMentionScanService:
                     )
                 continue
 
-            claimed_intervals.append((m_start, m_end))
-            surviving.append((entity_id, m_start, m_end, matched_text, pattern))
+            claimed_intervals.append((m_start, m_end, None))
+            # Shadows never get here; a real match's pattern is carried through
+            # unread, so a cast (not an assert: callers may pass any pattern).
+            surviving.append(
+                (entity_id, m_start, m_end, matched_text, cast(_EntityPattern, pattern))
+            )
 
         return surviving, skip_count
 

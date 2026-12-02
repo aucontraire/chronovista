@@ -84,11 +84,17 @@ chronovista entities remove-alias "<entity name>" --alias "<alias text>"
 chronovista entities remove-alias "<entity name>" --alias-id <alias-uuid>
 ```
 
-Deleting an alias also removes its **auto-detected** mentions, so the
-associations don't linger as a phantom after the rule that created them is gone.
-Mentions you added **by hand** and those derived from your **transcript
+Deleting an alias **in the app** also removes its **auto-detected** mentions, so
+the associations don't linger as a phantom after the rule that created them is
+gone. Mentions you added **by hand** and those derived from your **transcript
 corrections** are kept — those are deliberate, not alias output. The delete
 confirmation shows how many auto-detected associations will be removed.
+
+The CLI's `remove-alias` is lighter: it **keeps** the alias's mentions, and they
+stop counting because their text is no longer one of the entity's names. A
+mention of a name the speaker stumbled over (*"Bel uh Quorne"*) is treated the
+same way: its text was never a name, so the CLI turns it back into a plain row
+that no longer counts, and the app's delete removes it with the rest.
 
 !!! note "The **Primary** alias is the entity's own name"
     One alias row usually carries a **Primary** badge — it is the alias equal to
@@ -97,13 +103,15 @@ confirmation shows how many auto-detected associations will be removed.
     confirmation is distinct and stronger, because removing the entity's own name
     is almost always unintended. Deleting it does **not** discard mentions: they
     also match the canonical name, so they stay — the delete just removes the
-    redundant alias row. The badge is shown for whichever alias matches the
+    redundant alias row. That includes mentions where the speaker stumbled over
+    the name. The badge is shown for whichever alias matches the
     *current* canonical name, so after a rename the (now stale) old self-alias is
     no longer marked.
 
 **Changed your mind? Undo it.** An alias deletion is reversible: right after a
 delete, an **Undo** appears on the entity page, restoring the alias and exactly
-the mentions the deletion removed (the entity's counts return with them). The
+the mentions the deletion removed (the entity's counts return with them, and the
+alias's own count is recomputed). The
 deletion is recorded as an operation, so the undo is precise; it is refused only
 if you have since re-created an alias with the same name — resolve that and it
 succeeds. Under the hood the undo is the standard operation-undo endpoint,

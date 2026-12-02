@@ -33,8 +33,9 @@ from chronovista.db.models import EntityMention as EntityMentionDB
 from chronovista.db.models import NamedEntity as NamedEntityDB
 from chronovista.db.models import ProximityScopeState as ProximityScopeStateDB
 from chronovista.db.models import TranscriptSegment as TranscriptSegmentDB
+from chronovista.models import enums
 from chronovista.models.entity_pair_proximity import ScopeFilter
-from chronovista.models.enums import CorrectionType
+from chronovista.models.enums import CorrectionType, GapKind
 from chronovista.repositories.canonical_tag_repository import CanonicalTagRepository
 from chronovista.repositories.entity_alias_repository import EntityAliasRepository
 from chronovista.repositories.entity_mention_repository import EntityMentionRepository
@@ -86,6 +87,10 @@ B_NAME = "Yodel Vance"
 GARBLE = "Zeta Quuks"
 SURNAME = A_NAME.split(" ")[1]
 GARBLED_SURNAME = GARBLE.split(" ")[1]
+# A's name as a speaker stumbled over it (Feature 122).
+A_FIRST, A_LAST = A_NAME.split(" ")
+A_REPEAT = f"{A_FIRST} {A_FIRST} {A_LAST}"
+A_FILLER = f"{A_FIRST} uh {A_LAST}"
 
 _normalizer = TagNormalizationService()
 
@@ -645,6 +650,52 @@ async def positioned(session: AsyncSession, video_id: str) -> list[EntityMention
         .scalars()
         .all()
     )
+
+
+def admit(monkeypatch: pytest.MonkeyPatch, *kinds: GapKind) -> None:
+    """Set the admitted stumble kinds for one test (a release, in production).
+
+    Tests that depend on which kinds count call this, even for none, so a release that
+    admits a kind does not change what they test.
+    """
+    monkeypatch.setattr(enums, "ADMITTED_GAP_KINDS", frozenset(kinds))
+
+
+async def refetch_mention(
+    session: AsyncSession, mention_id: uuid.UUID
+) -> EntityMentionDB | None:
+    """One mention, read fresh from the database (None once it is gone)."""
+    return (
+        await session.execute(
+            select(EntityMentionDB)
+            .where(EntityMentionDB.id == mention_id)
+            .execution_options(populate_existing=True)
+        )
+    ).scalar_one_or_none()
+
+
+async def alias_occurrences(session: AsyncSession, alias_id: uuid.UUID) -> int:
+    """An alias's stored ``occurrence_count``, read fresh from the database."""
+    count = (
+        await session.execute(
+            select(EntityAliasDB.occurrence_count)
+            .where(EntityAliasDB.id == alias_id)
+            .execution_options(populate_existing=True)
+        )
+    ).scalar_one()
+    return int(count)
+
+
+async def stored_mention_count(session: AsyncSession, entity_id: uuid.UUID) -> int:
+    """The entity's stored ``mention_count``, read fresh from the database."""
+    count = (
+        await session.execute(
+            select(NamedEntityDB.mention_count)
+            .where(NamedEntityDB.id == entity_id)
+            .execution_options(populate_existing=True)
+        )
+    ).scalar_one()
+    return int(count)
 
 
 async def count_of(session: AsyncSession, entity_id: uuid.UUID, video_id: str) -> int:

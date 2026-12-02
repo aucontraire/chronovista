@@ -97,6 +97,35 @@ written, and running it again finishes the rest.
 a segment twice adds a version to its history but leaves the count the same, and reverting a segment to its original
 text lowers it by one.
 
+## Reclassify stumbled-over names
+
+Before 0.136.0 a name the speaker stumbled over (*"Quade uh Marlowe"*) was stored as its spoken words and never
+counted. `entities repair-mentions` reclassifies those rows. Which kinds of stumble count (repeat, filler, false start)
+is decided by the release you are running, after a precision review; it changes no setting of yours. Bracket the run
+with both audits, because it raises counts and the mention audit is the one that would show a count falling:
+
+```bash
+# 1. Back up the database first, then save both audits
+chronovista audit-invariants --save backups/audit-before-stumbles.json
+chronovista entities audit-mentions --save backups/mentions-before-stumbles.json
+
+# 2. See what would change: counts only, nothing written
+chronovista entities repair-mentions --dry-run
+
+# 3. Reclassify, then run it again: the second run writes nothing
+chronovista entities repair-mentions
+chronovista entities repair-mentions
+
+# 4. Confirm: nothing new broken, and nothing that counted stopped counting
+chronovista audit-invariants --compare backups/audit-before-stumbles.json
+chronovista entities audit-mentions --compare backups/mentions-before-stumbles.json
+```
+
+Read the dry run's stumbled-mention lines before the real run. "Reclassified" rows start counting; rows of a kind
+that does not count give way to the clean name inside them or go; rows "not found again" are left as they were and
+are worth a look, since the matcher no longer recognises them as a stumble (an alias renamed since, for example). Run
+it while no scan or batch correction is running. If the mention audit reports anything lost, restore the backup.
+
 ## Repair tag aliases and counts
 
 The `G1` check reports tag aliases that sit on a merged tag, or whose normalized form differs from their tag's. The

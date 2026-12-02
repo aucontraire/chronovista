@@ -25,7 +25,7 @@ from chronovista.models.entity_mention import (
     EntityMentionBase,
     EntityMentionCreate,
 )
-from chronovista.models.enums import DetectionMethod
+from chronovista.models.enums import DetectionMethod, GapKind
 from tests.factories.entity_mention_factory import (
     EntityMentionFactory,
     EntityMentionTestData,
@@ -516,6 +516,7 @@ class TestEntityMentionBase:
             "alias_id",
             "mention_source",
             "mention_context",
+            "gap_kinds",
         }
         assert expected_keys == set(data.keys())
 
@@ -778,6 +779,7 @@ class TestEntityMention:
         orm_like.alias_id = None
         orm_like.mention_source = "transcript"
         orm_like.mention_context = None
+        orm_like.gap_kinds = None
         orm_like.created_at = now
 
         mention = EntityMention.model_validate(orm_like)
@@ -815,6 +817,7 @@ class TestEntityMention:
         orm_like.alias_id = None
         orm_like.mention_source = "transcript"
         orm_like.mention_context = None
+        orm_like.gap_kinds = None
         orm_like.created_at = datetime.now(UTC)
 
         mention = EntityMention.model_validate(orm_like)
@@ -839,6 +842,7 @@ class TestEntityMention:
             orm_like.alias_id = None
             orm_like.mention_source = "transcript"
             orm_like.mention_context = None
+            orm_like.gap_kinds = None
             orm_like.created_at = datetime.now(UTC)
 
             mention = EntityMention.model_validate(orm_like)
@@ -970,3 +974,64 @@ class TestEntityMentionHypothesis:
         )
         assert mention.confidence is not None and 0.0 <= mention.confidence <= 1.0
         assert mention.detection_method == method
+
+
+# ---------------------------------------------------------------------------
+# Stumble record (Feature 122, register M9)
+# ---------------------------------------------------------------------------
+
+
+class TestGapKinds:
+    """A stumble record is non-empty, sorted and distinct, and only on scan rows."""
+
+    @pytest.mark.parametrize(
+        "method", [DetectionMethod.RULE_MATCH, DetectionMethod.ASR_MATCH]
+    )
+    def test_scan_methods_accept_a_sorted_distinct_record(
+        self, method: DetectionMethod
+    ) -> None:
+        mention = create_entity_mention_create(
+            detection_method=method, gap_kinds=[GapKind.FILLER, GapKind.REPEAT]
+        )
+        assert mention.gap_kinds == [GapKind.FILLER, GapKind.REPEAT]
+
+    def test_a_fluent_mention_has_no_record(self) -> None:
+        assert create_entity_mention_create().gap_kinds is None
+
+    @pytest.mark.parametrize(
+        "kinds",
+        [
+            [],
+            [GapKind.REPEAT, GapKind.FILLER],
+            [GapKind.FILLER, GapKind.FILLER],
+        ],
+        ids=["empty", "unsorted", "repeated"],
+    )
+    def test_malformed_records_are_rejected(self, kinds: list[GapKind]) -> None:
+        with pytest.raises(ValidationError):
+            create_entity_mention_create(gap_kinds=kinds)
+
+    def test_an_unknown_kind_is_rejected(self) -> None:
+        with pytest.raises(ValidationError):
+            create_entity_mention_create(gap_kinds=["mumble"])
+
+    @pytest.mark.parametrize(
+        "method", [DetectionMethod.USER_CORRECTION, DetectionMethod.SPACY_NER]
+    )
+    def test_non_scan_methods_cannot_carry_a_record(
+        self, method: DetectionMethod
+    ) -> None:
+        with pytest.raises(ValidationError, match="gap_kinds is only valid"):
+            create_entity_mention_create(
+                detection_method=method, gap_kinds=[GapKind.FILLER]
+            )
+
+    def test_a_manual_mention_cannot_carry_a_record(self) -> None:
+        with pytest.raises(ValidationError, match="gap_kinds is only valid"):
+            create_entity_mention_create(
+                detection_method=DetectionMethod.MANUAL,
+                segment_id=None,
+                language_code=None,
+                confidence=None,
+                gap_kinds=[GapKind.REPEAT],
+            )

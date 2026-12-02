@@ -44,6 +44,7 @@ class EntityMentionBaseFactory(factory.Factory[EntityMentionBase]):
     match_start: Any = None
     match_end: Any = None
     correction_id: Any = None
+    gap_kinds: Any = None
 
 
 class EntityMentionCreateFactory(factory.Factory[EntityMentionCreate]):
@@ -62,6 +63,7 @@ class EntityMentionCreateFactory(factory.Factory[EntityMentionCreate]):
     match_start: Any = None
     match_end: Any = None
     correction_id: Any = None
+    gap_kinds: Any = None
 
 
 class EntityMentionFactory(factory.Factory[EntityMention]):
@@ -81,6 +83,7 @@ class EntityMentionFactory(factory.Factory[EntityMention]):
     match_start: Any = None
     match_end: Any = None
     correction_id: Any = None
+    gap_kinds: Any = None
     created_at: Any = LazyFunction(lambda: datetime(2024, 1, 15, 10, 30, 0, tzinfo=UTC))
 
 
@@ -101,6 +104,7 @@ class ManualEntityMentionFactory(factory.Factory[EntityMention]):
     match_start: Any = None
     match_end: Any = None
     correction_id: Any = None
+    gap_kinds: Any = None
     created_at: Any = LazyFunction(lambda: datetime(2024, 1, 15, 10, 30, 0, tzinfo=UTC))
 
 

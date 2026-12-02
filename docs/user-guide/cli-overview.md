@@ -270,9 +270,28 @@ chronovista entities repair-mentions
 
 It moves each mention to the words it belongs to, removes mentions that duplicate one
 occurrence, then recomputes the affected counters and marks their proximity for
-recompute. It works one transcript at a time and commits as it goes, so it can run while
-the app is in use; if it is interrupted, run it again to finish. Running it again after it
+recompute. It works one transcript at a time and commits as it goes, so the app can stay
+in use (a single correction made there is safe), but don't run it alongside a scan or a
+batch correction. If it is interrupted, run it again to finish. Running it again after it
 completes changes nothing.
+
+**Reclassifying stumbled-over names (0.136.0):** versions before 0.136.0 stored a name the
+speaker stumbled over (*"Quade uh Marlowe"*, *"Quade Quade Marlowe"*) as its spoken words,
+which never counted. The same command reclassifies those rows: each one found again as a
+stumble whose kinds are admitted is relabelled in place and counts; one of a kind that is
+not admitted gives way to the clean name inside it, or goes when there is none; one not
+found again is left alone and reported. Its summary has a line for each:
+
+```text
+Stumbled mentions reclassified: 3   (repeat 2 · filler 1)
+  …of them over a speech-recognition error form: 1
+Stumbled mentions of a kind that does not count: 1 moved to the clean name · 0 removed
+Stumbled mentions not found again (unchanged): 1
+```
+
+Which kinds count is decided in a release, after a precision review. When a release
+changes them, run `repair-mentions` (after a revocation) or `scan --full` (after an
+admission), as the release notes say.
 
 **Repairing transcript metadata written before 0.134.0:** earlier versions could leave a
 transcript's "has corrections" flag, its correction count or its full text disagreeing
@@ -330,8 +349,10 @@ so two cases show as lost although nothing that should count was:
 - a name split across two segments, where one occurrence had also been recorded from the
   next segment and the repair kept that record;
 - a mention whose words a correction removed. Snapshots hold library ids,
-so keep them out of version control; `backups/` is ignored. Until disfluency-gap matches
-count (#405), a `scan --full` can lose counts where a speaker repeated a name.
+so keep them out of version control; `backups/` is ignored. Since 0.136.0 a `scan --full`
+keeps every counted occurrence of an entity's own name, stumbles included. One deliberate
+exception remains: a stumble over one entity's name still hides a different entity whose
+name sits inside it, so that other entity can lose a count there.
 
 **Scan Options:**
 

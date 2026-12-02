@@ -12,7 +12,7 @@ from datetime import datetime
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from .enums import DetectionMethod, MentionSource
+from .enums import SCAN_DETECTION_METHODS, DetectionMethod, GapKind, MentionSource
 from .youtube_types import VideoId
 
 # Detection methods that may produce a cross-segment span (``end_segment_id``
@@ -99,6 +99,42 @@ class EntityMentionBase(BaseModel):
         default=None,
         description="Context snippet (~150 chars) around the match, populated for description mentions",
     )
+    gap_kinds: list[GapKind] | None = Field(
+        default=None,
+        description=(
+            "How a stumbled name was spoken (Feature 122): the sorted, distinct stumble "
+            "kinds a disfluency-gap match used. NULL for a fluent occurrence."
+        ),
+    )
+
+    @field_validator("gap_kinds")
+    @classmethod
+    def validate_gap_kinds(cls, v: list[GapKind] | None) -> list[GapKind] | None:
+        """Validate a stumble record is non-empty, sorted and distinct (register M9).
+
+        Parameters
+        ----------
+        v : list[GapKind] | None
+            The stumble kinds to validate.
+
+        Returns
+        -------
+        list[GapKind] | None
+            The validated kinds, or None for a fluent mention.
+
+        Raises
+        ------
+        ValueError
+            If the list is empty, unsorted, or repeats a kind.
+        """
+        if v is None:
+            return None
+        values = [kind.value for kind in v]
+        if not values:
+            raise ValueError("gap_kinds must be None or non-empty")
+        if values != sorted(set(values)):
+            raise ValueError("gap_kinds must be sorted and distinct")
+        return v
 
     @field_validator("confidence")
     @classmethod
@@ -193,6 +229,12 @@ class EntityMentionCreate(EntityMentionBase):
             and self.detection_method != DetectionMethod.RULE_MATCH
         ):
             raise ValueError("alias_id is only valid for rule_match mentions")
+        # A stumble is something the scan found (Feature 122, M9).
+        if (
+            self.gap_kinds is not None
+            and self.detection_method not in SCAN_DETECTION_METHODS
+        ):
+            raise ValueError("gap_kinds is only valid for rule_match or asr_match")
         return self
 
 

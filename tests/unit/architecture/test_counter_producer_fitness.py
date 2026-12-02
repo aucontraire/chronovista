@@ -48,6 +48,7 @@ MENTION_WRITES = frozenset(
         "move_mention_offsets",
         "relabel_mentions",
         "restore_mentions",
+        "unstamp_alias_stumbles",
         "_create_entity_mentions_for_segment",
         "_create_cross_segment_entity_mention",
     }

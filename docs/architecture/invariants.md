@@ -1,6 +1,6 @@
 # System invariants
 
-*Created 2026-11-25 · Last updated 2026-12-01*
+*Created 2026-11-25 · Last updated 2026-12-02*
 
 This page lists what must stay true in chronovista, whatever a feature changes. Each entry says what the rule is, why
 we know it matters, what enforces it, and how to check it on the data.
@@ -240,9 +240,15 @@ counted row.
     `test_a_full_scan_over_other_writers_rows_keeps_what_counted` in `tests/integration/services/test_gap_mentions.py`
     check it with the audit and, per occurrence, with `mention_count`. A stumble counts when its kinds are admitted;
     one that is not admitted is not written, so the clean name inside it is found and counts.
-  - **The deliberate exception:** a stumble, written or not, still hides another entity's name inside it, as before
-    (arbitration between entities is unchanged). A later `scan --full` that brings that stumble into arbitration can
-    therefore take a counted mention from the other entity.
+  - **The deliberate exception: arbitration between entities.** C2 covers an entity's own counted occurrences, not
+    which of two entities owns a stretch of words. Longest-match-wins gives it to the longer name, as before, so
+    another entity's shorter name inside it does not count. That longer name can be a fluent name or a stumble,
+    written or not.
+  - **So a full scan can lower counts that a single-entity scan left.** A single-entity scan writes its entity's
+    rows without removing another entity's overlapping row, so both can count until the next `scan --full`
+    arbitrates between them. An exclusion pattern added after a row was written works the same way. On a
+    production copy (2026-12-01), a full rescan removed 61 such counted (entity, segment) pairs: 57 by arbitration
+    and 4 by exclusion, and none involving a stumble. Trace each loss the audit reports to one of these causes.
   - **Not covered:** `--sources description` (one row per distinct text), and the audit's own measure is per
     (entity, segment).
 - **Before Feature 122:** two shipped rules conflicted. Longest-match-wins kept a disfluency-gap span over the clean
@@ -253,6 +259,10 @@ counted row.
 - **Receipt:** the #426 repair on production, 2026-11-24.
   - 28 occurrences across 21 entities stopped counting, and 6 entities lost a video from `video_count`.
   - Every row-level check passed. The owner found it by looking at an entity's per-video counts.
+- **Held on production, 2026-12-02** (Feature 122, #405): `repair-mentions` counted 340 stumbles (218 repeat, 97
+  filler, 25 false start). Against the snapshot taken before it, 0 counted occurrences and 0 links were lost, and
+  467 counted (entity, segment) pairs and 110 (entity, video) links were gained. The dry run matched the real run,
+  and a second run wrote nothing.
 
 ### C3: Stored entity counters equal a recount
 
@@ -341,7 +351,8 @@ The evidence panel and the proximity computation use the same mentions.
 - **Home:** `positioned_transcript_mention_qualifies` (three call sites).
 - **Status:** Enforced: `test_proximity_single_source_fitness.py`. The rule includes admitted stumbles (Feature 122),
   so the proximity rule version derives from the admitted kinds (`122.0+<kinds>`): a release that changes them marks
-  every scope stale.
+  every scope stale. On production on 2026-12-02 the API's worker recomputed all 3,384 scopes under
+  `122.0+false_start,filler,repeat` by itself, in 8½ minutes.
 - **Check:** none on data; that guard.
 - **Receipt:** Feature 117.
 

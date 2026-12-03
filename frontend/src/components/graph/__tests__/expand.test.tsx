@@ -5,7 +5,7 @@
  */
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { render, waitFor } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 
 import { ConnectionGraph } from "../ConnectionGraph";
 import { buildSubgraphModel } from "../connectionModel";
@@ -61,26 +61,58 @@ describe("ConnectionGraph in-place growth (FR-020 / SC-010)", () => {
     expect(new Set(addedNodes).size).toBe(big.nodes.length);
   });
 
-  it("double-click asks to expand a node that has an entity id, and ignores one that does not", async () => {
-    const onNodeExpand = vi.fn();
-    const sub = fixtureSubgraph(2);
-    sub.nodes.push({
-      node_key: "key-cat",
-      node: { entity_id: null, name: "Cat", label: "Category", is_bridge: true, kb_degree: null, specificity: 3 },
+  describe("double-click expansion", () => {
+    async function mountWithCategory() {
+      const onNodeExpand = vi.fn();
+      const sub = fixtureSubgraph(2);
+      sub.nodes.push({
+        node_key: "key-cat",
+        node: { entity_id: null, name: "Cat", label: "Category", is_bridge: true, kb_degree: null, specificity: 3 },
+      });
+      render(
+        <ConnectionGraph
+          model={buildSubgraphModel(sub)}
+          tableId="t"
+          summary="s"
+          updateMode="incremental"
+          onNodeExpand={onNodeExpand}
+        />,
+      );
+      await waitFor(() => expect(fake.layoutCalls).toHaveLength(1));
+      return { cy: fake.instances[0]!, onNodeExpand, container: screen.getByTestId("connection-graph") };
+    }
+
+    it("expands the node last tapped when the browser reports a double-click, and ignores one without an entity id", async () => {
+      const { cy, onNodeExpand, container } = await mountWithCategory();
+      cy.emit("tap", "key-cat");
+      fireEvent.doubleClick(container);
+      expect(onNodeExpand).not.toHaveBeenCalled();
+      cy.emit("tap", "key-n1");
+      fireEvent.doubleClick(container);
+      expect(onNodeExpand).toHaveBeenCalledExactlyOnceWith("n1");
     });
-    render(
-      <ConnectionGraph
-        model={buildSubgraphModel(sub)}
-        tableId="t"
-        summary="s"
-        updateMode="incremental"
-        onNodeExpand={onNodeExpand}
-      />,
-    );
-    await waitFor(() => expect(fake.layoutCalls).toHaveLength(1));
-    fake.instances[0]!.emit("dbltap", "key-cat");
-    expect(onNodeExpand).not.toHaveBeenCalled();
-    fake.instances[0]!.emit("dbltap", "key-n1");
-    expect(onNodeExpand).toHaveBeenCalledExactlyOnceWith("n1");
+
+    it("expands once for one tap and one double-click, and not again without a new tap", async () => {
+      const { cy, onNodeExpand, container } = await mountWithCategory();
+      cy.emit("tap", "key-n1");
+      fireEvent.doubleClick(container);
+      fireEvent.doubleClick(container);
+      expect(onNodeExpand).toHaveBeenCalledTimes(1);
+    });
+
+    it("does not expand when the last tap was on the background or an edge", async () => {
+      const { cy, onNodeExpand, container } = await mountWithCategory();
+      cy.emit("tap", "key-n1");
+      cy.emit("tap");
+      fireEvent.doubleClick(container);
+      expect(onNodeExpand).not.toHaveBeenCalled();
+    });
+
+    it("no longer expands on Cytoscape's own dbltap", async () => {
+      const { cy, onNodeExpand } = await mountWithCategory();
+      cy.emit("tap", "key-n1");
+      cy.emit("dbltap", "key-n1");
+      expect(onNodeExpand).not.toHaveBeenCalled();
+    });
   });
 });

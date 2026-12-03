@@ -5,6 +5,8 @@
  * state is never carried by colour alone (the checked option is also bold + bordered).
  */
 
+import { SegmentedRadio } from "../SegmentedRadio";
+
 export type GraphMode = "connect" | "explore";
 
 interface GraphModeToggleProps {
@@ -19,28 +21,12 @@ const OPTIONS: { value: GraphMode; label: string }[] = [
 
 export function GraphModeToggle({ mode, onChange }: GraphModeToggleProps) {
   return (
-    <fieldset className="flex items-center gap-2">
-      <legend className="sr-only">Graph mode</legend>
-      {OPTIONS.map(({ value, label }) => (
-        <label
-          key={value}
-          className={`cursor-pointer rounded-md border px-3 py-1 text-sm focus-within:ring-2 focus-within:ring-indigo-600 ${
-            mode === value
-              ? "border-indigo-700 bg-indigo-50 font-semibold text-indigo-900"
-              : "border-slate-300 text-slate-700"
-          }`}
-        >
-          <input
-            type="radio"
-            name="graph-mode"
-            value={value}
-            checked={mode === value}
-            onChange={() => onChange(value)}
-            className="sr-only"
-          />
-          {label}
-        </label>
-      ))}
-    </fieldset>
+    <SegmentedRadio
+      name="graph-mode"
+      legend="Graph mode"
+      options={OPTIONS}
+      value={mode}
+      onChange={onChange}
+    />
   );
 }

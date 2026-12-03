@@ -11,7 +11,7 @@ All data is synthetic (placeholder entities, generated video ids) and removed af
 from __future__ import annotations
 
 import uuid
-from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable
 from typing import Any
 
 import pytest
@@ -22,21 +22,19 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from chronovista.db.models import Channel as ChannelDB
 from chronovista.db.models import EntityMention as EntityMentionDB
 from chronovista.db.models import EntityPairProximity as EntityPairProximityDB
-from chronovista.db.models import NamedEntity as NamedEntityDB
 from chronovista.db.models import ProximityScopeState as ProximityScopeStateDB
 from chronovista.db.models import TranscriptSegment as TranscriptSegmentDB
-from chronovista.db.models import UserLanguagePreference as UserLanguagePreferenceDB
 from chronovista.db.models import Video as VideoDB
-from chronovista.db.models import VideoTranscript as VideoTranscriptDB
+from tests.factories.proximity_seed import (
+    CommittedWorld as World,
+)
 from tests.factories.proximity_seed import (
     measure_scope,
     seed_entity,
     seed_exclusion,
     seed_mention,
-    seed_preference,
     seed_scope_state,
     seed_segment,
-    seed_timed_comentions,
     seed_title_mention,
     seed_video,
 )
@@ -45,111 +43,6 @@ pytestmark = pytest.mark.asyncio
 
 URL = "/api/v1/graph/connect/passages"
 _RUN = uuid.uuid4().hex[:6]
-
-
-class World:
-    """Seeds committed, self-cleaning data and remembers what to remove."""
-
-    def __init__(self, factory: async_sessionmaker[AsyncSession]) -> None:
-        self.factory = factory
-        self.entities: list[uuid.UUID] = []
-        self.videos: list[str] = []
-        self.user_id = f"test-{_RUN}"
-        self._n = 0
-
-    def video_id(self) -> str:
-        self._n += 1
-        video_id = f"p{_RUN}{self._n:03d}"
-        self.videos.append(video_id)
-        return video_id
-
-    async def pair(self, *, a_is_lo: bool | None = None) -> tuple[uuid.UUID, uuid.UUID]:
-        """Two fresh entities. ``a_is_lo`` fixes which one the records store first
-        (canonical order); by default it is whatever the ids happen to sort to."""
-        async with self.factory() as session:
-            a = await seed_entity(session, unique=True)
-            b = await seed_entity(session, unique=True)
-            await session.commit()
-        self.entities += [a, b]
-        if a_is_lo is not None and (a < b) != a_is_lo:
-            a, b = b, a
-        return a, b
-
-    async def entity(self) -> uuid.UUID:
-        async with self.factory() as session:
-            entity_id = await seed_entity(session, unique=True)
-            await session.commit()
-        self.entities.append(entity_id)
-        return entity_id
-
-    async def comentions(
-        self,
-        a: uuid.UUID,
-        b: uuid.UUID,
-        moments: Sequence[tuple[float, float]],
-        *,
-        video_id: str | None = None,
-        language_code: str = "en",
-        create_video: bool = True,
-    ) -> str:
-        video_id = video_id or self.video_id()
-        async with self.factory() as session:
-            await seed_timed_comentions(
-                session,
-                entity_a=a,
-                entity_b=b,
-                video_id=video_id,
-                moments=moments,
-                language_code=language_code,
-                create_video=create_video,
-            )
-            await session.commit()
-        return video_id
-
-    async def prefer(self, *preferences: tuple[str, str, int]) -> str:
-        """Seed this test user's language preferences: (language, type, priority)."""
-        async with self.factory() as session:
-            for language_code, preference_type, priority in preferences:
-                await seed_preference(
-                    session,
-                    user_id=self.user_id,
-                    language_code=language_code,
-                    preference_type=preference_type,
-                    priority=priority,
-                )
-            await session.commit()
-        return self.user_id
-
-    async def cleanup(self) -> None:
-        async with self.factory() as session:
-            await session.execute(
-                delete(UserLanguagePreferenceDB).where(
-                    UserLanguagePreferenceDB.user_id == self.user_id
-                )
-            )
-            await session.execute(
-                delete(ProximityScopeStateDB).where(
-                    ProximityScopeStateDB.video_id.in_(self.videos)
-                )
-            )
-            # Entity delete cascades mentions, exclusions and proximity rows.
-            await session.execute(
-                delete(NamedEntityDB).where(NamedEntityDB.id.in_(self.entities))
-            )
-            await session.execute(
-                delete(TranscriptSegmentDB).where(
-                    TranscriptSegmentDB.video_id.in_(self.videos)
-                )
-            )
-            await session.execute(
-                delete(VideoTranscriptDB).where(
-                    VideoTranscriptDB.video_id.in_(self.videos)
-                )
-            )
-            await session.execute(
-                delete(VideoDB).where(VideoDB.video_id.in_(self.videos))
-            )
-            await session.commit()
 
 
 @pytest.fixture

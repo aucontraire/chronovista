@@ -14,6 +14,7 @@ import {
   ReviewStatusBadge,
   VERDICT_BADGES,
 } from "../components/relationship/RelationshipCandidateRow";
+import { SegmentedRadio } from "../components/SegmentedRadio";
 import { SkipLink } from "../components/SkipLink";
 import {
   useRelationshipCandidates,
@@ -162,36 +163,19 @@ export function RelationshipCandidatesPage() {
           </p>
         )}
 
-        <fieldset className="mb-4">
-          <legend className="text-sm font-medium text-gray-700 mb-1">
-            Review status
-          </legend>
-          <div className="inline-flex rounded-lg border border-gray-300 overflow-hidden">
-            {REVIEW_OPTIONS.map((o) => (
-              <label
-                key={o.value}
-                className={`px-4 py-2 text-sm font-medium cursor-pointer focus-within:ring-2 focus-within:ring-inset focus-within:ring-indigo-500 ${
-                  review === o.value
-                    ? "bg-indigo-600 text-white"
-                    : "bg-white text-gray-700 hover:bg-gray-50"
-                }`}
-              >
-                <input
-                  type="radio"
-                  name="review-filter"
-                  value={o.value}
-                  checked={review === o.value}
-                  onChange={() => {
-                    setReview(o.value);
-                    setOffset(0);
-                  }}
-                  className="sr-only"
-                />
-                {o.label}
-              </label>
-            ))}
-          </div>
-        </fieldset>
+        <SegmentedRadio
+          name="review-filter"
+          legend="Review status"
+          legendVisible
+          variant="joined"
+          className="mb-4"
+          options={REVIEW_OPTIONS}
+          value={review}
+          onChange={(value) => {
+            setReview(value);
+            setOffset(0);
+          }}
+        />
 
         <fieldset className="mb-4">
           <legend className="text-sm font-medium text-gray-700 mb-1">
@@ -222,7 +206,7 @@ export function RelationshipCandidatesPage() {
                     className="sr-only"
                   />
                   <span aria-hidden="true">{`${badge?.glyph ?? ""} `}</span>
-                  {v}
+                  {badge?.label ?? v}
                 </label>
               );
             })}

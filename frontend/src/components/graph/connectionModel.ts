@@ -17,7 +17,14 @@ import type {
   GraphEdge,
   GraphNode,
   GraphSubgraph,
+  PairPassages,
+  ProximityEdgeDetail,
+  ProximityPairStatus,
+  ProximityPartner,
+  VerdictCategory,
 } from "../../api/graph";
+import { VERDICT_BADGES } from "../relationship/RelationshipCandidateRow";
+import { plural } from "./proximityCopy";
 
 export type NodeRole = "endpoint-a" | "endpoint-b" | "category" | "bridge" | "entity";
 
@@ -34,6 +41,13 @@ export interface ModelNode {
   size: number;
 }
 
+/**
+ * What an Explore edge reads as. Extends the backend Connect kinds with two display-only kinds so
+ * the proximity layer and the remaining co-occurrence layer never read as the transcript edge
+ * Connect still shows (FR-002).
+ */
+export type ExploreKind = ConnectionKind | "transcript_proximity" | "co_occurrence_mixed";
+
 export interface ModelEdge {
   id: string;
   source: string;
@@ -41,12 +55,14 @@ export interface ModelEdge {
   edgeType: string;
   /** Human-readable relationship label. */
   relationship: string;
-  kind: ConnectionKind;
+  kind: ExploreKind;
   overlay: boolean;
   /** A human-confirmed reviewed relationship (not an inferred chain) — rendered distinctly. */
   reviewed?: boolean;
   /** Explore only: the backend-assigned trust layer, carried through untouched (FR-024). */
   layer?: EdgeLayer;
+  /** Explore only: the proximity layer's per-pair detail, set exactly on proximity edges. */
+  proximity?: ProximityEdgeDetail;
 }
 
 export interface ConnectionModel {
@@ -84,17 +100,61 @@ export function nodeId(node: GraphNode): string {
 
 /** "IN_CATEGORY" -> "in category". */
 export function relationshipLabel(edgeType: string): string {
+  if (edgeType === "CO_OCCURS_TRANSCRIPT") return "mentioned in the same videos";
   return edgeType.replace(/_/g, " ").toLowerCase();
 }
 
-export const KIND_LABELS: Record<ConnectionKind, string> = {
+export function videoCountLabel(count: number): string {
+  return plural(count, "video", "videos");
+}
+
+/** "reviewed: coincidence": the non-colour cue for a reviewed pair (FR-006, FR-014). */
+export function verdictLabel(verdict: VerdictCategory): string {
+  return `reviewed: ${VERDICT_BADGES[verdict]?.label ?? verdict}`;
+}
+
+/**
+ * Whether a pair's status says the current settings do not match it. A pair with no counted
+ * partner whose transcripts are still being recomputed is not a mismatch: nothing is known yet.
+ * `panelState` is the evidence panel's own reading of the pair: `null` means it has none yet, and a
+ * pair not yet computed there is not a mismatch either; omit it where there is no panel.
+ */
+export function isOutsideSettings(
+  status: ProximityPairStatus | undefined,
+  panelState?: PairPassages["state"] | null,
+): boolean {
+  if (!status || status.matches) return false;
+  if (status.partner === null && status.pending_transcripts > 0) return false;
+  return panelState !== null && panelState !== "not_computed";
+}
+
+/**
+ * A proximity edge's canvas label: its video count, then any review verdict, then "outside current
+ * settings" and "updating". An added partner whose count is not known shows none.
+ */
+export function proximityEdgeLabel(detail: ProximityEdgeDetail): string {
+  const parts: string[] = [];
+  if (!detail.uncounted) {
+    parts.push(videoCountLabel(detail.video_count));
+    if (detail.verdict) parts.push(verdictLabel(detail.verdict));
+  } else if (!detail.outside_settings) {
+    parts.push("count loading");
+  }
+  if (detail.outside_settings) parts.push("outside current settings");
+  if (detail.updating) parts.push("updating");
+  return parts.join(" · ");
+}
+
+export const KIND_LABELS: Record<ExploreKind, string> = {
   asserted: "Knowledge-base path",
   shared_referent: "Shared referent",
   shared_category: "Shared category",
-  co_occurrence_transcript: "Co-occurrence (transcripts)",
+  co_occurrence_transcript: "Mentioned in the same videos",
   co_occurrence_titledesc: "Co-occurrence (titles/descriptions)",
   co_occurrence_tags: "Co-occurrence (tags)",
   co_occurrence_manual: "Co-occurrence (manual)",
+  transcript_proximity: "Transcript proximity",
+  co_occurrence_mixed: "Co-occurrence (titles, descriptions, tags, manual)",
 };
 
 export function buildConnectionModel(connection: GraphConnection): ConnectionModel {
@@ -230,7 +290,8 @@ export function collapseParallelOverlays(edges: ModelEdge[]): ModelEdge[] {
 export const LAYER_LABELS: Record<EdgeLayer, string> = {
   verified: "Verified relationship (knowledge base)",
   category: "Shared category",
-  co_occurrence: "Co-occurrence hint (appear together; not a knowledge-base fact)",
+  co_occurrence: "Co-occurrence (titles, descriptions, tags, manual)",
+  proximity: "Transcript proximity",
 };
 
 /**
@@ -243,13 +304,18 @@ export const LAYER_LABELS: Record<EdgeLayer, string> = {
  */
 /** Composite edge identity: dedupes merged expansions and keeps parallel layers distinct. */
 export function edgeKey(e: GraphEdge): string {
+  // A proximity pair is undirected: one edge per pair however an expansion orders its ends.
+  if (e.layer === "proximity") {
+    return `${[e.source_key, e.target_key].sort().join("|")}|${e.edge_type}|${e.layer}`;
+  }
   return `${e.source_key}|${e.target_key}|${e.edge_type}|${e.layer}`;
 }
 
-const LAYER_KIND: Record<EdgeLayer, ConnectionKind> = {
+const LAYER_KIND: Record<EdgeLayer, ExploreKind> = {
   verified: "asserted",
   category: "shared_category",
-  co_occurrence: "co_occurrence_transcript",
+  co_occurrence: "co_occurrence_mixed",
+  proximity: "transcript_proximity",
 };
 
 export function buildSubgraphModel(subgraph: GraphSubgraph): ConnectionModel {
@@ -291,10 +357,12 @@ export function buildSubgraphModel(subgraph: GraphSubgraph): ConnectionModel {
       source,
       target,
       edgeType: e.edge_type,
-      relationship: relationshipLabel(e.edge_type),
+      relationship:
+        e.layer === "proximity" ? "mentioned close together" : relationshipLabel(e.edge_type),
       kind: LAYER_KIND[e.layer],
       overlay: e.layer === "co_occurrence",
       layer: e.layer,
+      ...(e.proximity ? { proximity: e.proximity } : {}),
     };
   });
 
@@ -311,13 +379,16 @@ export interface MergedNeighborhood {
   subgraph: GraphSubgraph;
   /** Expansions refused because merging them would pass the ceiling (FR-008). */
   refused: number;
+  /** Aligned with the inputs: whether each was merged (false when absent or refused). */
+  accepted: boolean[];
   /** True when the ceiling is reached or an expansion was refused. */
   atCeiling: boolean;
 }
 
 /**
  * Client-side accumulation of expansions into the base neighborhood (FR-020/FR-008). Nodes are
- * deduped by `node_key`, edges by {@link edgeKey}. An expansion that would take the node count
+ * deduped by `node_key`, edges by {@link edgeKey}; an edge already present is kept, so a later
+ * input never changes what the graph already draws for a pair. An expansion that would take the node count
  * past `ceiling` is refused whole: nothing already shown is ever dropped. `total_available`
  * grows by the nodes added plus each expansion's own unseen remainder.
  */
@@ -331,19 +402,21 @@ export function mergeExpansions(
   let total = base.total_available;
   let truncated = base.truncated;
   let refused = 0;
+  const accepted = expansions.map(() => false);
 
-  for (const exp of expansions) {
-    if (!exp) continue;
+  expansions.forEach((exp, i) => {
+    if (!exp) return;
     const incoming = exp.nodes.filter((n) => !nodes.has(n.node_key));
     if (nodes.size + incoming.length > ceiling) {
       refused += 1;
-      continue;
+      return;
     }
+    accepted[i] = true;
     for (const n of incoming) nodes.set(n.node_key, n);
-    for (const e of exp.edges) edges.set(edgeKey(e), e);
+    for (const e of exp.edges) if (!edges.has(edgeKey(e))) edges.set(edgeKey(e), e);
     total += incoming.length + Math.max(0, exp.total_available - exp.nodes.length);
     truncated = truncated || exp.truncated;
-  }
+  });
 
   return {
     subgraph: {
@@ -354,7 +427,56 @@ export function mergeExpansions(
       total_available: Math.max(total, nodes.size),
     },
     refused,
+    accepted,
     atCeiling: refused > 0 || nodes.size >= ceiling,
+  };
+}
+
+/**
+ * A partner the user added from the companion list, as a one-node, one-edge expansion of the seed
+ * it was listed under, so it merges through {@link mergeExpansions} like any other expansion.
+ * `flags` marks an edge whose count is not known, or whose pair the settings no longer match.
+ */
+export function partnerPinSubgraph(
+  seedKey: string,
+  partner: ProximityPartner,
+  flags: Pick<ProximityEdgeDetail, "uncounted" | "outside_settings"> = {},
+): GraphSubgraph {
+  return {
+    nodes: [
+      {
+        node_key: partner.node_key,
+        node: {
+          entity_id: partner.entity_id,
+          name: partner.name,
+          label: partner.entity_type,
+          is_bridge: false,
+          kb_degree: null,
+          specificity: null,
+        },
+      },
+    ],
+    edges: [
+      {
+        source_key: seedKey,
+        target_key: partner.node_key,
+        edge_type: "PROXIMITY",
+        layer: "proximity",
+        forward: true,
+        specificity: null,
+        proximity: {
+          video_count: partner.video_count,
+          closest_gap_seconds: partner.closest_gap_seconds,
+          verdict: partner.verdict,
+          updating: partner.updating,
+          ...flags,
+        },
+      },
+    ],
+    truncated: false,
+    total_available: 1,
+    seeds: [],
+    at_ceiling: false,
   };
 }
 

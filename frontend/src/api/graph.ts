@@ -148,6 +148,10 @@ export interface MentionRef {
 /** The four proximity windows, in seconds (spec FR-006). */
 export const PROXIMITY_WINDOWS = [15, 30, 60, 120] as const;
 export type ProximityWindow = (typeof PROXIMITY_WINDOWS)[number];
+export const PROXIMITY_WINDOW_OPTIONS = PROXIMITY_WINDOWS.map((value) => ({
+  value,
+  label: `${value} s`,
+}));
 export const DEFAULT_PROXIMITY_WINDOW: ProximityWindow = 30;
 
 /** One co-mention of a passage, by time only (a passage's "other moments"). */
@@ -301,7 +305,92 @@ export async function fetchFartherVideos(
 // Mirrors the `GET /graph/neighborhood` response. Keep field names identical.
 
 /** Trust layer, assigned by the backend; never re-derive it from `edge_type` (FR-024). */
-export type EdgeLayer = "verified" | "category" | "co_occurrence";
+export type EdgeLayer =
+  | "verified"
+  | "category"
+  | "co_occurrence"
+  | "proximity";
+
+// --- Transcript proximity layer (Feature 123) -------------------------------
+// Mirrors `ProximityLayerSummary` and friends in `models/connection_evidence.py`.
+
+export type ProximityLayerState =
+  | "partners"
+  | "no_match"
+  | "no_partner_in_window"
+  | "no_transcript"
+  | "not_computed";
+
+export type VerdictCategory =
+  | "associated_with"
+  | "co_cast"
+  | "covers"
+  | "coincidence"
+  | "artifact";
+
+export interface ProximitySettings {
+  window_seconds: ProximityWindow;
+  min_videos: number;
+  /** `null` means "Any". */
+  max_videos: number | null;
+  exclude_related: boolean;
+  hide_reviewed: boolean;
+}
+
+export interface ProximityPartner {
+  entity_id: string;
+  name: string;
+  entity_type: string;
+  node_key: string;
+  video_count: number;
+  closest_gap_seconds: number;
+  verdict: VerdictCategory | null;
+  updating: boolean;
+}
+
+export interface ProximityLayerSummary {
+  entity_id: string;
+  settings: ProximitySettings;
+  state: ProximityLayerState;
+  at_window: number;
+  matched: number;
+  shown: number;
+  max_video_count: number;
+  pending_transcripts: number;
+  failed_transcripts: number;
+}
+
+export interface ProximityPartnerPage {
+  summary: ProximityLayerSummary;
+  items: ProximityPartner[];
+  limit: number;
+  offset: number;
+  total: number;
+}
+
+export interface ProximityEdgeDetail {
+  video_count: number;
+  closest_gap_seconds: number;
+  verdict: VerdictCategory | null;
+  updating: boolean;
+  /** Client-only, on an added partner's edge: no current count is known, so none is shown. */
+  uncounted?: boolean;
+  /** Client-only, on an added partner's edge: the current settings do not match the pair. */
+  outside_settings?: boolean;
+}
+
+/** Mirrors `ProximityPairStatus`: one pair read exactly as the evidence panel reads it (P4). */
+export interface ProximityPairStatus {
+  entity_id: string;
+  partner_id: string;
+  settings: ProximitySettings;
+  /** The pair at the window whatever the range and relationship filters; null when it has none. */
+  partner: ProximityPartner | null;
+  /** Whether the pair passes the current settings (range and filters). */
+  matches: boolean;
+  pending_transcripts: number;
+  failed_transcripts: number;
+}
 
 export interface GraphEdge {
   source_key: string;
@@ -310,6 +399,8 @@ export interface GraphEdge {
   layer: EdgeLayer;
   forward: boolean;
   specificity: number | null;
+  /** Set exactly on a `proximity` edge. */
+  proximity?: ProximityEdgeDetail | null;
 }
 
 export interface SubgraphNode {
@@ -325,7 +416,26 @@ export interface GraphSubgraph {
   total_available: number;
   seeds: string[];
   at_ceiling: boolean;
+  /** One summary per explored seed when the proximity layer was requested. */
+  proximity?: ProximityLayerSummary[];
 }
+
+/** Request-side proximity settings; `maxVideos: null` means "Any". */
+export interface ProximityRequest {
+  window: ProximityWindow;
+  minVideos: number;
+  maxVideos: number | null;
+  excludeRelated: boolean;
+  hideReviewed: boolean;
+}
+
+export const DEFAULT_PROXIMITY_REQUEST: ProximityRequest = {
+  window: DEFAULT_PROXIMITY_WINDOW,
+  minVideos: 1,
+  maxVideos: null,
+  excludeRelated: false,
+  hideReviewed: false,
+};
 
 export interface NeighborhoodParams {
   seeds: string[];
@@ -335,10 +445,22 @@ export interface NeighborhoodParams {
   /** Edge-layer/type filter, sent as repeated `edge_types` params. */
   edgeTypes?: string[] | undefined;
   maxCategorySize?: number | undefined;
+  /** Sent only when `edgeTypes` includes `proximity`; defaults to {@link DEFAULT_PROXIMITY_REQUEST}. */
+  proximity?: ProximityRequest | undefined;
+  /** Transcript partners drawn per explored seed; sent only with the proximity layer. */
+  proximityLimit?: number | undefined;
+}
+
+function setProximitySettings(params: URLSearchParams, p: ProximityRequest): void {
+  params.set("window", String(p.window));
+  params.set("min_videos", String(p.minVideos));
+  if (p.maxVideos !== null) params.set("max_videos", String(p.maxVideos));
+  if (p.excludeRelated) params.set("exclude_related", "true");
+  if (p.hideReviewed) params.set("hide_reviewed", "true");
 }
 
 export async function fetchNeighborhood(
-  { seeds, radius, limit, ceiling, edgeTypes, maxCategorySize }: NeighborhoodParams,
+  { seeds, radius, limit, ceiling, edgeTypes, maxCategorySize, proximity, proximityLimit }: NeighborhoodParams,
   signal?: AbortSignal,
 ): Promise<GraphSubgraph> {
   const params = new URLSearchParams();
@@ -350,7 +472,49 @@ export async function fetchNeighborhood(
   if (maxCategorySize !== undefined) {
     params.set("max_category_size", String(maxCategorySize));
   }
+  if (edgeTypes?.includes("proximity")) {
+    setProximitySettings(params, proximity ?? DEFAULT_PROXIMITY_REQUEST);
+    if (proximityLimit !== undefined) params.set("proximity_limit", String(proximityLimit));
+  }
   return apiFetch<GraphSubgraph>(`/graph/neighborhood?${params.toString()}`, {
+    timeout: 30000,
+    ...(signal !== undefined ? { externalSignal: signal } : {}),
+  });
+}
+
+export interface ProximityPartnersParams {
+  entity: string;
+  settings: ProximityRequest;
+  limit?: number | undefined;
+  offset?: number | undefined;
+}
+
+export async function fetchProximityPartners(
+  { entity, settings, limit, offset }: ProximityPartnersParams,
+  signal?: AbortSignal,
+): Promise<ProximityPartnerPage> {
+  const params = new URLSearchParams({ entity });
+  setProximitySettings(params, settings);
+  if (limit !== undefined) params.set("limit", String(limit));
+  if (offset !== undefined) params.set("offset", String(offset));
+  return apiFetch<ProximityPartnerPage>(`/graph/proximity/partners?${params.toString()}`, {
+    ...(signal !== undefined ? { externalSignal: signal } : {}),
+  });
+}
+
+export interface ProximityPairParams {
+  a: string;
+  b: string;
+  settings: ProximityRequest;
+}
+
+export async function fetchProximityPair(
+  { a, b, settings }: ProximityPairParams,
+  signal?: AbortSignal,
+): Promise<ProximityPairStatus> {
+  const params = new URLSearchParams({ a, b });
+  setProximitySettings(params, settings);
+  return apiFetch<ProximityPairStatus>(`/graph/proximity/pair?${params.toString()}`, {
     timeout: 30000,
     ...(signal !== undefined ? { externalSignal: signal } : {}),
   });

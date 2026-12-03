@@ -318,6 +318,20 @@ class _EvMention(NamedTuple):
     start_time: float
 
 
+def positioned_transcript_mention() -> ColumnElement[bool]:
+    """A transcript mention with a position: transcript-sourced, segment-linked, with a language.
+
+    Positioned, not qualifying (a superset of the shared evidence rule). The scopes an entity's
+    proximity evidence can come from, for the pair (:func:`co_positioned_scopes`) and per entity
+    (``entity_pair_proximity_repository``), are both built on this one predicate (Feature 123).
+    """
+    return and_(
+        EntityMentionDB.mention_source == "transcript",
+        EntityMentionDB.segment_id.is_not(None),
+        EntityMentionDB.language_code.is_not(None),
+    )
+
+
 def co_positioned_scopes(
     entity_a: uuid.UUID, entity_b: uuid.UUID
 ) -> CompoundSelect[tuple[str, str]]:
@@ -330,10 +344,7 @@ def co_positioned_scopes(
 
     def positioned(entity_id: uuid.UUID) -> Select[Any]:
         return select(EntityMentionDB.video_id, EntityMentionDB.language_code).where(
-            EntityMentionDB.entity_id == entity_id,
-            EntityMentionDB.mention_source == "transcript",
-            EntityMentionDB.segment_id.is_not(None),
-            EntityMentionDB.language_code.is_not(None),
+            EntityMentionDB.entity_id == entity_id, positioned_transcript_mention()
         )
 
     return positioned(entity_a).intersect(positioned(entity_b))
@@ -3732,6 +3743,20 @@ class EntityMentionRepository(
                 excluded.entity_id.is_(None),
             )
         )
+
+    async def has_qualifying_transcript_mention(
+        self, session: AsyncSession, entity_id: uuid.UUID
+    ) -> bool:
+        """Whether the entity has any transcript mention the shared rule counts as evidence.
+
+        Read through :meth:`pair_qualifying_mentions`, so an entity whose positioned mentions
+        are all excluded, or none reads as a visible name, has none. The graph layer uses it to
+        say "no transcript evidence" rather than "not computed" (Feature 123, FR-027).
+        """
+        found = await session.execute(
+            EntityMentionRepository.pair_qualifying_mentions([entity_id]).limit(1)
+        )
+        return found.first() is not None
 
     async def passage_texts(
         self,

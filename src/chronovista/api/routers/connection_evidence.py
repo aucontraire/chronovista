@@ -51,7 +51,7 @@ def _check_window(window: int) -> int:
     return window
 
 
-_WindowParam = Annotated[
+WindowParam = Annotated[
     int,
     Query(
         description="seconds between the two mentions' starts: 15, 30, 60 or 120",
@@ -69,7 +69,7 @@ _WindowParam = Annotated[
 async def pair_passages(
     a: uuid.UUID = Query(..., description="first entity id"),
     b: uuid.UUID = Query(..., description="second entity id"),
-    window: _WindowParam = 30,
+    window: WindowParam = 30,
     limit: int = Query(12, ge=1, le=50, description="max videos per page"),
     offset: int = Query(
         0, ge=0, description="pagination offset over the ordered videos"
@@ -105,7 +105,7 @@ async def pair_passages(
 async def pair_farther_videos(
     a: uuid.UUID = Query(..., description="first entity id"),
     b: uuid.UUID = Query(..., description="second entity id"),
-    window: _WindowParam = 30,
+    window: WindowParam = 30,
     limit: int = Query(20, ge=1, le=100, description="max videos per page"),
     offset: int = Query(
         0, ge=0, description="pagination offset over the ordered videos"

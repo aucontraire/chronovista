@@ -69,7 +69,7 @@ Entity A  ↔  Entity B
   shared category: via «A narrow shared category»  (score 47.8)
   listed by connection kind; a score ranks within its kind, not across
   co-occurrence (distinct channels, listed by type — not ranked):
-  discussed alongside (transcript): Entity A —[CO_OCCURS_TRANSCRIPT]→ Entity B
+  mentioned in the same videos (transcript): Entity A —[CO_OCCURS_TRANSCRIPT]→ Entity B
 ```
 
 ## Read the result honestly
@@ -92,7 +92,7 @@ A few deliberate choices make the output trustworthy rather than impressive:
 
 ```
 Entity A  ↔  Entity B
-  discussed alongside (transcript): Entity A —[CO_OCCURS_TRANSCRIPT]→ Entity B
+  mentioned in the same videos (transcript): Entity A —[CO_OCCURS_TRANSCRIPT]→ Entity B
   no asserted KB path within 4 hops — KB coverage: «Entity A» 1, «Entity B» 40 edges
   ↳ «Entity A» is barely in the knowledge base — likely an enrichment gap, not a stated non-relationship
 ```
@@ -274,6 +274,8 @@ or *no passage within* the chosen window (with the farther-apart videos, if any)
 
 The panel reflects your **live** library, while the graph edges are a periodic snapshot. Just after
 you exclude a false mention, the panel drops it before the edges do, until the next graph rebuild.
+The exception is Explore's **Transcript proximity** layer, which reads the live library like the panel
+and agrees with it.
 
 To act on a false match you spot here, exclude it with the existing entity–video exclusion tooling;
 the next graph rebuild then drops it from the edges too.
@@ -293,8 +295,12 @@ result looks, rather than one pruned thread.
   its own:
     - **Verified** — a knowledge-base fact (or a human-reviewed relationship). Solid, prominent.
     - **Category** — a shared Wikipedia category. Dashed, de-emphasized.
-    - **Co-occurrence** — the two were merely *discussed together*; **not** a stated relationship.
-      Faint, dotted, a distinct colour — and **off by default**. Turn it on deliberately.
+    - **Co-occurrence (titles, descriptions, tags, manual)** — the two appear together in video
+      titles or descriptions, in tags, or by a manual link; **not** a stated relationship. Faint,
+      dotted, a distinct colour — and **off by default**. Turn it on deliberately.
+    - **Transcript proximity** — the two are mentioned close together in your transcripts. A
+      dash-dot line, **off by default**. See
+      [Find transcript associations in Explore](#find-transcript-associations-in-explore).
   The styling never relies on colour alone, so a co-occurrence hint can't be mistaken for a fact.
 - **Grow outward.** Double-click a node — or use the **Expand** control in the table row (the
   keyboard path) — to add that entity's neighbors *in place*, without disturbing the layout you've
@@ -315,14 +321,179 @@ result looks, rather than one pruned thread.
   layout. (A full page reload still re-lays out, and nodes you expanded aren't restored across
   navigation yet.)
 
-Explore is strictly read-only: it draws only relationships already in the graph and never infers a
-new one — that is a separate, deliberately-not-built capability.
+Explore is strictly read-only: it draws only relationships already in the graph, plus the
+transcript proximity measurements below, and never infers a new one — that is a separate,
+deliberately-not-built capability.
+
+### Find transcript associations in Explore
+
+The transcript proximity layer shows which entities are discussed close together with the ones you
+are exploring, including pairs the imported knowledge base does not link. It shows evidence, not a
+relationship: an edge means "mentioned within this many seconds of each other, in this many
+videos", and you decide what that means by reading the passages.
+
+**Turn it on.** In Explore, tick **Transcript proximity** in the layer list. The graph draws an edge
+from each explored entity (a chosen entity, or a node you expanded) to every partner that passes the
+current settings. Each edge is labelled with its number of supporting videos, for example
+*"3 videos"*. A partner discussed with Quade Marlowe in a single video is drawn like any other: there
+is no minimum.
+
+The layer's controls appear while it is on:
+
+- **Graph window: mentioned within** — 15, 30, 60 or 120 seconds, 30 by default, measured between the
+  starts of the two mentions. This is the same setting as the evidence panel's **Mentioned within**:
+  change it in either place and both follow.
+- **Supporting videos** — how many distinct videos a pair needs. Use a preset (**One video**,
+  **1–2 videos**, **All**) or the two sliders, **Minimum videos** and **Maximum videos**. The sliders
+  run from 1 to the largest count among the current partners; the maximum slider's last step is
+  **Any**. When the sliders match no preset, no preset is selected. The default is 1 to Any. The value
+  beside a slider follows it as you drag, but the graph changes only when you **release** it (or lift
+  the arrow key), so one drag is one update rather than one per step.
+- **No direct imported relationship** — hides the transcript edge to a partner when this library's
+  imported relationships link the two entities directly, in either direction, or when you reviewed
+  the pair as a real relationship (*associated with*, *covers*, *co-cast*). A shared category or a
+  path through a third entity does not hide a pair; only a direct relationship does. The filter acts
+  on the transcript layer only: a partner that another layer draws, such as the reviewed
+  relationship itself, stays on the graph without its transcript edge. Its help text ends *"Checked
+  against this library's data, not the outside sources"*: see the note below.
+- **Hide transcript edges of pairs I've reviewed** — hides the transcript edge of every reviewed
+  pair, whatever the verdict. It works with or without the filter above. Edges in other layers
+  stay: a pair you reviewed as coincidence also appears in the co-occurrence layer as a dotted
+  edge labelled *"reviewed: coincidence"* (drawn from the copy of your reviews taken at the last
+  graph reload), and this toggle does not hide it.
+
+A sentence under the controls says what the graph is showing, for example *"Pairs mentioned within
+30 s of each other, in 1–2 videos, without a direct imported relationship."*
+
+**Why "No direct imported relationship" matters.** Partners are ordered by number of supporting
+videos, highest first, and the controls say so (*"Ordered by number of videos"*). That is video
+recurrence, not relevance. Broad topics you already know, such as Harbor Policy, are mentioned
+alongside almost everyone and so come first. The filter removes what the library already explains,
+so the associations it lacks move up. Ties are broken by the closest gap, then by name, so the same
+data and settings always give the same order.
+
+**Reviewed pairs.** A pair you reviewed on the relationship-candidates page carries a badge in its
+label, for example *"3 videos · reviewed: coincidence"*, whatever the filter state. Pairs reviewed as
+*coincidence* or *artifact* stay visible under the filter, with that badge, because those verdicts
+were judged on titles and descriptions only, not on what the transcripts show. Reviews exist only for
+pairs sharing five or more videos, so a one-video pair is never badged or hidden as reviewed.
+
+!!! note "The filter reads current library data"
+    The filter checks the relationships imported into this library now, not the outside sources
+    (Wikidata itself may know a link this library has not imported yet), and not the graph's last
+    export. Just after an enrichment and before the next
+    `make graph-reload`, it can hide a partner whose imported edge is not drawn yet.
+
+**Partners not in the exported graph.** A partner is drawn even when it is not in the exported graph,
+with its name and type from the library. That happens when it has no Wikidata grounding and was never
+in a pair sharing two or more videos, or when it was created after the last export. Such a node has no
+imported edges or categories to show. Expanding it, with the layer on, shows its own transcript
+partners.
+
+**How many are shown.** Each explored entity draws up to 60 transcript partners, in the order above.
+The other layers keep their own limit, so imported relationships and categories never push the
+transcript partners out, and transcript settings never remove imported context. Near the 250-node
+ceiling the transcript quota shrinks first. When you **expand** a node with the layer on, the room left
+for that expansion is shared evenly between its imported context and its transcript partners, so an
+expansion late in a session, with the graph nearly full, still brings some transcript partners.
+
+#### See every partner of a busy entity
+
+When an entity has more matching partners than the graph draws, a line under the node count says so,
+for example *"Transcript partners: showing 60 of 214 for Quade Marlowe"*. To work through the rest:
+
+1. Select **See all** at the end of that line. The **Transcript partners of …** list opens above the
+   graph.
+2. Read it in the graph's order: most supporting videos first, ties by closest gap, then by name. Each
+   row shows the partner and its type, its supporting videos, its closest gap (*"closest 9 s"*), any
+   review verdict, and *Updating* when its count may still change. The list pages 25 at a time with
+   **Previous** and **Next**; its first page starts where the graph does.
+3. Choose an action on a row:
+    - **In graph** (not a button) means the graph already draws this pair.
+    - **Add to graph** draws the partner and its edge from the entity the list is for.
+    - **Remove** appears instead once you have added the partner.
+    - **Show evidence** opens the pair in the evidence panel (see below).
+4. Select **Close list** when you are done. Changing a setting keeps the list open and reloads it
+   from its first page.
+
+Partners you add are listed under **Partners added to the graph**, each with the entity it was added
+from, for example *"Ilsa Varga (added from Quade Marlowe)"*, and its own **Remove** button. An added
+partner stays when you change the settings, and its edge shows its count under the new settings. When
+the settings no longer match it, the row is marked **outside current settings** and the partner stays
+drawn until you remove it. Added partners are dropped when you choose different entities, and they are
+not kept in the page address.
+
+#### Read why a pair qualified
+
+**Click a transcript edge** to open its evidence. The evidence panel below the graph switches to that
+pair, at the graph's window, and reports the same video count the edge shows (see
+[why they agree](../architecture/transcript-proximity.md#why-the-graph-and-the-panel-agree)). The
+explored graph does not change: your chosen entities, expansions, added partners and settings stay as
+they were. Only transcript edges open evidence; clicking another kind of edge does nothing.
+
+**From the keyboard**, use **Show evidence**: in the table's **Evidence** column, on every
+transcript-proximity row, and on every row of the companion list. It does exactly what clicking the
+edge does.
+
+Above the panel, *"Showing evidence for a pair chosen from the graph."* says which pair you are
+reading. When Entity A and Entity B are both chosen, **Show the selected pair instead** returns the
+panel to them. Choosing a different Entity A or B also returns it, because a new pair of entities is a
+new graph.
+
+The pair you opened is kept in the page address as `ea` and `eb`, so a reload or a shared link reopens
+the panel on it. Each pair you open is a new browser history entry: **Back** returns to the pair you
+read before. Changes to the window, the video range and the filters replace the current entry
+instead, so Back does not step through every adjustment.
+
+If you then change a setting so that the pair no longer matches it, the panel stays on the pair and
+says *"This pair is outside the current settings."* The passages are still shown. A pair that matches
+but is left undrawn by the graph's limit gets no such notice.
+
+#### When the layer has nothing to draw, or is still updating
+
+The layer says why an explored entity has no transcript edges, so an empty graph is never mistaken for
+"no partners". With several explored entities, each notice names its entity.
+
+| Notice | What it means | What to do |
+|---|---|---|
+| *"Proximity not computed yet for Quade Marlowe; this updates automatically."* | None of the entity's transcripts has been measured yet. | Wait; the graph refreshes itself. |
+| *"Quade Marlowe has no transcript mentions."* | No transcript mention of the entity counts as evidence. | Check its mentions, or explore another entity. |
+| *"No partner mentioned within 30 s of Quade Marlowe."* | Its transcripts are measured, but nothing else is mentioned that close. | Widen the window. |
+| *"12 partners within 30 s; none match these settings."* | Partners exist at the window, but the video range or the filters hide them all. | Loosen the range or turn a filter off. |
+| *"Updating: 3 transcripts are being recomputed; counts may change."* | Some of the entity's transcripts are being measured again, after a correction, scan or new download. | Wait; counts are shown, and may change. |
+| *"2 transcripts could not be computed; counts may be incomplete."* | Measuring failed for those transcripts. | See [Troubleshooting](../troubleshooting.md#the-evidence-panel-says-could-not-be-computed). |
+
+While any explored entity has transcripts being recomputed, the graph refreshes itself every 3 seconds
+and stops once none is left. Failed transcripts alone do not trigger a refresh, because waiting would
+not fix them.
+
+An edge whose count may still change is drawn with a **sparser dash** and *" · updating"* at the end of
+its label, for example *"3 videos · updating"*. It is marked exactly when the evidence panel would
+report that pair as updating or incomplete, so the two always agree about it.
+
+**The page address keeps your settings.** The layer's on/off state (`px`), the window (`window`), the
+range (`vmin`, `vmax`), both filters (`novel`, `hidereviewed`) and the evidence pair (`ea`, `eb`) are in
+the address, so a reload or a shared link restores them. A value that cannot be used falls back to its
+default. Turning the layer off keeps the other settings for next time. Expanded nodes and added partners
+are not restored, as before.
+
+!!! note "The old transcript edge is gone from Explore"
+    Explore used to offer a co-occurrence edge named "co-occurs in transcripts", which linked two
+    entities mentioned anywhere in two or more shared videos, as of the last graph export. Transcript
+    proximity replaces it in Explore. The remaining co-occurrence layer covers titles, descriptions,
+    tags and manual links only, and is labelled that way. Connect mode and the
+    `chronovista graph connect` command still show the old edge, now labelled *"mentioned in the same
+    videos"* so it is not mistaken for proximity.
 
 ## See also
 
 - [How the connection explorer answers honestly](../architecture/connection-explorer.md) — the
   design: the tiers, the shape-split, log-specificity, the serving-state honesty contract, and why
   order is by kind.
+- [The graph layer](../architecture/transcript-proximity.md#the-graph-layer-transcript-partners-in-explore)
+  — why transcript proximity replaced the same-video edge in Explore, how the layer is assembled, and
+  why the graph and the evidence panel agree (invariant
+  [P4](../architecture/invariants.md#p4-the-graph-edge-and-the-evidence-panel-agree-about-a-pair)).
 - [Your first connection query](../getting-started/first-connection.md) — a guided walkthrough.
 - [Find what entities have in common](entity-intersection.md) — the **Appears with** panel the
   web explorer deep-links from.

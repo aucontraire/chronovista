@@ -26,7 +26,12 @@ import { NodeTypeLegend } from "../components/graph/NodeTypeLegend";
 import { EvidencePanel } from "../components/graph/EvidencePanel";
 import { buildConnectionModel, hasKnowledgeBaseConnection } from "../components/graph/connectionModel";
 import { DEFAULT_PROXIMITY_WINDOW, PROXIMITY_WINDOWS } from "../api/graph";
-import type { GraphConnection, GraphNode, ProximityWindow } from "../api/graph";
+import type {
+  GraphConnection,
+  GraphNode,
+  ProximityRequest,
+  ProximityWindow,
+} from "../api/graph";
 import { useConnection, useGraphHealth } from "../hooks/useConnection";
 import { useEntityDetail } from "../hooks/useEntityDetail";
 
@@ -34,6 +39,23 @@ const TABLE_ID = "connection-table";
 const MIN_HOPS = 3;
 const MAX_HOPS = 6; // mirror the server cap (/graph/connect max_hops le=6)
 const DEFAULT_CATEGORY_SIZE = 500;
+const DEFAULT_MIN_VIDEOS = 1;
+/** Far beyond any real video count, so a hand-edited address cannot ask for an absurd range. */
+const MAX_VIDEO_PARAM = 10000;
+
+const UUID_SHAPE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/** An entity id from the address: UUID-shaped, else absent. */
+function parseEntityId(raw: string | null): string | null {
+  return raw !== null && UUID_SHAPE.test(raw) ? raw : null;
+}
+
+/** A supporting-video count from the address: digits only, 1 to the cap; anything else is absent. */
+function parseVideoCount(raw: string | null): number | null {
+  if (raw === null || !/^\d+$/.test(raw)) return null;
+  const n = Number(raw);
+  return n >= 1 && n <= MAX_VIDEO_PARAM ? n : null;
+}
 
 /**
  * The external-record and entity-page links for one entity. Shared by the no-path coverage cards
@@ -150,6 +172,20 @@ export function ConnectionExplorerPage() {
   const [searchParams, setSearchParams] = useSearchParams();
   const a = searchParams.get("a");
   const b = searchParams.get("b");
+  // The pair whose evidence the panel shows when it is opened from an edge or a row. It is kept
+  // apart from `a`/`b`: those seed the explored graph, and changing them would drop its expansions.
+  const evidenceA = parseEntityId(searchParams.get("ea"));
+  const evidenceB = parseEntityId(searchParams.get("eb"));
+  const evidencePair =
+    evidenceA && evidenceB && evidenceA !== evidenceB ? { a: evidenceA, b: evidenceB } : null;
+  const evidenceIsSelectedPair =
+    evidencePair !== null &&
+    ((evidencePair.a === a && evidencePair.b === b) || (evidencePair.a === b && evidencePair.b === a));
+  // Set when evidence is opened from the graph or a row; the panel focuses its heading, scrolls
+  // itself into view once its passages have loaded, then clears it.
+  // Ids never repeat, so the panel can tell a new request from one it already handled.
+  const revealSeq = useRef(0);
+  const [revealRequest, setRevealRequest] = useState<number | null>(null);
   const [names, setNames] = useState<Record<string, string>>({});
   const [maxHops, setMaxHops] = useState(MIN_HOPS);
   const [maxCategorySize, setMaxCategorySize] = useState(DEFAULT_CATEGORY_SIZE);
@@ -164,17 +200,71 @@ export function ConnectionExplorerPage() {
   const proximityWindow: ProximityWindow =
     PROXIMITY_WINDOWS.find((w) => w === windowParam) ?? DEFAULT_PROXIMITY_WINDOW;
 
-  function setProximityWindow(next: ProximityWindow) {
+  // The proximity layer's state, parsed as leniently as `window`: anything unusable is the default.
+  const proximityOn = searchParams.get("px") === "1";
+  const minVideos = parseVideoCount(searchParams.get("vmin")) ?? DEFAULT_MIN_VIDEOS;
+  const maxCount = parseVideoCount(searchParams.get("vmax"));
+  const maxVideos = maxCount !== null && maxCount >= minVideos ? maxCount : null;
+  const proximity: ProximityRequest = {
+    window: proximityWindow,
+    minVideos,
+    maxVideos,
+    excludeRelated: searchParams.get("novel") === "1",
+    hideReviewed: searchParams.get("hidereviewed") === "1",
+  };
+
+  function setFlag(params: URLSearchParams, key: string, on: boolean) {
+    if (on) params.set(key, "1");
+    else params.delete(key);
+  }
+
+  function setProximityOn(on: boolean) {
     const params = new URLSearchParams(searchParams);
-    params.set("window", String(next));
-    setSearchParams(params);
+    setFlag(params, "px", on);
+    setSearchParams(params, { preventScrollReset: true });
+  }
+
+  function setProximityWindow(window: ProximityWindow) {
+    setProximity({ ...proximity, window });
+  }
+
+  function setProximity(next: ProximityRequest) {
+    const params = new URLSearchParams(searchParams);
+    if (next.window === DEFAULT_PROXIMITY_WINDOW) params.delete("window");
+    else params.set("window", String(next.window));
+    if (next.minVideos === DEFAULT_MIN_VIDEOS) params.delete("vmin");
+    else params.set("vmin", String(next.minVideos));
+    if (next.maxVideos === null) params.delete("vmax");
+    else params.set("vmax", String(next.maxVideos));
+    setFlag(params, "novel", next.excludeRelated);
+    setFlag(params, "hidereviewed", next.hideReviewed);
+    setSearchParams(params, { replace: true, preventScrollReset: true });
+  }
+
+  function showEvidence(entityAId: string, entityBId: string) {
+    const params = new URLSearchParams(searchParams);
+    params.set("ea", entityAId);
+    params.set("eb", entityBId);
+    setRevealRequest(++revealSeq.current);
+    setSearchParams(params, { preventScrollReset: true });
+  }
+
+  function showSelectedPairEvidence() {
+    const params = new URLSearchParams(searchParams);
+    params.delete("ea");
+    params.delete("eb");
+    setSearchParams(params, { preventScrollReset: true });
   }
 
   function setMode(next: GraphMode) {
     const params = new URLSearchParams(searchParams);
     if (next === "explore") params.set("mode", "explore");
-    else params.delete("mode");
-    setSearchParams(params);
+    else {
+      params.delete("mode");
+      params.delete("ea");
+      params.delete("eb");
+    }
+    setSearchParams(params, { preventScrollReset: true });
   }
 
   const { health } = useGraphHealth();
@@ -196,7 +286,10 @@ export function ConnectionExplorerPage() {
     const next = new URLSearchParams(searchParams);
     if (id) next.set(key, id);
     else next.delete(key);
-    setSearchParams(next);
+    // A new pair of seeds is a new graph; the old evidence pair belonged to the old one.
+    next.delete("ea");
+    next.delete("eb");
+    setSearchParams(next, { preventScrollReset: true });
     if (id && name) setNames((prev) => ({ ...prev, [id]: name }));
   }
 
@@ -210,6 +303,7 @@ export function ConnectionExplorerPage() {
   // FR-009: the current pair (or a single chosen entity) seeds Explore as a union.
   const exploreSeeds = [...new Set([a, b].filter((id): id is string => Boolean(id)))];
 
+  const evidenceSubject = evidencePair ?? (ready && a && b ? { a, b } : null);
   const hasKb = model ? hasKnowledgeBaseConnection(model) : false;
   const unavailable = knownUnservable || failure?.kind === "unavailable";
 
@@ -355,17 +449,45 @@ export function ConnectionExplorerPage() {
           seeds={exploreSeeds}
           maxCategorySize={maxCategorySize}
           enabled={!knownUnservable}
+          proximity={proximity}
+          proximityOn={proximityOn}
+          onProximityOnChange={setProximityOn}
+          onProximityChange={setProximity}
+          onShowEvidence={showEvidence}
         />
       )}
 
-      {/* The evidence panel is about a PAIR, so Explore shows it only with both entities chosen. */}
-      {exploring && ready && a && b && (
-        <EvidencePanel
-          entityAId={a}
-          entityBId={b}
-          window={proximityWindow}
-          onWindowChange={setProximityWindow}
-        />
+      {/* The evidence panel is about a PAIR: the one opened from the graph, else the selected pair,
+          which needs both entities chosen. */}
+      {exploring && evidenceSubject && (
+        <div className="space-y-2">
+          {evidencePair && (
+            <p className="text-sm text-slate-600" data-testid="evidence-pair-notice">
+              Showing evidence for a pair chosen from the graph.
+              {ready && !evidenceIsSelectedPair && (
+                <>
+                  {" "}
+                  <button
+                    type="button"
+                    onClick={showSelectedPairEvidence}
+                    className="text-indigo-700 hover:underline"
+                  >
+                    Show the selected pair instead
+                  </button>
+                </>
+              )}
+            </p>
+          )}
+          <EvidencePanel
+            entityAId={evidenceSubject.a}
+            entityBId={evidenceSubject.b}
+            window={proximityWindow}
+            onWindowChange={setProximityWindow}
+            revealRequest={revealRequest}
+            onRevealed={() => setRevealRequest(null)}
+            {...(proximityOn ? { settings: proximity } : {})}
+          />
+        </div>
       )}
 
       {!exploring && ready && !unavailable && connection && model && (

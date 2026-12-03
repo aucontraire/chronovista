@@ -352,9 +352,18 @@ is a normal `200` result with empty chains, not an error:
 }
 ```
 
-**422 `VALIDATION_ERROR`** — the two endpoints are the same id (`a == b`), or `max_hops` is below its
-floor of 3. (`GET /graph/health` and `POST /graph/entities` do not 503 on an unavailable graph; they
-degrade gracefully — `servable: false` and an empty `present` set respectively.)
+With the `proximity` layer requested (Feature 123), `GET /graph/neighborhood` answers a seed that is
+live in the library but absent from the graph with its transcript partners instead of a 404; a seed
+missing from the library is still a 404, and its hint then says so. `GET /graph/proximity/partners` and
+`GET /graph/proximity/pair` return 404 when the explored entity is not a live entity of the library.
+
+**422 `VALIDATION_ERROR`** — the two endpoints are the same id (`a == b`, also for
+`GET /graph/proximity/pair`), or `max_hops` is below its floor of 3. For `GET /graph/neighborhood` and
+both `GET /graph/proximity/*` endpoints, also an unsupported `window` or `max_videos` below
+`min_videos`. (`GET /graph/health` and `POST /graph/entities` do not 503
+on an unavailable graph; they degrade gracefully — `servable: false` and an empty `present` set
+respectively. The two `GET /graph/proximity/*` endpoints read only Postgres, so they never 503 for the
+graph.)
 
 ---
 

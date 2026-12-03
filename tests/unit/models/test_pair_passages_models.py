@@ -12,6 +12,7 @@ from pydantic import ValidationError
 from chronovista.models.connection_evidence import (
     OTHER_MOMENTS_LIMIT,
     PASSAGE_RULE_VERSION,
+    ProximitySettings,
 )
 from tests.factories.pair_passages_factory import (
     CoMomentFactory,
@@ -163,3 +164,26 @@ class TestPairPassages:
     def test_window_outside_the_four_values_is_rejected(self) -> None:
         with pytest.raises(ValidationError):
             PairPassagesFactory(window_seconds=45)
+
+
+class TestProximitySettings:
+    """Feature 123: the graph layer's settings (FR-007, FR-008)."""
+
+    def test_defaults_are_thirty_seconds_and_any_number_of_videos(self) -> None:
+        settings = ProximitySettings()
+        assert (settings.window_seconds, settings.min_videos, settings.max_videos) == (
+            30,
+            1,
+            None,
+        )
+
+    def test_an_ordered_range_is_accepted(self) -> None:
+        assert ProximitySettings(min_videos=2, max_videos=2).max_videos == 2
+
+    def test_a_maximum_below_the_minimum_is_rejected(self) -> None:
+        with pytest.raises(ValidationError, match="max_videos"):
+            ProximitySettings(min_videos=3, max_videos=2)
+
+    def test_a_window_outside_the_four_is_rejected(self) -> None:
+        with pytest.raises(ValidationError):
+            ProximitySettings(window_seconds=45)  # type: ignore[arg-type]

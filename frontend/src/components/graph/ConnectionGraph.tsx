@@ -22,7 +22,11 @@ import type { FcoseLayoutOptions } from "cytoscape-fcose";
 import { GRAPH_STRUCTURAL_COLORS, entityTypeGraphColor } from "../../constants/entityTypes";
 import { getSavedLayout, saveLayout } from "./graphLayoutCache";
 import { usePrefersReducedMotion } from "../../hooks/usePrefersReducedMotion";
-import { MAX_RENDERED_NODES, collapseParallelOverlays } from "./connectionModel";
+import {
+  MAX_RENDERED_NODES,
+  collapseParallelOverlays,
+  proximityEdgeLabel,
+} from "./connectionModel";
 import type { ConnectionModel } from "./connectionModel";
 
 const PALETTE = ["#0369a1", "#0f766e", "#b45309", "#be123c", "#1d4ed8", "#6d28d9", "#15803d"];
@@ -56,20 +60,30 @@ export function toCytoscapeElements(model: ConnectionModel): ElementDefinition[]
     ...collapseParallelOverlays(model.edges.filter((e) => e.layer === undefined)),
     ...model.edges.filter((e) => e.layer !== undefined),
   ];
+  const entityIdOf = new Map(model.nodes.map((n) => [n.id, n.entityId]));
   const edges: ElementDefinition[] = edgeModels.map((e) => ({
     group: "edges",
     data: {
       id: e.id,
       source: e.source,
       target: e.target,
-      label: e.relationship,
+      label: e.proximity ? proximityEdgeLabel(e.proximity) : e.relationship,
       color: e.overlay ? "#475569" : edgeColor(e.edgeType),
       ...(e.layer !== undefined ? { layer: e.layer } : {}),
+      ...(e.proximity
+        ? {
+            sourceEntityId: entityIdOf.get(e.source),
+            targetEntityId: entityIdOf.get(e.target),
+          }
+        : {}),
     },
     // Layered (Explore) edges are styled by `layer-*` only; Connect edges by their kind.
     classes: [
       e.overlay ? "overlay" : "kb",
       e.layer !== undefined ? `layer-${e.layer}` : e.kind,
+      ...(e.proximity?.verdict ? [`verdict-${e.proximity.verdict}`] : []),
+      ...(e.proximity?.updating ? ["updating"] : []),
+      ...(e.proximity?.outside_settings ? ["outside-settings"] : []),
     ].join(" "),
   }));
   return [...nodes, ...edges];
@@ -155,6 +169,29 @@ const STYLE: StylesheetJson = [
       opacity: 0.45,
     },
   },
+  {
+    selector: "edge.layer-proximity",
+    style: {
+      "line-style": "dashed",
+      "line-dash-pattern": [10, 3, 2, 3],
+      "line-color": "#0e7490",
+      "target-arrow-color": "#0e7490",
+      "target-arrow-shape": "none",
+      width: 2,
+      opacity: 0.85,
+    },
+  },
+  // Pending or failing work: a thinner, sparser dash-dot. Opacity stays at 0.75 or more so the
+  // label stays legible, and neither state is dotted (that is the co-occurrence line).
+  {
+    selector: "edge.layer-proximity.updating",
+    style: { "line-dash-pattern": [10, 8, 2, 8], width: 1.5, opacity: 0.75 },
+  },
+  // An added partner the settings no longer match: long thin dashes, so it reads without colour.
+  {
+    selector: "edge.layer-proximity.outside-settings",
+    style: { "line-style": "dashed", "line-dash-pattern": [14, 6], width: 1, opacity: 0.75 },
+  },
   // Selection/hover halo: neutral and thin, so it marks without washing the graph in one colour.
   { selector: ".filtered", style: { display: "none" } },
   {
@@ -178,6 +215,8 @@ interface ConnectionGraphProps {
   updateMode?: "replace" | "incremental";
   /** Explore: double-clicking a node that has an entity id asks to expand it in place. */
   onNodeExpand?: (entityId: string) => void;
+  /** Explore: tapping a proximity edge asks to open the evidence for its two entities. */
+  onEdgeSelect?: ((sourceEntityId: string, targetEntityId: string) => void) | undefined;
   /** Explore maximize (FR-017): fills its (fixed) parent instead of a fixed height. */
   maximized?: boolean;
   /** Bumping this re-fits the view (the "Fit to view" control). */
@@ -231,6 +270,7 @@ export function ConnectionGraph({
   summary,
   updateMode = "replace",
   onNodeExpand,
+  onEdgeSelect,
   maximized = false,
   fitToken = 0,
   maxRenderedNodes = MAX_RENDERED_NODES,
@@ -246,6 +286,8 @@ export function ConnectionGraph({
   // Read through a ref so a new callback identity never rebuilds the instance or its handlers.
   const onNodeExpandRef = useRef(onNodeExpand);
   onNodeExpandRef.current = onNodeExpand;
+  const onEdgeSelectRef = useRef(onEdgeSelect);
+  onEdgeSelectRef.current = onEdgeSelect;
   const layoutKeyRef = useRef(layoutKey);
   layoutKeyRef.current = layoutKey;
   const maximizedRef = useRef(maximized);
@@ -280,6 +322,8 @@ export function ConnectionGraph({
     let cancelled = false;
     let observer: ResizeObserver | undefined;
     let frame = 0;
+    let lastTappedEntityId: string | null = null;
+    let onDoubleClick: (() => void) | undefined;
 
     void (async () => {
       const [{ default: cytoscape }, { default: fcose }] = await Promise.all([
@@ -320,9 +364,19 @@ export function ConnectionGraph({
       cy.on("mouseout", "node", () => setHoverName(null));
       // A pan/zoom/drag moves nodes under a stale tooltip.
       cy.on("pan zoom drag", () => setHoverName(null));
-      cy.on("dbltap", "node", (evt) => {
-        const entityId: unknown = evt.target.data("entityId");
-        if (typeof entityId === "string") onNodeExpandRef.current?.(entityId);
+      // Cytoscape's own dbltap needs both releases within 250 ms and a still pointer, which a
+      // relaxed double-click misses; the browser's dblclick follows the OS setting instead.
+      cy.on("tap", (evt) => {
+        const entityId: unknown = evt.target.isNode?.() ? evt.target.data("entityId") : null;
+        lastTappedEntityId = typeof entityId === "string" ? entityId : null;
+      });
+      // Only proximity edges carry their entities' ids.
+      cy.on("tap", "edge", (evt) => {
+        const source: unknown = evt.target.data("sourceEntityId");
+        const target: unknown = evt.target.data("targetEntityId");
+        if (typeof source === "string" && typeof target === "string") {
+          onEdgeSelectRef.current?.(source, target);
+        }
       });
       // The canvas caches its pixel size, so a CSS-only resize (maximize, sidebar) leaves it
       // stale. Resize only; never re-run the layout here (FR-020).
@@ -333,6 +387,12 @@ export function ConnectionGraph({
         });
         observer.observe(container);
       }
+      onDoubleClick = () => {
+        const entityId = lastTappedEntityId;
+        lastTappedEntityId = null;
+        if (entityId !== null) onNodeExpandRef.current?.(entityId);
+      };
+      container.addEventListener("dblclick", onDoubleClick);
       setCyReady(true);
     })();
 
@@ -340,6 +400,7 @@ export function ConnectionGraph({
       cancelled = true;
       cancelAnimationFrame(frame);
       observer?.disconnect();
+      if (onDoubleClick) container.removeEventListener("dblclick", onDoubleClick);
       // Before stopping anything: stopping fires layoutstop, and a half-run layout is not worth keeping.
       rememberLayout(); // captures any drag / pan / zoom since the last layout
       layoutRef.current?.stop();
@@ -381,6 +442,20 @@ export function ConnectionGraph({
       cy.elements().forEach((el) => {
         if (nextIds.has(el.id())) existingIds.add(el.id());
       });
+    }
+    // An id that is already drawn keeps its place but not its stale content: a count, a label or a
+    // class can change while the id does not (window change, a correction, any refetch).
+    if (incremental) {
+      for (const def of next) {
+        const id = String(def.data["id"]);
+        if (!existingIds.has(id)) continue;
+        // An edge's ends are fixed once added; only the content around them may change.
+        const { source: _source, target: _target, ...content } = def.data;
+        const el = cy.getElementById(id);
+        el.data(content);
+        // Replacing the classes drops `filtered`; the filter effect below runs on every model change.
+        el.classes(def.classes ?? "");
+      }
     }
     const stale = incremental ? cy.elements().filter((el) => !nextIds.has(el.id())) : cy.elements();
     const added = next.filter((e) => !existingIds.has(String(e.data["id"])));

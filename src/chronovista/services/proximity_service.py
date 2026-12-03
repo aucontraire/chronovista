@@ -24,9 +24,10 @@ from __future__ import annotations
 import asyncio
 import datetime
 import logging
+import math
 import random
 import uuid
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from enum import Enum
 from typing import Literal, NamedTuple
 
@@ -48,6 +49,12 @@ from chronovista.models.connection_evidence import (
     PairPassages,
     PairPassagesState,
     PassageMoment,
+    ProximityLayerState,
+    ProximityLayerSummary,
+    ProximityPairStatus,
+    ProximityPartner,
+    ProximityPartnerPage,
+    ProximitySettings,
     ProximityWindow,
     VideoPassages,
 )
@@ -67,6 +74,7 @@ from chronovista.models.enums import (
     LanguagePreferenceType,
     admitted_gap_kind_values,
 )
+from chronovista.models.relationship_candidate import KNOWN_RELATION_VERDICTS
 from chronovista.repositories.entity_mention_repository import (
     EntityMentionRepository,
     PassageText,
@@ -75,8 +83,17 @@ from chronovista.repositories.entity_pair_proximity_repository import (
     CoMentionRow,
     EntityPairProximityRepository,
 )
+from chronovista.repositories.named_entity_repository import NamedEntityRepository
+from chronovista.repositories.relationship_candidate_repository import (
+    RelationshipCandidateRepository,
+)
 from chronovista.repositories.user_language_preference_repository import (
     UserLanguagePreferenceRepository,
+)
+from chronovista.services.relationship_candidate_service import (
+    direct_relation_pairs,
+    qid_to_entity,
+    referenced_qids,
 )
 
 # The measurement-rule version recorded with every published scope and run. Bump it
@@ -576,6 +593,8 @@ async def proximity_status(*, failing_limit: int = 20) -> ProximityStatusReport:
 
 _mention_repo = EntityMentionRepository()
 _preference_repo = UserLanguagePreferenceRepository()
+_entity_repo = NamedEntityRepository()
+_candidate_repo = RelationshipCandidateRepository()
 
 
 class _Passage(NamedTuple):
@@ -939,6 +958,237 @@ async def pair_passages(
         ],
         state=state,
         basis_when_empty=basis,
+    )
+
+
+# ---------------------------------------------------------------------------
+# The graph proximity layer (Feature 123): an entity's transcript partners.
+# ---------------------------------------------------------------------------
+
+
+def order_partners(partners: Iterable[ProximityPartner]) -> list[ProximityPartner]:
+    """The layer's one order (FR-017, FR-018): video recurrence, then a fixed tie-break.
+
+    More supporting videos first; ties by closest gap, then case-insensitive name, then entity
+    id, so the same data and settings always give the same order. It is labelled "by number of
+    videos", never relevance. The graph and the companion list both use it, so page 1 of the
+    list is the graph's partners.
+    """
+    return sorted(
+        partners,
+        key=lambda p: (
+            -p.video_count,
+            p.closest_gap_seconds,
+            p.name.casefold(),
+            p.entity_id,
+        ),
+    )
+
+
+async def _directly_related(
+    session: AsyncSession, entity_id: uuid.UUID, partner_ids: Sequence[uuid.UUID]
+) -> set[uuid.UUID]:
+    """The partners with a direct imported relationship to ``entity_id``, either direction.
+
+    By :func:`direct_relation_pairs`, the definition the candidates' novelty check uses
+    (FR-012). A pair's relationship needs only its own two entities' relation fields, but each
+    QID must resolve as the full-library build resolves it, so every entity holding a QID these
+    rows hold or name is read too (two entities can share a QID).
+    """
+    rows = await _candidate_repo.fetch_entity_property_rows(
+        session, ids=[entity_id, *partner_ids]
+    )
+    holders = await _candidate_repo.fetch_entity_property_rows_by_qid(
+        session, referenced_qids(rows)
+    )
+    by_id = {row[0]: row for row in [*rows, *holders]}
+    pairs = direct_relation_pairs(
+        {eid: props for eid, _ext, props in rows}, qid_to_entity(list(by_id.values()))
+    )
+    return {
+        partner
+        for partner in partner_ids
+        if ((entity_id, partner) if entity_id < partner else (partner, entity_id))
+        in pairs
+    }
+
+
+def _matches_settings(
+    partner: ProximityPartner, settings: ProximitySettings, related: set[uuid.UUID]
+) -> bool:
+    """Whether a partner passes the range and filters: the one rule, for the list and a pair.
+
+    ``related`` holds the partners with a direct imported relationship (only read when
+    ``exclude_related`` is on).
+    """
+    if partner.video_count < settings.min_videos:
+        return False
+    if settings.max_videos is not None and partner.video_count > settings.max_videos:
+        return False
+    if settings.exclude_related and (
+        partner.entity_id in related or partner.verdict in KNOWN_RELATION_VERDICTS
+    ):
+        return False
+    return not (settings.hide_reviewed and partner.verdict is not None)
+
+
+async def entity_partners(
+    session: AsyncSession,
+    *,
+    entity_id: uuid.UUID,
+    settings: ProximitySettings,
+    limit: int,
+    offset: int = 0,
+) -> ProximityPartnerPage:
+    """An entity's transcript partners under the layer's settings: the ONE home (FR-017).
+
+    Counts come from :meth:`EntityPairProximityRepository.entity_partner_videos`, so each
+    partner's ``video_count`` equals the panel's for the pair at the window (P4). Order of
+    operations: partners at the window → live entities only (merged and deprecated ones are
+    never drawn) → the supporting-video range and the filters (:func:`_matches_settings`) →
+    order (:func:`order_partners`) → the page. Every partner is keyed ``"entity:<uuid>"``; the
+    neighbourhood maps keys onto the exported graph. Read-only, and meant
+    to run inside one snapshot (:func:`begin_read_snapshot`).
+    """
+    window = settings.window_seconds
+    read = await _repo.entity_partner_videos(
+        session, entity_id=entity_id, rule_version=MEASUREMENT_RULE_VERSION
+    )
+    health = await _repo.entity_scope_health(
+        session,
+        entity_id=entity_id,
+        rule_version=MEASUREMENT_RULE_VERSION,
+        failing_threshold=FAILING_ATTEMPTS,
+        record_scopes=read.record_scopes,
+    )
+    at_window: dict[uuid.UUID, list[float]] = {}
+    for partner_id, gaps in read.videos.items():
+        within = [gap for gap in gaps.values() if gap <= window]
+        if within:
+            at_window[partner_id] = within
+    live = await _entity_repo.live_summaries(session, list(at_window))
+    live_ids = [partner_id for partner_id in at_window if partner_id in live]
+    verdicts = await _candidate_repo.review_status_for(session, entity_id, live_ids)
+    present = [
+        ProximityPartner(
+            entity_id=partner_id,
+            name=live[partner_id][0],
+            entity_type=live[partner_id][1],
+            node_key=f"entity:{partner_id}",
+            video_count=len(at_window[partner_id]),
+            closest_gap_seconds=min(at_window[partner_id]),
+            verdict=verdicts.get(partner_id),
+            updating=partner_id in health.updating_partners,
+        )
+        for partner_id in live_ids
+    ]
+    related = (
+        await _directly_related(session, entity_id, live_ids)
+        if settings.exclude_related
+        else set()
+    )
+    matched = order_partners(
+        p for p in present if _matches_settings(p, settings, related)
+    )
+    items = matched[offset : offset + limit]
+
+    state: ProximityLayerState
+    if matched:
+        state = "partners"
+    elif present:
+        state = "no_match"
+    elif health.pending and health.pending + len(health.failed) == health.scopes:
+        # Pending, as the panel decides it: transcripts that are only failing are not "being
+        # computed" (nothing retries them on a poll); they fall through to the states below,
+        # with the failed disclosure beside them.
+        state = "not_computed"
+    elif not await _mention_repo.has_qualifying_transcript_mention(session, entity_id):
+        state = "no_transcript"
+    else:
+        state = "no_partner_in_window"
+
+    return ProximityPartnerPage(
+        summary=ProximityLayerSummary(
+            entity_id=entity_id,
+            settings=settings,
+            state=state,
+            at_window=len(present),
+            matched=len(matched),
+            shown=len(items),
+            max_video_count=max((p.video_count for p in present), default=0),
+            pending_transcripts=health.pending,
+            failed_transcripts=len(health.failed),
+        ),
+        items=items,
+        limit=limit,
+        offset=offset,
+        total=len(matched),
+    )
+
+
+async def pair_status(
+    session: AsyncSession,
+    *,
+    entity_id: uuid.UUID,
+    partner_id: uuid.UUID,
+    settings: ProximitySettings,
+) -> ProximityPairStatus:
+    """One pair under the layer's settings, read exactly as the evidence panel reads it.
+
+    For an added partner and the panel's "outside the current settings" notice (FR-021,
+    FR-024). ``partner`` is the pair at the window whatever the range and filters, from the
+    panel's own read (:meth:`EntityPairProximityRepository.pair_comentions`), so its count,
+    closest gap and "updating" equal the panel's by construction (P4); it is ``None`` when the
+    pair has no qualifying co-mention within the window or the partner is not live.
+    ``matches`` says whether it passes the range and filters (:func:`_matches_settings`).
+    """
+    rows = await _repo.pair_comentions(
+        session,
+        entity_a=entity_id,
+        entity_b=partner_id,
+        window_s=float(settings.window_seconds),
+    )
+    gaps: dict[str, float] = {}
+    for row in rows:
+        gaps[row.video_id] = min(row.gap_seconds, gaps.get(row.video_id, math.inf))
+    pending, failed = await _repo.pair_scope_health(
+        session,
+        entity_a=entity_id,
+        entity_b=partner_id,
+        rule_version=MEASUREMENT_RULE_VERSION,
+        failing_threshold=FAILING_ATTEMPTS,
+    )
+    live = await _entity_repo.live_summaries(session, [partner_id])
+    found: ProximityPartner | None = None
+    matches = False
+    if gaps and partner_id in live:
+        verdicts = await _candidate_repo.review_status_for(
+            session, entity_id, [partner_id]
+        )
+        found = ProximityPartner(
+            entity_id=partner_id,
+            name=live[partner_id][0],
+            entity_type=live[partner_id][1],
+            node_key=f"entity:{partner_id}",
+            video_count=len(gaps),
+            closest_gap_seconds=min(gaps.values()),
+            verdict=verdicts.get(partner_id),
+            updating=pending + len(failed) > 0,
+        )
+        related = (
+            await _directly_related(session, entity_id, [partner_id])
+            if settings.exclude_related
+            else set()
+        )
+        matches = _matches_settings(found, settings, related)
+    return ProximityPairStatus(
+        entity_id=entity_id,
+        partner_id=partner_id,
+        settings=settings,
+        partner=found,
+        matches=matches,
+        pending_transcripts=pending,
+        failed_transcripts=len(failed),
     )
 
 

@@ -14,6 +14,11 @@ vi.mock("../../../hooks/usePairPassages", () => ({
   useFartherVideos: (...args: unknown[]) => fartherMock(...args),
 }));
 
+const pairMock = vi.fn();
+vi.mock("../../../hooks/useProximityPartners", () => ({
+  useProximityPair: (...args: unknown[]) => pairMock(...args),
+}));
+
 function state(overrides: Record<string, unknown> = {}) {
   return {
     items: [],
@@ -42,6 +47,8 @@ function renderPanel() {
 }
 
 beforeEach(() => {
+  pairMock.mockReset();
+  pairMock.mockReturnValue({ status: undefined, isLoading: true, isError: false });
   hookMock.mockReset();
   fartherMock.mockReset();
   fartherMock.mockReturnValue({
@@ -297,6 +304,92 @@ describe("EvidencePanel", () => {
     expect(fetchNextPage).toHaveBeenCalledTimes(1);
   });
 
+  describe("revealing the panel when a pair was chosen", () => {
+    function renderWith(request: number | null, onRevealed?: () => void) {
+      return (
+        <MemoryRouter>
+          <EvidencePanel entityAId={A_ID} entityBId={B_ID} revealRequest={request} onRevealed={onRevealed} />
+        </MemoryRouter>
+      );
+    }
+
+    it("focuses the heading at once, scrolls to the top only after the passages load, and only once", () => {
+      const scrollIntoView = vi.fn();
+      const original = Element.prototype.scrollIntoView;
+      Element.prototype.scrollIntoView = scrollIntoView;
+      const focus = vi.spyOn(HTMLElement.prototype, "focus");
+      try {
+        const onRevealed = vi.fn();
+        hookMock.mockReturnValue(state({ isLoading: true }));
+        const { rerender } = render(renderWith(null, onRevealed));
+        expect(focus).not.toHaveBeenCalled();
+
+        rerender(renderWith(1, onRevealed));
+        const heading = screen.getByRole("heading", { name: /discussed together/i });
+        expect(heading).toHaveFocus();
+        expect(focus).toHaveBeenCalledWith({ preventScroll: true });
+        expect(scrollIntoView).not.toHaveBeenCalled();
+        expect(onRevealed).not.toHaveBeenCalled();
+
+        hookMock.mockReturnValue(state(loaded(fixturePairPassages())));
+        rerender(renderWith(1, onRevealed));
+        expect(scrollIntoView).toHaveBeenCalledTimes(1);
+        expect(scrollIntoView).toHaveBeenCalledWith(expect.objectContaining({ block: "start" }));
+        expect(scrollIntoView.mock.contexts[0]).toBe(screen.getByTestId("evidence-panel"));
+        expect(onRevealed).toHaveBeenCalledTimes(1);
+
+        rerender(renderWith(1, vi.fn()));
+        expect(scrollIntoView).toHaveBeenCalledTimes(1);
+      } finally {
+        focus.mockRestore();
+        Element.prototype.scrollIntoView = original as typeof Element.prototype.scrollIntoView;
+      }
+    });
+
+    it("scrolls again for a new request after the first was handled and cleared", () => {
+      const scrollIntoView = vi.fn();
+      const original = Element.prototype.scrollIntoView;
+      Element.prototype.scrollIntoView = scrollIntoView;
+      try {
+        hookMock.mockReturnValue(state(loaded(fixturePairPassages())));
+        const { rerender } = render(renderWith(1));
+        expect(scrollIntoView).toHaveBeenCalledTimes(1);
+        rerender(renderWith(null));
+        rerender(renderWith(2));
+        expect(scrollIntoView).toHaveBeenCalledTimes(2);
+      } finally {
+        Element.prototype.scrollIntoView = original as typeof Element.prototype.scrollIntoView;
+      }
+    });
+
+    it("also scrolls when loading ends in an error, so it never waits forever", () => {
+      const scrollIntoView = vi.fn();
+      const original = Element.prototype.scrollIntoView;
+      Element.prototype.scrollIntoView = scrollIntoView;
+      try {
+        hookMock.mockReturnValue(state({ isLoading: false, isError: true }));
+        render(renderWith(1));
+        expect(scrollIntoView).toHaveBeenCalledTimes(1);
+      } finally {
+        Element.prototype.scrollIntoView = original as typeof Element.prototype.scrollIntoView;
+      }
+    });
+
+    it("does not scroll or take focus without a request", () => {
+      const scrollIntoView = vi.fn();
+      const original = Element.prototype.scrollIntoView;
+      Element.prototype.scrollIntoView = scrollIntoView;
+      try {
+        hookMock.mockReturnValue(state(loaded(fixturePairPassages())));
+        render(renderWith(null));
+        expect(scrollIntoView).not.toHaveBeenCalled();
+        expect(screen.getByRole("heading", { name: /discussed together/i })).not.toHaveFocus();
+      } finally {
+        Element.prototype.scrollIntoView = original as typeof Element.prototype.scrollIntoView;
+      }
+    });
+  });
+
   describe("summary sentence", () => {
     it("uses plural forms", () => {
       hookMock.mockReturnValue(
@@ -510,5 +603,88 @@ describe("EvidencePanel", () => {
     expect(screen.getByRole("alert")).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Retry" }));
     expect(refetch).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("EvidencePanel outside-settings notice (Feature 123, FR-024)", () => {
+  const settings = { window: 60 as const, minVideos: 2, maxVideos: null, excludeRelated: false, hideReviewed: false };
+  const pairState = (overrides: Record<string, unknown> = {}, flags: Record<string, unknown> = {}) => ({
+    status: {
+      entity_id: A_ID,
+      partner_id: B_ID,
+      partner: { entity_id: B_ID },
+      matches: true,
+      pending_transcripts: 0,
+      failed_transcripts: 0,
+      ...overrides,
+    },
+    isLoading: false,
+    isError: false,
+    ...flags,
+  });
+  const renderWith = (props: Record<string, unknown>) =>
+    render(
+      <MemoryRouter>
+        <EvidencePanel entityAId={A_ID} entityBId={B_ID} window={60} {...props} />
+      </MemoryRouter>,
+    );
+  const notice = () => screen.queryByTestId("evidence-outside-settings");
+
+  beforeEach(() => hookMock.mockReturnValue(state(loaded(fixturePairPassages()))));
+
+  it("asks for exactly this pair under the layer's settings", () => {
+    renderWith({ settings });
+    expect(pairMock).toHaveBeenCalledWith({ a: A_ID, b: B_ID, settings });
+  });
+
+  it("says so when the pair does not match the settings", () => {
+    pairMock.mockReturnValue(pairState({ matches: false }));
+    renderWith({ settings });
+    expect(notice()).toHaveTextContent("This pair is outside the current settings.");
+  });
+
+  it("says so for a pair with no partner row at the window, once nothing is pending", () => {
+    pairMock.mockReturnValue(pairState({ matches: false, partner: null }));
+    renderWith({ settings });
+    expect(notice()).toBeInTheDocument();
+  });
+
+  it("says nothing for a pair that matches, even if the graph's cap leaves it undrawn", () => {
+    pairMock.mockReturnValue(pairState());
+    renderWith({ settings });
+    expect(notice()).not.toBeInTheDocument();
+  });
+
+  it("says nothing while the answer is unknown or failed", () => {
+    renderWith({ settings });
+    expect(notice()).not.toBeInTheDocument();
+    pairMock.mockReturnValue(pairState({ matches: false }, { isError: true }));
+    renderWith({ settings });
+    expect(notice()).not.toBeInTheDocument();
+  });
+
+  it("says nothing while the panel itself reads the pair as not computed", () => {
+    hookMock.mockReturnValue(state(loaded(fixturePairPassages({ state: "not_computed", items: [] }))));
+    pairMock.mockReturnValue(pairState({ matches: false }));
+    renderWith({ settings });
+    expect(notice()).not.toBeInTheDocument();
+  });
+
+  it("says nothing while the panel has no reading yet", () => {
+    hookMock.mockReturnValue(state({ isLoading: true }));
+    pairMock.mockReturnValue(pairState({ matches: false }));
+    renderWith({ settings });
+    expect(notice()).not.toBeInTheDocument();
+  });
+
+  it("says nothing for a pair with no partner row while transcripts are still being recomputed", () => {
+    pairMock.mockReturnValue(pairState({ matches: false, partner: null, pending_transcripts: 2 }));
+    renderWith({ settings });
+    expect(notice()).not.toBeInTheDocument();
+  });
+
+  it("does not ask without settings (Connect, or the layer off)", () => {
+    renderWith({});
+    expect(pairMock).not.toHaveBeenCalled();
   });
 });

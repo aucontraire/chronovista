@@ -16,9 +16,14 @@ import { fixtureSubgraph } from "./fixtures";
 
 const baseHook = vi.fn();
 const expansionsHook = vi.fn();
-vi.mock("../../../hooks/useNeighborhood", () => ({
+vi.mock("../../../hooks/useNeighborhood", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../../hooks/useNeighborhood")>()),
   useNeighborhood: (...args: unknown[]) => baseHook(...args),
   useExpansions: (...args: unknown[]) => expansionsHook(...args),
+}));
+vi.mock("../../../hooks/useProximityPartners", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../../hooks/useProximityPartners")>()),
+  useProximityPairs: (pairs: unknown[]) => pairs.map(() => undefined),
 }));
 
 /** A neighborhood of `extra` new nodes around the expanded entity `n0`. */
@@ -80,7 +85,7 @@ describe("ExplorePanel expansion", () => {
   const latestModel = () => graphProps.at(-1)!.model;
 
   it("merges a canvas expansion into the view: neighbors added, nothing dropped, deduped", () => {
-    render(<ExplorePanel seeds={["a", "b"]} />);
+    render(<ExplorePanel proximityOn={false} onProximityOnChange={vi.fn()} onProximityChange={vi.fn()} seeds={["a", "b"]} />);
     const before = latestModel().nodes.map((n) => n.id);
     expect(before).toHaveLength(6);
 
@@ -96,17 +101,84 @@ describe("ExplorePanel expansion", () => {
   });
 
   it("expands with the layers currently enabled", () => {
-    render(<ExplorePanel seeds={["a", "b"]} />);
-    fireEvent.click(screen.getByRole("checkbox", { name: /co-occurrence hints/i }));
+    render(<ExplorePanel proximityOn={false} onProximityOnChange={vi.fn()} onProximityChange={vi.fn()} seeds={["a", "b"]} />);
+    fireEvent.click(screen.getByRole("checkbox", { name: /co-occurrence \(titles/i }));
     expand("n0");
     const [ids, options] = expansionsHook.mock.calls.at(-1)!;
     expect(ids).toEqual(["n0"]);
     expect(options).toMatchObject({ edgeTypes: ["verified", "category", "co_occurrence"] });
   });
 
+  it("gives an expansion the room left at that moment, once, and the merge accepts it", () => {
+    baseHook.mockReturnValue({
+      subgraph: fixtureSubgraph(98), // 100 nodes: 150 of the ceiling remain
+      isLoading: false,
+      failure: null,
+      refetch: vi.fn(),
+    });
+    render(<ExplorePanel proximityOn={false} onProximityOnChange={vi.fn()} onProximityChange={vi.fn()} seeds={["a", "b"]} />);
+    expect(latestModel().nodes).toHaveLength(100);
+    expand("n0");
+    const [, , rooms] = expansionsHook.mock.calls.at(-1)!;
+    expect(rooms.get("n0")).toBe(NODE_CEILING - 100);
+    expect(latestModel().nodes).toHaveLength(100 + expansionByCount);
+
+    // The graph grew, but the captured room (and so the query key) does not change.
+    expand("n1");
+    const [ids, , later] = expansionsHook.mock.calls.at(-1)!;
+    expect(ids).toEqual(["n0", "n1"]);
+    expect(later.get("n0")).toBe(NODE_CEILING - 100);
+    expect(later.get("n1")).toBe(NODE_CEILING - 100 - expansionByCount);
+    // The base query keeps the full ceiling.
+    expect(baseHook.mock.calls.at(-1)![1]).toMatchObject({ ceiling: NODE_CEILING });
+  });
+
+  it("gives an expansion exactly the room left, however small, with or without partners", () => {
+    baseHook.mockReturnValue({
+      subgraph: fixtureSubgraph(NODE_CEILING - 12), // 240 nodes
+      isLoading: false,
+      failure: null,
+      refetch: vi.fn(),
+    });
+    const { unmount } = render(<ExplorePanel proximityOn={false} onProximityOnChange={vi.fn()} onProximityChange={vi.fn()} seeds={["a", "b"]} />);
+    expand("n0");
+    expect(expansionsHook.mock.calls.at(-1)![2].get("n0")).toBe(10);
+    unmount();
+
+    // With the transcript layer on the room is the same; the hook splits it between the layers
+    // and the partners (see useNeighborhood.test.tsx).
+    render(<ExplorePanel onProximityChange={vi.fn()} seeds={["a", "b"]} proximityOn onProximityOnChange={vi.fn()} />);
+    expand("n0");
+    const [, options, rooms] = expansionsHook.mock.calls.at(-1)!;
+    expect(rooms.get("n0")).toBe(10);
+    expect(options.edgeTypes).toContain("proximity");
+  });
+
+  it("refuses an expansion when no room is left", () => {
+    baseHook.mockReturnValue({
+      subgraph: fixtureSubgraph(NODE_CEILING - 2), // 250 nodes
+      isLoading: false,
+      failure: null,
+      refetch: vi.fn(),
+    });
+    render(<ExplorePanel proximityOn={false} onProximityOnChange={vi.fn()} onProximityChange={vi.fn()} seeds={["a", "b"]} />);
+    expand("n0");
+    expect(expansionsHook.mock.calls.at(-1)![0]).toEqual([]);
+  });
+
+  it("starts with no expansions on a fresh mount, however the page was reached", () => {
+    const { unmount } = render(<ExplorePanel proximityOn={false} onProximityOnChange={vi.fn()} onProximityChange={vi.fn()} seeds={["a", "b"]} />);
+    expand("n0");
+    expect(expansionsHook.mock.calls.at(-1)![0]).toEqual(["n0"]);
+    unmount();
+    render(<ExplorePanel proximityOn={false} onProximityOnChange={vi.fn()} onProximityChange={vi.fn()} seeds={["a", "b"]} />);
+    expect(expansionsHook.mock.calls.at(-1)![0]).toEqual([]);
+    expect(latestModel().nodes).toHaveLength(6);
+  });
+
   it("table Expand and canvas double-click share one handler, and the button is keyboard-operable", async () => {
     const user = userEvent.setup();
-    render(<ExplorePanel seeds={["a", "b"]} />);
+    render(<ExplorePanel proximityOn={false} onProximityOnChange={vi.fn()} onProximityChange={vi.fn()} seeds={["a", "b"]} />);
     const button = screen.getAllByRole("button", { name: "Expand Neighbor 1" })[0]!;
     button.focus();
     expect(button).toHaveFocus();
@@ -123,7 +195,7 @@ describe("ExplorePanel expansion", () => {
 
   it("refuses an expansion that would pass the ceiling, drops nothing, and says so (FR-008)", () => {
     expansionByCount = NODE_CEILING; // far more than fits
-    render(<ExplorePanel seeds={["a", "b"]} />);
+    render(<ExplorePanel proximityOn={false} onProximityOnChange={vi.fn()} onProximityChange={vi.fn()} seeds={["a", "b"]} />);
     const before = latestModel().nodes.map((n) => n.id);
     expand("n0");
     expect(latestModel().nodes.map((n) => n.id)).toEqual(before);
@@ -139,7 +211,7 @@ describe("ExplorePanel expansion", () => {
       refetch: vi.fn(),
     });
     expansionByCount = 2; // 2 new + key-n0, which is already shown: exactly fills the ceiling
-    render(<ExplorePanel seeds={["a", "b"]} />);
+    render(<ExplorePanel proximityOn={false} onProximityOnChange={vi.fn()} onProximityChange={vi.fn()} seeds={["a", "b"]} />);
     expand("n0");
     expect(latestModel().nodes).toHaveLength(NODE_CEILING);
     expect(screen.getByTestId("explore-ceiling")).not.toHaveTextContent(/not added/);
@@ -152,7 +224,7 @@ describe("ExplorePanel expansion", () => {
       failure: null,
       refetch: vi.fn(),
     });
-    render(<ExplorePanel seeds={["a", "b"]} />);
+    render(<ExplorePanel proximityOn={false} onProximityOnChange={vi.fn()} onProximityChange={vi.fn()} seeds={["a", "b"]} />);
     expect(latestModel().nodes).toHaveLength(NODE_CEILING);
     expect(screen.getByTestId("explore-ceiling")).toBeInTheDocument();
     expand("n0");
@@ -162,7 +234,7 @@ describe("ExplorePanel expansion", () => {
 
   it("shows a non-blocking error when an expansion fails, keeping the view", () => {
     expansionsHook.mockReturnValue({ results: [undefined], pending: 0, failed: 1 });
-    render(<ExplorePanel seeds={["a", "b"]} />);
+    render(<ExplorePanel proximityOn={false} onProximityOnChange={vi.fn()} onProximityChange={vi.fn()} seeds={["a", "b"]} />);
     expect(screen.getByTestId("explore-expand-error")).toBeInTheDocument();
     expect(latestModel().nodes).toHaveLength(6);
   });

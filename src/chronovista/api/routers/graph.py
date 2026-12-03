@@ -20,24 +20,35 @@ VIII) rather than 500; ``/graph/connect`` returns 503.
 from __future__ import annotations
 
 from functools import lru_cache
+from typing import cast
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, Query
 from pydantic import BaseModel, Field
+from sqlalchemy.ext.asyncio import AsyncSession
 
-from chronovista.api.deps import require_auth
+from chronovista.api.deps import get_db, require_auth
+from chronovista.api.routers.connection_evidence import WindowParam
 from chronovista.exceptions import APIError, APIValidationError, NotFoundError
 from chronovista.graph import GraphUnavailableError, Neo4jClient
+from chronovista.models.connection_evidence import (
+    ProximityPairStatus,
+    ProximityPartnerPage,
+    ProximitySettings,
+    ProximityWindow,
+)
 from chronovista.models.graph_connection import (
     EdgeLayer,
     GraphConnection,
     GraphSubgraph,
     ServingHealth,
 )
+from chronovista.repositories.named_entity_repository import NamedEntityRepository
 from chronovista.repositories.neo4j_graph_repository import (
     EntityNotInGraphError,
     Neo4jGraphRepository,
 )
+from chronovista.services import proximity_service
 from chronovista.services.connection_service import ConnectionService
 
 
@@ -196,6 +207,53 @@ async def graph_connect(
         ) from exc
 
 
+def proximity_settings(
+    window: WindowParam = 30,
+    min_videos: int = Query(1, ge=1, description="fewest supporting videos to show"),
+    max_videos: int | None = Query(
+        None, ge=1, description="most supporting videos to show (absent: any)"
+    ),
+    exclude_related: bool = Query(
+        False,
+        description=(
+            "hide partners with a direct imported relationship (either direction) or a "
+            "known-relation review verdict"
+        ),
+    ),
+    hide_reviewed: bool = Query(
+        False, description="hide every reviewed pair, whatever its verdict"
+    ),
+) -> ProximitySettings:
+    """The transcript proximity layer's settings, read and validated once for every endpoint.
+
+    The neighbourhood, the companion list and the one-pair read take them alike, so the three
+    cannot validate or name them differently (Feature 123).
+    """
+    if max_videos is not None and max_videos < min_videos:
+        raise APIValidationError(
+            message="max_videos must be greater than or equal to min_videos."
+        )
+    return ProximitySettings(
+        window_seconds=cast(ProximityWindow, window),
+        min_videos=min_videos,
+        max_videos=max_videos,
+        exclude_related=exclude_related,
+        hide_reviewed=hide_reviewed,
+    )
+
+
+async def _require_live(session: AsyncSession, entity_id: UUID) -> None:
+    """404 unless ``entity_id`` is an active, unmerged entity of the library."""
+    if entity_id not in await NamedEntityRepository().live_summaries(
+        session, [entity_id]
+    ):
+        raise NotFoundError(
+            resource_type="Entity",
+            identifier=str(entity_id),
+            hint="Not a live entity of this library (it may have been merged).",
+        )
+
+
 @router.get(
     "/graph/neighborhood",
     response_model=GraphSubgraph,
@@ -216,8 +274,8 @@ async def graph_neighborhood(
     edge_types: list[str] | None = Query(
         None,
         description=(
-            "trust layers to include: verified, category, co_occurrence "
-            "(default: verified + category; co-occurrence hidden — FR-007)"
+            "layers to include: verified, category, co_occurrence, proximity "
+            "(default: verified + category; co-occurrence and proximity hidden — FR-007)"
         ),
     ),
     max_category_size: int = Query(
@@ -225,7 +283,15 @@ async def graph_neighborhood(
         ge=1,
         description="category-specificity floor; broader categories excluded — FR-013",
     ),
+    settings: ProximitySettings = Depends(proximity_settings),
+    proximity_limit: int = Query(
+        60,
+        ge=1,
+        le=250,
+        description="proximity: partners drawn per explored seed (shrinks first at the ceiling)",
+    ),
     repo: Neo4jGraphRepository = Depends(get_graph_repository),
+    session: AsyncSession = Depends(get_db),
 ) -> GraphSubgraph:
     """Return the Explore-mode neighborhood subgraph for the seed(s).
 
@@ -233,9 +299,15 @@ async def graph_neighborhood(
     not-yet-loaded / unreachable graph returns **503**; a seed id valid but absent from the
     current graph returns **404**; invalid parameters (no seed, ``ceiling < limit``, unknown
     layer name, out-of-range bounds) return **422**.
+
+    With ``proximity`` (Feature 123) the transcript partners are read from Postgres in one
+    read-only snapshot, as the evidence panel reads; a seed absent from the graph but live in
+    the library is then served its partners alone instead of a 404. The layer's settings
+    (:func:`proximity_settings`) apply only to it, and are validated whatever the layers.
     """
     if not seed:
         raise APIValidationError(message="At least one seed entity id is required.")
+    seed = list(dict.fromkeys(seed))
     if ceiling < limit:
         raise APIValidationError(
             message="ceiling must be greater than or equal to limit."
@@ -248,7 +320,10 @@ async def graph_neighborhood(
             layers = frozenset(EdgeLayer(value) for value in edge_types)
         except ValueError as exc:
             raise APIValidationError(
-                message="edge_types must be layer names: verified, category, co_occurrence."
+                message=(
+                    "edge_types must be layer names: verified, category, co_occurrence, "
+                    "proximity."
+                )
             ) from exc
     # Servability gate (FR-010): never serve from a non-servable graph.
     try:
@@ -259,6 +334,9 @@ async def graph_neighborhood(
         raise GraphUnavailableAPIError(
             "The connection graph is rebuilding or not yet loaded."
         )
+    with_proximity = layers is not None and EdgeLayer.PROXIMITY in layers
+    if with_proximity:
+        await proximity_service.begin_read_snapshot(session)
     service = ConnectionService(repo)
     try:
         return await service.neighborhood(
@@ -268,17 +346,77 @@ async def graph_neighborhood(
             ceiling=ceiling,
             layers=layers,
             max_category_size=max_category_size,
+            session=session if with_proximity else None,
+            proximity=settings,
+            proximity_limit=proximity_limit,
         )
     except GraphUnavailableError as exc:
         raise GraphUnavailableAPIError(
             "The connection graph became unavailable."
         ) from exc
     except EntityNotInGraphError as exc:
+        hint = (
+            "The id is valid but is not in the current graph (the graph may be older "
+            "than the library)."
+        )
+        if with_proximity:
+            hint += " It is not a live library entity either."
         raise NotFoundError(
-            resource_type="Entity",
-            identifier=str(exc.identifier),
-            hint=(
-                "The id is valid but is not in the current graph (the graph may be older "
-                "than the library)."
-            ),
+            resource_type="Entity", identifier=str(exc.identifier), hint=hint
         ) from exc
+
+
+@router.get(
+    "/graph/proximity/partners",
+    response_model=ProximityPartnerPage,
+    summary="Every transcript partner of one entity, paged in the graph's order",
+)
+async def proximity_partners(
+    entity: UUID = Query(..., description="the explored entity"),
+    settings: ProximitySettings = Depends(proximity_settings),
+    limit: int = Query(25, ge=1, le=100),
+    offset: int = Query(0, ge=0),
+    session: AsyncSession = Depends(get_db),
+) -> ProximityPartnerPage:
+    """The companion list (Feature 123, FR-021): the partners the graph draws, and the rest.
+
+    Same order, settings and counts as the neighbourhood's proximity layer: page 1 with
+    ``limit = proximity_limit`` holds exactly the partners the graph draws for this entity.
+    Postgres only: every partner is keyed ``entity:<uuid>``, and the client maps it onto the
+    graph it has drawn. Read in one read-only snapshot. An unknown, merged or deprecated
+    entity is a 404.
+    """
+    await proximity_service.begin_read_snapshot(session)
+    await _require_live(session, entity)
+    return await proximity_service.entity_partners(
+        session, entity_id=entity, settings=settings, limit=limit, offset=offset
+    )
+
+
+@router.get(
+    "/graph/proximity/pair",
+    response_model=ProximityPairStatus,
+    summary="One pair under the transcript layer's settings, read as the evidence panel reads it",
+)
+async def proximity_pair(
+    a: UUID = Query(..., description="the explored entity"),
+    b: UUID = Query(..., description="its partner"),
+    settings: ProximitySettings = Depends(proximity_settings),
+    session: AsyncSession = Depends(get_db),
+) -> ProximityPairStatus:
+    """One pair's count, closest gap and "updating" at the window, and whether it matches.
+
+    For a partner added to the graph and the panel's "outside the current settings" notice
+    (Feature 123, FR-021, FR-024): read through the panel's own query, so it agrees with the
+    panel (P4). Postgres only; ``partner.node_key`` is ``entity:<uuid>``. A pair of one entity
+    with itself is a 422 (as for the passages); an unknown, merged or deprecated ``a`` is a
+    404. An unknown or non-live ``b`` reads like a partner with nothing within the window
+    (``partner`` null), deliberately: the answer to "is it a partner here" is the same.
+    """
+    if a == b:
+        raise APIValidationError(message="a and b must be different entities.")
+    await proximity_service.begin_read_snapshot(session)
+    await _require_live(session, a)
+    return await proximity_service.pair_status(
+        session, entity_id=a, partner_id=b, settings=settings
+    )

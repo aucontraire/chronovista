@@ -55,7 +55,13 @@ Project-specific terminology used throughout chronovista documentation and code.
 :   Discussion passages from different transcript languages of one video whose time ranges overlap, grouped transitively. The unit the evidence panel counts, so a translation never adds to a count; each language's passage remains inspectable as a variant.
 
 **Proximity Window**
-:   How close is "close": 15, 30, 60 or 120 seconds between the starts of the two mentions (inclusive). The evidence panel's selector, kept in the page address.
+:   How close is "close": 15, 30, 60 or 120 seconds between the starts of the two mentions (inclusive). One setting shared by the evidence panel and the transcript proximity layer, kept in the page address.
+
+**Transcript Proximity Layer**
+:   The connection explorer's Explore layer that draws an edge from each explored entity to every entity mentioned within the **proximity window** of it in your transcripts, labelled with its **supporting videos**. It reads the live library and agrees with the evidence panel for the same pair and window (invariant [P4](architecture/invariants.md#p4-the-graph-edge-and-the-evidence-panel-agree-about-a-pair)). It replaced the "co-occurs in transcripts" edge in Explore. See [Find transcript associations in Explore](user-guide/connection-explorer.md#find-transcript-associations-in-explore) and [The graph layer](architecture/transcript-proximity.md#the-graph-layer-transcript-partners-in-explore).
+
+**Supporting Videos**
+:   For a pair of entities and a window, the number of distinct videos in which they have at least one co-mention within that window. A video counts once, whatever its languages. The transcript proximity layer labels and orders its edges by it, highest first; it measures how often a pair recurs, not how relevant it is.
 
 **Farther Apart (videos)**
 :   Videos where both entities are spoken in the same transcript language but never within the chosen window. Reported as a separate count and list in the evidence panel, never in its totals.

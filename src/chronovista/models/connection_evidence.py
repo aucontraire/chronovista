@@ -17,6 +17,8 @@ from typing import Literal, Self
 
 from pydantic import BaseModel, ConfigDict, Field, computed_field, model_validator
 
+from chronovista.models.relationship_candidate import VerdictCategory
+
 # The six detection methods permitted by the ``entity_mentions.detection_method`` CHECK constraint
 # (``db/models.py``). Kept as a Literal so a drifted value fails at the boundary; a same-PR fitness
 # guard keeps this list and the DB CHECK in lockstep.
@@ -336,3 +338,120 @@ class FartherVideos(BaseModel):
     def truncated(self) -> bool:
         """Whether more videos remain after this page (offset-aware)."""
         return self.offset + self.returned < self.total
+
+
+# ---------------------------------------------------------------------------
+# The graph proximity layer (Feature 123): an entity's transcript partners, read with the same
+# rule the panel reads one pair with (P4), under the layer's display settings.
+# ---------------------------------------------------------------------------
+
+ProximityLayerState = Literal[
+    "partners", "no_match", "no_partner_in_window", "no_transcript", "not_computed"
+]
+
+
+class ProximitySettings(BaseModel):
+    """The layer's display settings; the panel shares ``window_seconds`` (FR-007, FR-008).
+
+    Thresholds govern display, never measurement: every setting is applied on read. ``max_videos``
+    ``None`` means "Any".
+    """
+
+    model_config = ConfigDict(strict=True)
+
+    window_seconds: ProximityWindow = 30
+    min_videos: int = Field(default=1, ge=1)
+    max_videos: int | None = Field(default=None, ge=1)
+    exclude_related: bool = False
+    hide_reviewed: bool = False
+
+    @model_validator(mode="after")
+    def _range_is_ordered(self) -> Self:
+        if self.max_videos is not None and self.max_videos < self.min_videos:
+            raise ValueError("max_videos must be at least min_videos")
+        return self
+
+
+class ProximityPartner(BaseModel):
+    """One transcript partner of an explored entity under the settings (FR-003, FR-014).
+
+    ``video_count`` equals the panel's video count for the pair at the window (P4).
+    ``node_key`` is ``"entity:<uuid>"`` from the Postgres reads; the neighbourhood replaces it
+    with the graph's element id when the partner is in the exported graph (FR-005), and the
+    client maps list and pair results onto the graph it has drawn. ``updating`` is True when the
+    panel would report the pair pending or failed (FR-026, FR-026a).
+    """
+
+    model_config = ConfigDict(strict=True)
+
+    entity_id: uuid.UUID
+    name: str
+    entity_type: str
+    node_key: str
+    video_count: int = Field(ge=1)
+    closest_gap_seconds: float = Field(ge=0)
+    verdict: VerdictCategory | None = None
+    updating: bool = False
+
+
+class ProximityLayerSummary(BaseModel):
+    """The layer's state for one explored entity (FR-020, FR-026, FR-027).
+
+    ``at_window`` counts partners at the window before the range and filters, so "none match"
+    is never mistaken for "no data". ``pending_transcripts`` and ``failed_transcripts`` count
+    ``(video, language)`` transcripts, the panel's unit.
+    """
+
+    model_config = ConfigDict(strict=True)
+
+    entity_id: uuid.UUID
+    settings: ProximitySettings
+    state: ProximityLayerState
+    at_window: int = Field(default=0, ge=0)
+    matched: int = Field(default=0, ge=0)
+    shown: int = Field(default=0, ge=0)
+    max_video_count: int = Field(default=0, ge=0)
+    pending_transcripts: int = Field(default=0, ge=0)
+    failed_transcripts: int = Field(default=0, ge=0)
+
+
+class ProximityPartnerPage(BaseModel):
+    """A page of an entity's partners, in the graph's order (the companion list, FR-021)."""
+
+    model_config = ConfigDict(strict=True)
+
+    summary: ProximityLayerSummary
+    items: list[ProximityPartner] = Field(default_factory=list)
+    limit: int = Field(ge=1)
+    offset: int = Field(default=0, ge=0)
+    total: int = Field(default=0, ge=0)
+
+
+class ProximityEdgeDetail(BaseModel):
+    """What a transcript proximity edge carries in the graph (FR-003, FR-014, FR-026)."""
+
+    model_config = ConfigDict(strict=True)
+
+    video_count: int = Field(ge=1)
+    closest_gap_seconds: float = Field(ge=0)
+    verdict: VerdictCategory | None = None
+    updating: bool = False
+
+
+class ProximityPairStatus(BaseModel):
+    """One pair under the layer's settings, as the panel reads it (FR-021, FR-024).
+
+    ``partner`` is the pair at the window whatever the range and filters (``None`` when there is
+    no qualifying co-mention within the window, or the partner is not live); ``matches`` says
+    whether it passes them. Its counts and ``updating`` equal the panel's (P4).
+    """
+
+    model_config = ConfigDict(strict=True)
+
+    entity_id: uuid.UUID
+    partner_id: uuid.UUID
+    settings: ProximitySettings
+    partner: ProximityPartner | None = None
+    matches: bool = False
+    pending_transcripts: int = Field(default=0, ge=0)
+    failed_transcripts: int = Field(default=0, ge=0)

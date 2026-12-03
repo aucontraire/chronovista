@@ -8,8 +8,10 @@ especially associations that the imported Wikidata/DBpedia relationships don't h
 Proximity **surfaces evidence; it does not infer relationships.** It never decides that two entities are
 related, and it never writes to the relationship-candidate queue. A human reads the passages and gives
 them meaning. The evidence panel reads it (since Feature 118: see
-[Discussion passages](#discussion-passages-what-the-evidence-panel-shows) below), the graph view is the
-next consumer, and the candidate queue reads it through its own threshold (see the end of this page).
+[Discussion passages](#discussion-passages-what-the-evidence-panel-shows) below), the connection
+explorer's Explore view draws it as a graph layer (since Feature 123: see
+[The graph layer](#the-graph-layer-transcript-partners-in-explore) below), and the candidate queue reads
+it through its own threshold (see the end of this page).
 
 ## Why proximity, not plain co-occurrence
 
@@ -124,8 +126,8 @@ is retried immediately and is not counted as a failure.
 
 ## Reading it
 
-The repository offers three reads for consumers (internal methods; the evidence panel and graph slices
-will expose them):
+The repository offers these reads for consumers (internal methods; the evidence panel and the graph
+layer expose them through the API):
 
 - **Scope states**: the state of each transcript scope of some videos.
 - **Pair summaries**: for each pair, in one consistent read:
@@ -138,6 +140,8 @@ will expose them):
       the numbers may still change.
 - **Records for a pair**: each close co-mention within a window, closest first, with the video,
   language, and both segments, so the passages can be opened.
+- **Partners of an entity** (Feature 123): for one entity, every partner with its closest gap per
+  video, and the state of every scope the entity appears in. The graph layer reads it (below).
 
 ## Discussion passages: what the evidence panel shows
 
@@ -224,6 +228,188 @@ A single statement joining the records to the qualifying mentions was tried firs
 production. Postgres estimates the visible-name match (`lower(unaccent(text)) = name`) at one row, plans
 nested loops on that estimate, and re-evaluates the whole mention set per record: up to 39 seconds for a
 dense pair. The two-statement read takes about one second for the densest pair in the library.
+
+## The graph layer: transcript partners in Explore
+
+The panel answers "where are these two discussed together?" for a pair you already have. The graph
+layer (Feature 123) is the step before it: finding the pair. In the connection explorer's Explore
+view, it draws an edge from each explored entity to every **transcript partner** that passes the
+display settings, labelled with its number of **supporting videos**: the distinct videos in which the
+pair has at least one co-mention within the window. How to use it is in
+[Find transcript associations in Explore](../user-guide/connection-explorer.md#find-transcript-associations-in-explore).
+
+### Why it replaced the same-video edge
+
+Before this layer, Explore's only transcript edge was `CO_OCCURS_TRANSCRIPT`, "co-occurs in
+transcripts". It was a different measurement, and showing both would have put two transcript edges
+with two meanings on one pair.
+
+- **It ignored time.** It linked two entities mentioned anywhere in two or more shared videos. A pair
+  discussed together in one video never appeared, and a pair named twenty minutes apart in two long
+  conversations did.
+- **It ignored the evidence rule.** It counted every transcript mention row, where proximity counts
+  only mentions that
+  [pass the shared rule](#which-mentions-count-one-rule-shared-with-the-evidence-panel).
+- **It was a snapshot.** It was computed at the last graph export, while the panel reads the live
+  library. The two could disagree about the same pair, and nothing said which was right.
+- **The cap dropped it first.** When an entity had more neighbours than the cap, co-occurrence went
+  before imported relationships and categories, so the layer being explored was the one that
+  disappeared for the busiest entities.
+
+The difference is large. On one data state on 2026-12-02, the busiest entity had 1,597 partners by the
+old edge and 1,313 by proximity at 30 s, with 1,211 in both. Every difference was attributed: 102
+partners appear only in proximity because the old edge needed two shared videos, and 386 appear only in
+the old edge because the two were never mentioned within 30 s. For an entity at the median partner
+count, the old edge had 83 partners and proximity at 30 s had 13. No difference was left unexplained.
+
+Connect mode, which finds paths between two entities, still uses the old edge, because the graph export
+still produces it and proximity has no paths yet. It is labelled *"mentioned in the same videos"* there,
+so it is not read as proximity.
+
+### How the layer is assembled
+
+Proximity lives in Postgres and the rest of Explore lives in the exported Neo4j graph, so the server
+merges them in one request (`ConnectionService._with_proximity`). The proximity read runs in a
+`REPEATABLE READ READ ONLY` snapshot, as the panel's does, so every count comes from one moment.
+
+For each explored seed, `proximity_service.entity_partners` applies the settings in a fixed order:
+partners at the window, then live entities only (merged and deprecated entities are never drawn), then
+the supporting-video range, the relationship filter and the review toggle, then the order, then the
+cap. The order is by supporting videos, highest first, with ties broken by closest gap, then
+case-insensitive name, then entity id. It is labelled as video recurrence, never as relevance. The
+companion endpoint, `GET /graph/proximity/partners`, pages through the same list with the same function,
+so its first page is exactly what the graph draws.
+
+**Separate quotas.** The partners are read first. Each seed then gets up to `proximity_limit` partners
+(60 by default), and the graph's own layers keep their `limit` and order within the rest of the
+ceiling. Room is reserved only for partners that exist. If the union would pass the ceiling, the
+proximity quota shrinks first, down to a floor of at most `min(proximity_limit, limit)`. This keeps
+both promises: imported context never crowds out the transcript layer, and transcript settings never
+remove imported context. The layer's own matched and shown counts are reported per seed, because the
+subgraph's `total_available` describes the whole graph.
+
+**Expansions split their room.** Expanding a node is a request with its own `ceiling`: the room the graph
+had left when the node was expanded, and never less than 60. With the layer on, the browser sends half
+of that room as `limit` and half as `proximity_limit` (`expansionSplit` in `useNeighborhood.ts`). Without
+the split, an expansion near the 250-node ceiling would get no transcript partners at all: its `ceiling`
+and the default `limit` are both 60, so imported context keeps its whole limit, no room is left to
+reserve, and the proximity floor falls to zero. The layer being explored would vanish exactly where the
+graph is busiest, which is the failure the separate quotas exist to prevent. The price is that an
+expansion with the layer on brings at most half its room in imported context.
+
+**One edge per pair.** A pair is drawn as one undirected `PROXIMITY` edge, with its entities in
+canonical order (smaller id first), whichever of them was explored and however many were. Its count
+is the pair's, which is the same from either side.
+
+**Partners missing from the export.** A partner that is in the graph reuses its node key, or it would be
+drawn twice. One that is not gets the key `entity:<uuid>`, with its name and type from the library. The
+export holds every grounded active entity plus every entity in a pair sharing two or more videos, so a
+partner is missing for one of two reasons: it has no Wikidata grounding and was never in such a pair,
+or it was created after the last export. On 2026-12-02, 83 of the 2,098 entities with proximity records
+(4.0%) had no grounding, which bounds the first cause. A seed missing from the graph but live in the
+library is served its partners alone, instead of the 404 Explore gives without the layer.
+
+Proximity is read for the seeds only, not for nodes reached at radius 2. Expanding a node is its own
+request, seeded on that node, as before.
+
+### Why the graph and the panel agree
+
+The graph reads every partner of an entity at once, and the panel reads one pair's passages, so they
+are two reads by necessity. Invariant
+[P4](invariants.md#p4-the-graph-edge-and-the-evidence-panel-agree-about-a-pair) keeps them one
+behaviour: for any pair and window they report the same qualifying videos, video count, closest gap and
+pending state.
+
+The two reads can differ only where a stored record no longer counts: one of its anchor mentions was
+excluded, corrected away or lost its visible name. One keep rule decides that,
+`_qualifying_anchors`: a record counts while both of its anchor segments still hold a qualifying
+mention. The panel executes it, and the graph's per-entity read joins it in SQL. "Updating" is decided
+by one helper, `_scope_health`, for both.
+
+The graph applies the keep rule only to records in scopes that are pending, failing or never computed.
+In a current scope it keeps every record, because every write that changes mentions, exclusions or
+visible names marks its scopes stale first (invariant P1). So P4 holds while P1 holds. This was the
+owner's decision, for a measured reason: on 2026-12-02, re-checking every record for the busiest entity
+(1,630 partners and 546,689 records at 120 s) took a median of 5,339 ms; counting current scopes from
+stored records took 678 ms. A write that skipped P1 would make proximity itself wrong, and the two
+views could then differ for that scope.
+
+Feature 117's per-entity read counted stored records without the keep rule, so while a scope was
+pending the graph and the panel could disagree. P4's guards are integration tests on fixtures in
+exactly those states, at every window.
+
+### The relationship filter has one definition
+
+"No direct imported relationship" hides a partner when an imported relationship field on either entity
+names the other. That definition already existed: the novelty check of the
+[relationship-candidate queue](relationship-discovery.md) derives it in both directions, resolves
+targets to library entities, and normalises direction. The filter reuses it
+(`direct_relation_pairs`) rather than adding a second derivation. Both rest on one list of
+relationship fields, `wikidata_properties.RELATIONS`, which the graph export also generates its
+relationship types from.
+
+The filter reads the library's imported fields, not the exported graph's edges. The reason is reuse,
+not a preference for one store. One consequence: after an enrichment and before the next export, the
+filter can hide a partner whose imported edge is not drawn yet. The control's help text says it reads
+this library's data.
+
+**Review verdicts come from the library's record**, the relationship-candidate review status. The
+graph holds a copy of reviewed verdicts, derived from an older file, that disagrees with it; the layer
+does not read that copy. Verdicts are split in one place, `models/relationship_candidate.py`:
+
+- `KNOWN_RELATION_VERDICTS` (*associated with*, *covers*, *co-cast*) are real relationships, so the filter
+  hides them as it hides an imported one.
+- `BADGED_VERDICTS` (*coincidence*, *artifact*) stay visible with a badge, because they were judged on
+  titles and descriptions only, and do not settle what the transcripts show.
+
+A contract guard fails when the set of verdicts changes, so a new verdict forces a decision instead of
+silently landing in neither group. Reviews exist only for candidate pairs, which share five or more
+videos, so a one-video pair is never badged.
+
+### Pending and empty states
+
+Each explored seed gets a summary (`ProximityLayerSummary`) with one of five states, so an empty layer
+always says why it is empty:
+
+| State | Meaning |
+|---|---|
+| `not_computed` | none of the entity's transcripts is computed yet |
+| `no_transcript` | the entity has no transcript mention that passes the shared rule |
+| `no_partner_in_window` | computed, but no partner within the window |
+| `no_match` | partners exist at the window (`at_window`), but none pass the settings |
+| `partners` | partners are drawn |
+
+The summary also carries `pending_transcripts` and `failed_transcripts`, counted in the panel's unit
+(one per video and language). Each edge carries `updating`, which is true exactly when the panel would
+report the pair pending or failed. "Not computed" is decided on pending transcripts only, as the panel
+decides it, so an entity whose transcripts are all failing reports the failure instead of waiting.
+
+The Explore view turns each summary into a notice. Its pending and failed sentences come from
+`proximityCopy.ts`, the module the panel uses for its own, so the two say the same thing in the same unit. It shows
+the empty states, the "showing N of M" line with its companion list, and the pending and failed counts.
+An edge whose `updating` is true is drawn with a sparser dash and the label suffix " · updating", so it
+reads without colour; by the definition above, that mark equals the panel's pending-or-failed state for
+the pair.
+
+While any summary reports pending transcripts, the view polls the neighbourhood every 3 seconds, the
+panel's own interval, and stops when none is pending. Failures alone do not poll: a scope counted as
+failing has failed three times and stays that way until `chronovista proximity retry-failed` is run, so
+asking again every few seconds would only repeat the same answer. A pair opened in the panel that no longer matches
+the layer's settings is said to be outside them, from a one-pair read (`/graph/proximity/pair`) that
+goes through the panel's own query, so it cannot disagree with the panel; a pair that matches but is cut
+by the cap is not. A partner added to the graph is kept current the same way: it shows the pair's live
+count at the window, marked "outside current settings" when it no longer matches, and no count while
+its read is loading, never the count it had when it was added.
+
+### Known costs
+
+- **All-pending windows.** After a rule-version release, a fresh install or a full rescan, every scope is
+  pending, so every record goes through the keep rule. On 2026-12-02 the busiest entity's read took
+  4,678 ms in that state (simulated), against 499 ms converged. The window is short: the worker
+  recomputed all 3,384 scopes in 8½ minutes the same day. After a single correction, only that
+  transcript's records take the slow path.
+- **Two hub seeds.** Exploring two of the busiest entities at once took about 2.5 s in the 2026-12-02
+  review, and toggling any layer reads proximity again.
 
 ## Operating it
 

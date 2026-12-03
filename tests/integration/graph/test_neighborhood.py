@@ -31,16 +31,23 @@ _BUSY_SEED = (
     "MATCH (s:Entity) WHERE s.entityId IS NOT NULL "
     "RETURN s.entityId AS a, count {(s)--()} AS d ORDER BY d DESC LIMIT 1"
 )
-# A seed that has at least one CO_OCCURS_* neighbor (for the default-hides-co-occurrence test).
+# A seed with at least one co-occurrence neighbor Explore draws (Feature 123: Explore no longer
+# draws CO_OCCURS_TRANSCRIPT, so a seed whose only co-occurrence is transcript would not do).
 _SEED_WITH_CO_OCCURRENCE = (
     "MATCH (s:Entity)-[r]-(:Entity) WHERE type(r) STARTS WITH 'CO_OCCURS_' "
+    "AND type(r) <> 'CO_OCCURS_TRANSCRIPT' "
     "RETURN s.entityId AS a LIMIT 1"
 )
-# A seed that has BOTH a verified (wikidata) neighbor and co-occurrence neighbors.
+# A seed that has BOTH a verified (wikidata) neighbor and drawable co-occurrence neighbors.
 _SEED_MIXED_LAYERS = (
     "MATCH (s:Entity)-[v]-(:Entity) WHERE v.layer='wikidata' "
-    "AND EXISTS { MATCH (s)-[c]-(:Entity) WHERE type(c) STARTS WITH 'CO_OCCURS_' } "
+    "AND EXISTS { MATCH (s)-[c]-(:Entity) WHERE type(c) STARTS WITH 'CO_OCCURS_' "
+    "AND type(c) <> 'CO_OCCURS_TRANSCRIPT' } "
     "RETURN s.entityId AS a LIMIT 1"
+)
+# A seed with a same-video transcript edge (Feature 123: Explore must never draw it).
+_SEED_WITH_TRANSCRIPT_EDGE = (
+    "MATCH (s:Entity)-[:CO_OCCURS_TRANSCRIPT]-(:Entity) RETURN s.entityId AS a LIMIT 1"
 )
 
 
@@ -104,6 +111,23 @@ class TestNeighborhood:
             ),
         )
         assert any(e.layer is EdgeLayer.CO_OCCURRENCE for e in optin_sg.edges)
+
+    async def test_explore_never_draws_the_same_video_transcript_edge(
+        self, client: Neo4jClient
+    ) -> None:
+        # FR-002: the live proximity layer replaces CO_OCCURS_TRANSCRIPT in Explore, so it is
+        # absent even with co-occurrence requested, from the neighbours and from the mesh.
+        seed = await _one(client, _SEED_WITH_TRANSCRIPT_EDGE)
+        if seed is None:
+            pytest.skip("no seed with a CO_OCCURS_TRANSCRIPT edge")
+        sg = await Neo4jGraphRepository(client).neighborhood(
+            [seed],
+            limit=200,
+            layers=frozenset(
+                {EdgeLayer.VERIFIED, EdgeLayer.CATEGORY, EdgeLayer.CO_OCCURRENCE}
+            ),
+        )
+        assert all(e.edge_type != "CO_OCCURS_TRANSCRIPT" for e in sg.edges)
 
     async def test_cap_drops_co_occurrence_before_verified(
         self, client: Neo4jClient

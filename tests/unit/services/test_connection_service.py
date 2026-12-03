@@ -19,23 +19,34 @@ import re
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 
+from chronovista.models.connection_evidence import (
+    ProximityLayerSummary,
+    ProximityPartner,
+    ProximityPartnerPage,
+    ProximitySettings,
+)
 from chronovista.models.graph_connection import (
     ConnectionChain,
     ConnectionKind,
+    EdgeLayer,
     GraphConnection,
     GraphNode,
+    GraphSubgraph,
     PathStep,
     ReviewedVerdict,
+    SubgraphNode,
 )
 from chronovista.repositories import neo4j_graph_repository
+from chronovista.repositories.named_entity_repository import NamedEntityRepository
 from chronovista.repositories.neo4j_graph_repository import (
     EntityNotInGraphError,
     Neo4jGraphRepository,
 )
+from chronovista.services import proximity_service
 from chronovista.services.connection_service import (
     AmbiguousEntityError,
     ConnectionService,
@@ -214,7 +225,7 @@ _EXERCISED_QUERY_METHODS = {
     "entity_ids_in_graph",
     "health",
     "read_meta",
-    "_resolve_seed_nodes",
+    "nodes_for_entities",
     "_neighbor_edges",
     "_mesh_edges",
 }
@@ -228,7 +239,7 @@ async def _exercise_all_query_methods(repo: Neo4jGraphRepository) -> None:
     await repo.entity_ids_in_graph([uuid4()])
     # Feature 115 Explore-mode query builders. Issued directly so the FR-008/FR-016 scans see
     # them: neighborhood() delegates to these three and holds no session.run of its own.
-    await repo._resolve_seed_nodes([uuid4()])
+    await repo.nodes_for_entities([uuid4()])
     await repo._neighbor_edges(["node-a"], 500)
     await repo._mesh_edges(["node-a", "node-b"], frozenset())
 
@@ -474,3 +485,197 @@ class TestUS2CoincidencePolicy:
             )
         )
         assert ConnectionKind.CO_OCCURRENCE_TRANSCRIPT in {c.kind for c in out.chains}
+
+
+# ----- Feature 123: the transcript proximity layer merged into the neighbourhood ----------
+
+
+class _GraphFake:
+    """A graph repository that honours ``limit`` and ``ceiling`` like the real one: it draws
+    the seeds plus as many synthetic neighbours as the caps allow, out of ``available``.
+    """
+
+    def __init__(self, in_graph: set[UUID], available: int = 1000) -> None:
+        self.in_graph = in_graph
+        self.available = available
+        self.calls: list[dict[str, Any]] = []
+
+    async def nodes_for_entities(
+        self, entity_ids: list[UUID]
+    ) -> dict[UUID, tuple[str, GraphNode]]:
+        return {
+            e: (f"n-{e}", GraphNode(entity_id=e, name="In graph", label="person"))
+            for e in entity_ids
+            if e in self.in_graph
+        }
+
+    async def neighborhood(self, seeds: list[UUID], **kwargs: Any) -> GraphSubgraph:
+        self.calls.append(kwargs)
+        room = max(0, min(kwargs["limit"], kwargs["ceiling"]) - len(seeds))
+        drawn = min(room, self.available)
+        nodes = [
+            SubgraphNode(
+                node_key=f"n-{s}", node=GraphNode(entity_id=s, name="S", label="person")
+            )
+            for s in seeds
+        ] + [
+            SubgraphNode(
+                node_key=f"g{i}", node=GraphNode(entity_id=uuid4(), name="G", label="x")
+            )
+            for i in range(drawn)
+        ]
+        return GraphSubgraph(
+            nodes=nodes,
+            truncated=drawn < self.available,
+            total_available=len(seeds) + self.available,
+            seeds=seeds,
+        )
+
+
+def _page(
+    entity_id: UUID, partners: list[tuple[UUID, int]], limit: int = 60
+) -> ProximityPartnerPage:
+    items = [
+        ProximityPartner(
+            entity_id=p,
+            name="Ilsa Varga",
+            entity_type="person",
+            node_key=f"entity:{p}",
+            video_count=videos,
+            closest_gap_seconds=1.0,
+        )
+        for p, videos in partners
+    ]
+    return ProximityPartnerPage(
+        summary=ProximityLayerSummary(
+            entity_id=entity_id,
+            settings=ProximitySettings(),
+            state="partners" if items else "no_partner_in_window",
+            at_window=len(items),
+            matched=len(items),
+            shown=min(len(items), limit),
+        ),
+        items=items[:limit],
+        limit=limit,
+        total=len(items),
+    )
+
+
+class TestProximityMerge:
+    """FR-001, FR-005, FR-019: how ``_with_proximity`` composes the layers (tested and
+    mutation-verified, as FR-019 and FR-028 require). Postgres reads are stubbed."""
+
+    @pytest.fixture
+    def stub_reads(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> dict[UUID, list[tuple[UUID, int]]]:
+        partners: dict[UUID, list[tuple[UUID, int]]] = {}
+
+        async def entity_partners(
+            session: Any, *, entity_id: UUID, settings: Any, limit: int, **_: Any
+        ) -> ProximityPartnerPage:
+            return _page(entity_id, partners.get(entity_id, []), limit)
+
+        async def live_summaries(
+            self: Any, session: Any, ids: list[UUID]
+        ) -> dict[UUID, tuple[str, str]]:
+            return dict.fromkeys(ids, ("Quade Marlowe", "person"))
+
+        monkeypatch.setattr(proximity_service, "entity_partners", entity_partners)
+        monkeypatch.setattr(NamedEntityRepository, "live_summaries", live_summaries)
+        return partners
+
+    @staticmethod
+    async def _merge(
+        graph: _GraphFake, seeds: list[UUID], **kwargs: Any
+    ) -> GraphSubgraph:
+        params: dict[str, Any] = {"limit": 60, "ceiling": 250, "proximity_limit": 60}
+        params.update(kwargs)
+        return await ConnectionService(graph).neighborhood(  # type: ignore[arg-type]
+            seeds,
+            layers=frozenset({EdgeLayer.VERIFIED, EdgeLayer.PROXIMITY}),
+            session=object(),  # type: ignore[arg-type]
+            **params,
+        )
+
+    async def test_room_is_reserved_only_for_partners_that_exist(
+        self, stub_reads: dict[UUID, list[tuple[UUID, int]]]
+    ) -> None:
+        seed = uuid4()
+        stub_reads[seed] = [(uuid4(), 1) for _ in range(3)]
+        graph = _GraphFake({seed})
+        await self._merge(graph, [seed])
+        assert graph.calls[0]["ceiling"] == 247  # 3 partners reserved, not 60
+
+    async def test_no_partners_leaves_the_graph_its_whole_ceiling(
+        self, stub_reads: dict[UUID, list[tuple[UUID, int]]]
+    ) -> None:
+        seed = uuid4()
+        graph = _GraphFake({seed})
+        await self._merge(graph, [seed], radius=2)
+        assert graph.calls[0]["ceiling"] == 250
+
+    async def test_partners_get_what_the_ceiling_leaves_after_imported_context(
+        self, stub_reads: dict[UUID, list[tuple[UUID, int]]]
+    ) -> None:
+        seed = uuid4()
+        stub_reads[seed] = [(uuid4(), 1) for _ in range(100)]
+        graph = _GraphFake({seed})
+        sg = await self._merge(graph, [seed], ceiling=100)
+        assert graph.calls[0]["ceiling"] == 60  # imported context keeps its limit
+        assert len(sg.nodes) == 100  # 60 graph nodes + 40 partners: the ceiling
+        (summary,) = sg.proximity
+        assert (summary.shown, summary.matched) == (40, 100)
+        assert sg.truncated is True
+        assert sg.at_ceiling is True
+        assert sg.total_available >= len(sg.nodes)
+
+    async def test_a_limit_equal_to_the_ceiling_leaves_no_room_for_partners(
+        self, stub_reads: dict[UUID, list[tuple[UUID, int]]]
+    ) -> None:
+        # Imported context owns the whole ceiling, so no partner fits; the summary still
+        # discloses how many matched (FR-020), so the layer never silently reads as empty.
+        seed = uuid4()
+        stub_reads[seed] = [(uuid4(), 1) for _ in range(5)]
+        sg = await self._merge(_GraphFake({seed}), [seed], limit=250)
+        (summary,) = sg.proximity
+        assert (summary.shown, summary.matched) == (0, 5)
+        assert len(sg.nodes) <= 250
+
+    async def test_many_seeds_never_squeeze_imported_context_below_its_limit(
+        self, stub_reads: dict[UUID, list[tuple[UUID, int]]]
+    ) -> None:
+        seeds = [uuid4() for _ in range(5)]
+        for seed in seeds:
+            stub_reads[seed] = [(uuid4(), 1) for _ in range(60)]
+        graph = _GraphFake(set(seeds))
+        sg = await self._merge(graph, seeds)
+        assert graph.calls[0]["ceiling"] >= 60
+        assert len(sg.nodes) <= 250
+
+    async def test_two_seeds_partnered_with_each_other_are_one_edge(
+        self, stub_reads: dict[UUID, list[tuple[UUID, int]]]
+    ) -> None:
+        a, b = uuid4(), uuid4()
+        stub_reads[a] = [(b, 3)]
+        stub_reads[b] = [(a, 3)]
+        sg = await self._merge(_GraphFake({a, b}), [a, b])
+        edges = [e for e in sg.edges if e.layer is EdgeLayer.PROXIMITY]
+        assert len(edges) == 1
+        assert edges[0].proximity is not None and edges[0].proximity.video_count == 3
+        lo, hi = sorted((a, b))
+        assert (edges[0].source_key, edges[0].target_key) == (f"n-{lo}", f"n-{hi}")
+
+    async def test_proximity_only_counts_its_seeds_in_the_total(
+        self, stub_reads: dict[UUID, list[tuple[UUID, int]]]
+    ) -> None:
+        seed = uuid4()
+        stub_reads[seed] = [(uuid4(), 1) for _ in range(61)]
+        sg = await ConnectionService(_GraphFake(set())).neighborhood(  # type: ignore[arg-type]
+            [seed],
+            layers=frozenset({EdgeLayer.PROXIMITY}),
+            session=object(),  # type: ignore[arg-type]
+        )
+        assert len(sg.nodes) == 61  # the absent seed + 60 partners
+        assert sg.total_available == 62  # one partner beyond the quota
+        assert sg.truncated is True

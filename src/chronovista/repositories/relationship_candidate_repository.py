@@ -14,10 +14,22 @@ service so the repository pattern (Principle III) is not bypassed.
 from __future__ import annotations
 
 import uuid
+from collections.abc import Collection, Sequence
 from datetime import UTC, datetime
-from typing import Any, Literal
+from typing import Any, Literal, cast, get_args
 
-from sqlalchemy import delete, func, select, tuple_, update
+from sqlalchemy import (
+    String,
+    any_,
+    bindparam,
+    delete,
+    func,
+    select,
+    tuple_,
+    union_all,
+    update,
+)
+from sqlalchemy.dialects.postgresql import ARRAY
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -37,6 +49,7 @@ from chronovista.models.relationship_candidate import (
     RelationshipCandidateCreate,
     RelationshipCandidateSignalCreate,
     RelationshipCandidateUpdate,
+    VerdictCategory,
 )
 from chronovista.repositories.base import BaseSQLAlchemyRepository
 
@@ -120,11 +133,6 @@ SortBy = Literal[
     "rank", "lift", "shared_video_count", "kb_corroboration_count", "reviewed_at"
 ]
 SortDir = Literal["asc", "desc"]
-# The rtca-v1 verdict categories — a SEPARATE dimension from the review-state filter; a row carries
-# one as its review_status once judged.
-VerdictCategory = Literal[
-    "associated_with", "co_cast", "covers", "coincidence", "artifact"
-]
 
 # Per-signal display-sort columns (Feature 116): lift/support/corroboration live on the CHILD;
 # reviewed_at is pair-level on the parent. The sort reorders the SHOWN page within the head.
@@ -600,18 +608,73 @@ class RelationshipCandidateRepository(
         return result.scalar() or 0
 
     async def fetch_entity_property_rows(
-        self, session: AsyncSession
+        self, session: AsyncSession, ids: Sequence[uuid.UUID] | None = None
     ) -> list[tuple[uuid.UUID, dict[str, Any], dict[str, Any]]]:
-        """All entities as ``(id, external_ids, properties)`` for the novelty filter.
+        """Entities as ``(id, external_ids, properties)`` for the novelty filter.
 
         The generator derives each entity's QID (``external_ids['wikidata']['id']``)
         and its captured relation/attribute targets (``properties[field]['qids']``)
         from these rows to build the direct-edge, co-membership, and attribute arms.
+        ``ids`` limits the rows to those entities: the graph proximity layer needs only an
+        entity and its partners to decide their direct relationships (Feature 123).
         """
+        stmt = select(NamedEntity.id, NamedEntity.external_ids, NamedEntity.properties)
+        if ids is not None:
+            stmt = stmt.where(NamedEntity.id.in_(list(ids)))
+        result = await session.execute(stmt)
+        return [(row[0], row[1] or {}, row[2] or {}) for row in result.all()]
+
+    async def fetch_entity_property_rows_by_qid(
+        self, session: AsyncSession, qids: Collection[str]
+    ) -> list[tuple[uuid.UUID, dict[str, Any], dict[str, Any]]]:
+        """Every entity whose Wikidata id is one of ``qids``, as ``(id, external_ids, properties)``.
+
+        Bound as one array parameter, so a hub's tens of thousands of QIDs stay one statement.
+        """
+        if not qids:
+            return []
         result = await session.execute(
-            select(NamedEntity.id, NamedEntity.external_ids, NamedEntity.properties)
+            select(
+                NamedEntity.id, NamedEntity.external_ids, NamedEntity.properties
+            ).where(
+                NamedEntity.external_ids["wikidata"]["id"].astext
+                == any_(bindparam("qids", value=sorted(qids), type_=ARRAY(String)))
+            )
         )
         return [(row[0], row[1] or {}, row[2] or {}) for row in result.all()]
+
+    async def review_status_for(
+        self,
+        session: AsyncSession,
+        entity_id: uuid.UUID,
+        partner_ids: Sequence[uuid.UUID],
+    ) -> dict[uuid.UUID, VerdictCategory]:
+        """``partner -> verdict`` for the reviewed pairs of ``entity_id`` among ``partner_ids``.
+
+        The library's review status is the record of verdicts (Feature 123, FR-016). Pairs are
+        stored canonically (``entity_a_id < entity_b_id``), so each side is matched on its own
+        index. An unreviewed pair, or a status outside the verdict set, is absent.
+        """
+        partners = list(partner_ids)
+        if not partners:
+            return {}
+        rc = RelationshipCandidateDB
+        rows = await session.execute(
+            union_all(
+                select(rc.entity_b_id, rc.review_status).where(
+                    rc.entity_a_id == entity_id, rc.entity_b_id.in_(partners)
+                ),
+                select(rc.entity_a_id, rc.review_status).where(
+                    rc.entity_b_id == entity_id, rc.entity_a_id.in_(partners)
+                ),
+            )
+        )
+        verdicts = set(get_args(VerdictCategory))
+        return {
+            partner: cast(VerdictCategory, status)
+            for partner, status in rows.all()
+            if status in verdicts
+        }
 
     async def fetch_entity_summaries(
         self, session: AsyncSession, *, ids: list[uuid.UUID]

@@ -11,10 +11,12 @@ interface ToggleRowProps {
   disabled?: boolean;
   /** Extra classes for the label (text size/colour are the shared default). */
   className?: string;
+  /** Id of a help-text element, announced with the checkbox. */
+  describedBy?: string;
   children: ReactNode;
 }
 
-export function ToggleRow({ checked, onChange, disabled = false, className = "", children }: ToggleRowProps) {
+export function ToggleRow({ checked, onChange, disabled = false, className = "", describedBy, children }: ToggleRowProps) {
   return (
     <label className={`flex items-center gap-2 text-slate-700 ${className}`.trim()}>
       <input
@@ -22,6 +24,7 @@ export function ToggleRow({ checked, onChange, disabled = false, className = "",
         checked={checked}
         onChange={onChange}
         disabled={disabled}
+        aria-describedby={describedBy}
         className="h-4 w-4"
       />
       {children}

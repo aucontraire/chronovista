@@ -6,6 +6,9 @@
 import { keepPreviousData, useQuery } from "@tanstack/react-query";
 
 import { apiFetch } from "../api/config";
+import type { VerdictCategory } from "../api/graph";
+
+export type { VerdictCategory };
 
 export interface RelationshipEntitySummary {
   id: string;
@@ -38,12 +41,6 @@ export type SortBy =
   | "shared_video_count"
   | "kb_corroboration_count"
   | "reviewed_at";
-export type VerdictCategory =
-  | "associated_with"
-  | "co_cast"
-  | "covers"
-  | "coincidence"
-  | "artifact";
 export type SortDir = "asc" | "desc";
 
 export interface RelationshipCandidateListResponse {

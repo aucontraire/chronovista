@@ -25,6 +25,7 @@ from __future__ import annotations
 import itertools
 import uuid
 from collections import Counter, defaultdict
+from collections.abc import Mapping
 from datetime import UTC, datetime
 from typing import Any, NamedTuple
 
@@ -232,6 +233,65 @@ class _NoveltyIndex(NamedTuple):
         )
 
 
+def qid_to_entity(
+    entity_rows: list[tuple[uuid.UUID, dict[str, Any], dict[str, Any]]],
+) -> dict[str, uuid.UUID]:
+    """``QID -> entity_id`` from ``(entity_id, external_ids, properties)`` rows.
+
+    Rows are taken in entity-id order, so a QID two entities share resolves to the largest id
+    holding it. A map built over a few entities agrees with the full-library one only if it
+    also reads every entity holding a QID it resolves (:func:`referenced_qids`, Feature 123).
+    """
+    entity_of_qid: dict[str, uuid.UUID] = {}
+    for eid, ext, _props in sorted(entity_rows, key=lambda row: row[0]):
+        wd = ext.get("wikidata") if isinstance(ext, dict) else None
+        qid = wd.get("id") if isinstance(wd, dict) else None
+        if isinstance(qid, str) and qid:
+            entity_of_qid[qid] = eid
+    return entity_of_qid
+
+
+def referenced_qids(
+    entity_rows: list[tuple[uuid.UUID, dict[str, Any], dict[str, Any]]],
+) -> set[str]:
+    """The rows' own QIDs and every QID their relation fields name.
+
+    A restricted build (Feature 123) must also read every entity holding one of these QIDs, so
+    :func:`qid_to_entity` resolves each to the same entity as the full-library build would,
+    even when two entities share a QID.
+    """
+    qids: set[str] = set()
+    for _eid, ext, props in entity_rows:
+        wd = ext.get("wikidata") if isinstance(ext, dict) else None
+        own = wd.get("id") if isinstance(wd, dict) else None
+        if isinstance(own, str) and own:
+            qids.add(own)
+        for field in _RELATION_FIELDS:
+            qids.update(_qids(props or {}, field))
+    return qids
+
+
+def direct_relation_pairs(
+    properties_by_entity: Mapping[uuid.UUID, dict[str, Any]],
+    entity_of_qid: Mapping[str, uuid.UUID],
+) -> set[tuple[uuid.UUID, uuid.UUID]]:
+    """Canonical pairs with a direct imported relationship, either direction: THE definition.
+
+    An imported relation field (``RELATIONS``, the home the graph export derives its edges from)
+    on one entity naming another library entity's QID. Shared by the candidates' novelty check
+    and the graph proximity layer's "No direct imported relationship" filter (Feature 123,
+    FR-012), so the two cannot disagree. A pair needs only its two entities' rows.
+    """
+    pairs: set[tuple[uuid.UUID, uuid.UUID]] = set()
+    for eid, props in properties_by_entity.items():
+        for field in _RELATION_FIELDS:
+            for qid in _qids(props, field):
+                target = entity_of_qid.get(qid)
+                if target is not None and target != eid:
+                    pairs.add((eid, target) if eid < target else (target, eid))
+    return pairs
+
+
 def _build_novelty_index(
     entity_rows: list[tuple[uuid.UUID, dict[str, Any], dict[str, Any]]],
 ) -> _NoveltyIndex:
@@ -239,20 +299,8 @@ def _build_novelty_index(
     properties_by_entity: dict[uuid.UUID, dict[str, Any]] = {
         eid: (props or {}) for eid, _ext, props in entity_rows
     }
-    entity_of_qid: dict[str, uuid.UUID] = {}
-    for eid, ext, _props in entity_rows:
-        wd = ext.get("wikidata") if isinstance(ext, dict) else None
-        qid = wd.get("id") if isinstance(wd, dict) else None
-        if isinstance(qid, str) and qid:
-            entity_of_qid[qid] = eid
-
-    direct_edges: set[tuple[uuid.UUID, uuid.UUID]] = set()
-    for eid, props in properties_by_entity.items():
-        for field in _RELATION_FIELDS:
-            for qid in _qids(props, field):
-                target = entity_of_qid.get(qid)
-                if target is not None and target != eid:
-                    direct_edges.add(tuple(sorted((eid, target))))  # type: ignore[arg-type]
+    entity_of_qid = qid_to_entity(entity_rows)
+    direct_edges = direct_relation_pairs(properties_by_entity, entity_of_qid)
     shared_tie = _shared_referent_pairs(properties_by_entity, TIE_FIELDS)
     shared_attr = _shared_referent_pairs(properties_by_entity, ATTR_FIELDS)
     # 4th arm: a third entity (work/org/event) names both endpoints (inbound-holder).

@@ -71,7 +71,9 @@ All endpoints except `/health` require authentication. The API shares OAuth toke
 | `/graph/connect` | GET | How two entities connect (`a`, `b`, `max_hops`, `max_category_size`) |
 | `/graph/connect/passages` | GET | Discussion passages where two entities are mentioned within a window (`a`, `b`, `window`, `limit`, `offset`) |
 | `/graph/connect/passages/farther` | GET | Videos where both are spoken, but never within the window (`a`, `b`, `window`, `limit`, `offset`) |
-| `/graph/neighborhood` | GET | Explore the bounded neighbourhood subgraph around one or two entities (`seed`, `radius`, `limit`, `ceiling`, `edge_types`, `max_category_size`) |
+| `/graph/neighborhood` | GET | Explore the bounded neighbourhood subgraph around one or two entities (`seed`, `radius`, `limit`, `ceiling`, `edge_types`, `max_category_size`; with the `proximity` layer also `window`, `min_videos`, `max_videos`, `exclude_related`, `hide_reviewed`, `proximity_limit`) |
+| `/graph/proximity/partners` | GET | One entity's transcript partners, paged in the graph's order (`entity`, `window`, `min_videos`, `max_videos`, `exclude_related`, `hide_reviewed`, `limit`, `offset`) |
+| `/graph/proximity/pair` | GET | One pair under the layer's settings, read as the evidence panel reads it (`a`, `b`, `window`, `min_videos`, `max_videos`, `exclude_related`, `hide_reviewed`) |
 | `/corrections/batch/preview` | POST | Preview batch find-replace matches |
 | `/corrections/batch/apply` | POST | Apply batch corrections to selected segments |
 | `/corrections/batch/rebuild-text` | POST | Rebuild transcript text for affected videos |
@@ -91,7 +93,9 @@ All endpoints except `/health` require authentication. The API shares OAuth toke
 Four read-only endpoints back the web [Connection Explorer](../user-guide/connection-explorer.md) —
 its **Connect** mode (the single pruned path between two entities) and its **Explore** mode (the
 bounded neighbourhood subgraph around one or two entities). All require auth and read the production
-connection graph (a separate Neo4j datastore, not Postgres).
+connection graph (a separate Neo4j datastore, not Postgres). The evidence-panel endpoints, the
+neighbourhood's `proximity` layer and `/graph/proximity/partners` also read transcript proximity from
+Postgres.
 
 **`GET /graph/health`** → `ServingHealth`. Reports whether the graph may be served. Degrades
 gracefully: an unreachable graph returns `servable: false`, never a 500.
@@ -139,12 +143,77 @@ rather than a single path. Query parameters:
 | `radius` | int 1–2 | 1 | How many hops out from the seeds to gather. |
 | `limit` | int ≥ 1 | 60 | Neighbours added per load — a legible initial view. |
 | `ceiling` | int ≥ `limit` | 250 | Hard cap on total nodes; expansion accumulates up to it. |
-| `edge_types` | string (repeatable) | all | Restrict to these relationship / trust kinds. |
+| `edge_types` | string (repeatable) | `verified`, `category` | Layers to include: `verified`, `category`, `co_occurrence`, `proximity`. |
 | `max_category_size` | int ≥ 1 | 500 | Specificity floor for category edges, as in `/graph/connect`. |
+| `window` | int | 30 | Proximity: seconds between the two mentions' starts, 15, 30, 60 or 120. |
+| `min_videos` | int ≥ 1 | 1 | Proximity: fewest supporting videos a partner needs. |
+| `max_videos` | int ≥ `min_videos` | absent (any) | Proximity: most supporting videos a partner may have. |
+| `exclude_related` | bool | false | Proximity: hide partners with a direct imported relationship (either direction) or a known-relation review verdict (`associated_with`, `covers`, `co_cast`). |
+| `hide_reviewed` | bool | false | Proximity: hide every reviewed pair, whatever its verdict. |
+| `proximity_limit` | int 1–250 | 60 | Proximity: partners drawn per explored seed. Shrinks first when the subgraph would pass `ceiling`. |
 
-Each edge carries its server-assigned trust **layer** (verified / category / co-occurrence) and its
-stored direction; when the node cap binds, co-occurrence edges are dropped before verified ones. Like
-`/graph/connect`, this endpoint refuses a non-servable graph — see the error responses below.
+Each edge carries its server-assigned trust **layer** (verified / category / co-occurrence /
+proximity) and its stored direction; when the node cap binds, co-occurrence edges are dropped before
+verified ones. The `co_occurrence` layer covers titles, descriptions, tags and manual links; it no
+longer includes `CO_OCCURS_TRANSCRIPT` (Feature 123). Like `/graph/connect`, this endpoint refuses a
+non-servable graph — see the error responses below.
+
+The parameters from `window` down apply only when `edge_types` includes `proximity` (Feature 123), but
+are always validated: an unsupported `window` or `max_videos < min_videos` is a **422** even without
+the layer. Duplicate `seed` values are collapsed. With the layer:
+
+- Transcript partners are read from Postgres in one read-only snapshot, as the evidence panel reads,
+  and merged into the subgraph. Each pair is one edge with `layer: "proximity"`, `edge_type:
+  "PROXIMITY"`, its ends in canonical order (smaller entity id first), and `proximity: {video_count,
+  closest_gap_seconds, verdict, updating}`. Every other edge has `proximity: null`.
+- A partner absent from the exported graph is a node keyed `entity:<uuid>`, with its name and type from
+  the library.
+- `proximity` lists one `ProximityLayerSummary` per live seed: `state` (`partners`, `no_match`,
+  `no_partner_in_window`, `no_transcript` or `not_computed`), `at_window` (partners at the window before
+  the range and filters), `matched`, `shown`, `max_video_count`, `pending_transcripts`,
+  `failed_transcripts`, and the `settings` used. Without the layer it is `[]`.
+- A seed that is live in the library but absent from the graph is served its partners alone instead of
+  a 404. A seed merged or deprecated since the export keeps its graph layers and gets no partners and
+  no summary.
+- `truncated`, `total_available` and `at_ceiling` keep their meanings for the whole subgraph.
+
+See [The graph layer](../architecture/transcript-proximity.md#the-graph-layer-transcript-partners-in-explore)
+for the order and the quota rule.
+
+**`GET /graph/proximity/partners`** → `ProximityPartnerPage` (Feature 123). Every transcript partner of
+one entity, in the same order and with the same settings and counts as the neighbourhood's proximity
+layer: page 1 with `limit` equal to `proximity_limit` is exactly what the graph draws for that seed. Its
+data needs only Postgres, so it never answers 503.
+
+| Param | Type | Default | Notes |
+|---|---|---|---|
+| `entity` | UUID | required | The explored entity. **404** if it is not a live entity of the library. |
+| `window`, `min_videos`, `max_videos`, `exclude_related`, `hide_reviewed` | | | As in `/graph/neighborhood`. |
+| `limit` | int 1–100 | 25 | Partners per page. |
+| `offset` | int ≥ 0 | 0 | Pagination offset over the ordered partners. |
+
+The response has `summary` (a `ProximityLayerSummary`, as above), `items`, `total`, `limit` and
+`offset`. Each item has `entity_id`, `name`, `entity_type`, `node_key`, `video_count`, `closest_gap_seconds`, `verdict` and `updating`. Order: `video_count` descending, then
+`closest_gap_seconds`, then name (case-insensitive), then entity id. Each `video_count` equals the
+passages response's `video_count` for the pair and window, and `updating` is true exactly when that
+response reports pending or failed transcripts. The endpoint reads only Postgres: every `node_key` is
+`entity:<uuid>`, and a client places a partner on its graph by `entity_id`. **422** for an unsupported
+`window` or `max_videos < min_videos`.
+
+**`GET /graph/proximity/pair`** → `ProximityPairStatus` (Feature 123). One pair under the layer's
+settings, for a partner added to the graph and for the evidence panel's "outside the current settings"
+notice. It reads the pair through the passages panel's own query, so its count, closest gap and `updating`
+equal the passages response's for the same window. `partner` is the pair at the window whatever the range
+and filters (null when there is no qualifying co-mention within the window, or the partner is not live),
+and `matches` says whether it passes them. Also `pending_transcripts` and `failed_transcripts`. Needs only
+Postgres. **404** if `a` is not a live entity; **422** if `a` equals `b`, or for an unsupported `window`
+or `max_videos < min_videos`.
+
+| Param | Type | Default | Notes |
+|---|---|---|---|
+| `a` | UUID | required | The explored entity. |
+| `b` | UUID | required | Its partner. |
+| `window`, `min_videos`, `max_videos`, `exclude_related`, `hide_reviewed` | | | As in `/graph/neighborhood`. |
 
 **`GET /graph/connect/passages`** → `PairPassages` (Feature 118). The evidence panel's data: a pair's
 **discussion passages** for one window, built from the transcript proximity records, so the videos

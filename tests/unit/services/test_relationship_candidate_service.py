@@ -295,3 +295,39 @@ class TestComputeTranscriptCandidates:
             run_id=uuid.uuid4(),
         )
         assert net_new == [] and existing_children == [] and dropped == 1
+
+
+class TestDirectRelationPairs:
+    """Feature 123 (FR-012): one definition of a direct imported relationship, shared with the
+    graph proximity layer's filter. QIDs are placeholders ("Q1", "Q2"), never real ones.
+    """
+
+    @staticmethod
+    def _row(
+        qid: str, relations: dict[str, list[str]] | None = None
+    ) -> tuple[uuid.UUID, dict[str, Any], dict[str, Any]]:
+        props = {field: {"qids": qids} for field, qids in (relations or {}).items()}
+        return uuid.uuid4(), {"wikidata": {"id": qid}}, props
+
+    def test_a_relation_in_either_direction_is_one_canonical_pair(self) -> None:
+        a = self._row("Q1", {"author": ["Q2"]})
+        b = self._row("Q2")
+        rows = [a, b]
+        pairs = svc.direct_relation_pairs(
+            {eid: props for eid, _, props in rows}, svc.qid_to_entity(rows)
+        )
+        assert pairs == {tuple(sorted((a[0], b[0])))}
+
+    def test_a_self_reference_and_an_unknown_target_are_not_pairs(self) -> None:
+        a = self._row("Q1", {"author": ["Q1", "Q99"]})
+        pairs = svc.direct_relation_pairs({a[0]: a[2]}, svc.qid_to_entity([a]))
+        assert pairs == set()
+
+    def test_a_shared_qid_resolves_the_same_way_however_many_rows_are_read(
+        self,
+    ) -> None:
+        first, second = self._row("Q7"), self._row("Q7")
+        other = self._row("Q8")
+        everything = svc.qid_to_entity([other, second, first])
+        just_two = svc.qid_to_entity([first, second])
+        assert everything["Q7"] == just_two["Q7"] == max(first[0], second[0])

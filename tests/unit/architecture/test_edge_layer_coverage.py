@@ -13,6 +13,7 @@ from __future__ import annotations
 import pytest
 
 from chronovista.models.graph_connection import EdgeLayer, edge_layer_for
+from chronovista.repositories.neo4j_graph_repository import EXPLORE_EXCLUDED_EDGE_TYPES
 
 # (rel_type, rel_layer) → expected EdgeLayer. Covers every edge class observed in the prod
 # graph census (2026-11-20): wikidata KB types, reviewed relationships, reviewed coincidence,
@@ -64,3 +65,21 @@ def test_unclassified_edge_raises_no_silent_unknown(
 ) -> None:
     with pytest.raises(ValueError):
         edge_layer_for(rel_type, rel_layer)
+
+
+# ----- Feature 123: the transcript proximity layer --------------------------------------
+
+
+def test_explore_draws_no_same_video_transcript_edge() -> None:
+    # FR-002: in Explore the live proximity layer replaces CO_OCCURS_TRANSCRIPT, so the two
+    # transcript measures never appear side by side. Connect still classifies and uses it.
+    assert frozenset({"CO_OCCURS_TRANSCRIPT"}) == EXPLORE_EXCLUDED_EDGE_TYPES
+    assert edge_layer_for("CO_OCCURS_TRANSCRIPT", None) is EdgeLayer.CO_OCCURRENCE
+
+
+@pytest.mark.parametrize(("rel_type", "rel_layer", "expected"), _CASES)
+def test_no_graph_edge_classifies_as_proximity(
+    rel_type: str, rel_layer: str | None, expected: EdgeLayer
+) -> None:
+    # Proximity edges are built only from Postgres; the exported graph never produces one.
+    assert edge_layer_for(rel_type, rel_layer) is not EdgeLayer.PROXIMITY

@@ -40,7 +40,7 @@ Entity A  ↔  Entity B
   asserted: Entity A —[FOUNDER]→ «Org X» ←[BOARD_MEMBER]— Entity B  (score 4.8)
   shared affiliation: both → «Award Y»  (AWARD_RECEIVED, score 13.9)
   listed by connection kind; a score ranks within its kind, not across
-  discussed alongside (transcript): Entity A —[CO_OCCURS_TRANSCRIPT]→ Entity B
+  mentioned in the same videos (transcript): Entity A —[CO_OCCURS_TRANSCRIPT]→ Entity B
 ```
 
 ## 3. Read it

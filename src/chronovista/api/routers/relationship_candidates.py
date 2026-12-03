@@ -19,10 +19,10 @@ from chronovista.api.schemas.relationship_candidate import (
     RelationshipCandidateItem,
     RelationshipCandidateListResponse,
 )
+from chronovista.models.relationship_candidate import VerdictCategory
 from chronovista.repositories import relationship_candidate_repository as rc_repo
 from chronovista.repositories.relationship_candidate_repository import (
     RelationshipCandidateRepository,
-    VerdictCategory,
 )
 
 router = APIRouter(dependencies=[Depends(require_auth)])

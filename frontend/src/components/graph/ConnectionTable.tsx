@@ -8,7 +8,7 @@
 
 import { forwardRef } from "react";
 
-import { KIND_LABELS, LAYER_LABELS } from "./connectionModel";
+import { KIND_LABELS, LAYER_LABELS, proximityEdgeLabel } from "./connectionModel";
 import type { ConnectionModel, ModelNode } from "./connectionModel";
 
 interface ConnectionTableProps {
@@ -24,6 +24,8 @@ interface ConnectionTableProps {
   expandedIds?: ReadonlySet<string>;
   /** False once the node ceiling is reached (FR-008). */
   canExpand?: boolean;
+  /** Explore only (FR-024a): the keyboard path to a proximity edge's evidence, as tapping it is. */
+  onShowEvidence?: ((entityAId: string, entityBId: string) => void) | undefined;
 }
 
 function NodeCell({ node }: { node: ModelNode | undefined }) {
@@ -54,10 +56,12 @@ export const ConnectionTable = forwardRef<HTMLDivElement, ConnectionTableProps>(
       onExpand,
       expandedIds,
       canExpand = true,
+      onShowEvidence,
     },
     ref,
   ) {
     const byId = new Map(model.nodes.map((n) => [n.id, n]));
+    const showEvidence = onShowEvidence !== undefined && model.edges.some((e) => e.proximity);
     return (
       <div
         ref={ref}
@@ -73,14 +77,23 @@ export const ConnectionTable = forwardRef<HTMLDivElement, ConnectionTableProps>(
               <th scope="col" className="px-3 py-2 font-medium">Target</th>
               <th scope="col" className="px-3 py-2 font-medium">Kind</th>
               {onExpand && <th scope="col" className="px-3 py-2 font-medium">Expand</th>}
+              {showEvidence && <th scope="col" className="px-3 py-2 font-medium">Evidence</th>}
             </tr>
           </thead>
           <tbody>
-            {model.edges.map((edge) => (
+            {model.edges.map((edge) => {
+              const source = byId.get(edge.source);
+              const target = byId.get(edge.target);
+              const sourceEntityId = source?.entityId;
+              const targetEntityId = target?.entityId;
+              return (
               <tr key={edge.id} className="border-t border-slate-100">
-                <td className="px-3 py-2"><NodeCell node={byId.get(edge.source)} /></td>
-                <td className="px-3 py-2">{edge.relationship}</td>
-                <td className="px-3 py-2"><NodeCell node={byId.get(edge.target)} /></td>
+                <td className="px-3 py-2"><NodeCell node={source} /></td>
+                <td className="px-3 py-2">
+                  {edge.relationship}
+                  {edge.proximity && ` · ${proximityEdgeLabel(edge.proximity)}`}
+                </td>
+                <td className="px-3 py-2"><NodeCell node={target} /></td>
                 <td className="px-3 py-2 text-slate-600">
                   {edge.layer !== undefined ? (
                     LAYER_LABELS[edge.layer]
@@ -94,7 +107,7 @@ export const ConnectionTable = forwardRef<HTMLDivElement, ConnectionTableProps>(
                 {onExpand && (
                   <td className="px-3 py-2">
                     <div className="flex flex-wrap gap-2">
-                      {[byId.get(edge.source), byId.get(edge.target)].map((n) =>
+                      {[source, target].map((n) =>
                         // Seeds already show their neighborhood; bridge nodes have no entity id.
                         n?.entityId && !n.role.startsWith("endpoint") ? (
                           <button
@@ -112,8 +125,22 @@ export const ConnectionTable = forwardRef<HTMLDivElement, ConnectionTableProps>(
                     </div>
                   </td>
                 )}
+                {showEvidence && (
+                  <td className="px-3 py-2">
+                    {edge.proximity && source && target && sourceEntityId && targetEntityId ? (
+                      <button
+                        type="button"
+                        onClick={() => onShowEvidence?.(sourceEntityId, targetEntityId)}
+                        className="rounded border border-slate-300 px-2 py-0.5 text-xs text-indigo-700 hover:bg-slate-50"
+                      >
+                        Show evidence <span className="sr-only">for {source.name} and {target.name}</span>
+                      </button>
+                    ) : null}
+                  </td>
+                )}
               </tr>
-            ))}
+              );
+            })}
           </tbody>
         </table>
       </div>

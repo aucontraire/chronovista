@@ -9,16 +9,21 @@
 import { useEffect, useId, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 
-import { DEFAULT_PROXIMITY_WINDOW, PROXIMITY_WINDOWS } from "../../api/graph";
+import { DEFAULT_PROXIMITY_WINDOW, PROXIMITY_WINDOW_OPTIONS } from "../../api/graph";
 import type {
   FailedScope,
   PairPassages,
+  ProximityRequest,
   ProximityWindow,
 } from "../../api/graph";
 import { useFartherVideos, usePairPassages } from "../../hooks/usePairPassages";
+import { useProximityPair } from "../../hooks/useProximityPartners";
 import { formatTimestamp } from "../../utils/formatTimestamp";
 import { buildVideoDeepLink } from "../../utils/videoDeepLink";
+import { SegmentedRadio } from "../SegmentedRadio";
 import { EvidenceItem } from "./EvidenceItem";
+import { isOutsideSettings } from "./connectionModel";
+import { failedDisclosure, pendingSentence, plural } from "./proximityCopy";
 
 interface EvidencePanelProps {
   entityAId: string;
@@ -27,11 +32,41 @@ interface EvidencePanelProps {
   window?: ProximityWindow;
   /** Called with the chosen window; the page writes it to the URL. */
   onWindowChange?: (window: ProximityWindow) => void;
+  /**
+   * The transcript layer's settings. When given, the panel says so if this pair does not match them
+   * (a pair the graph's cap leaves undrawn still matches, so it says nothing).
+   */
+  settings?: ProximityRequest;
+  /**
+   * Set by the page when the user chose this pair: the heading takes focus at once, and the panel
+   * scrolls to the top of the viewport once its first passages have loaded (scrolling earlier
+   * lands short, because the page grows as they arrive).
+   */
+  revealRequest?: number | null;
+  /** Called once the panel has scrolled for a request. */
+  onRevealed?: (() => void) | undefined;
   className?: string;
 }
 
-function plural(n: number, one: string, many: string): string {
-  return `${n} ${n === 1 ? one : many}`;
+function OutsideSettingsNotice({
+  entityAId,
+  entityBId,
+  settings,
+  panelState,
+}: {
+  entityAId: string;
+  entityBId: string;
+  settings: ProximityRequest;
+  /** The panel's own reading of the pair; undefined until it is known. */
+  panelState: PairPassages["state"] | undefined;
+}) {
+  const { status, isLoading, isError } = useProximityPair({ a: entityAId, b: entityBId, settings });
+  if (isLoading || isError || !isOutsideSettings(status, panelState ?? null)) return null;
+  return (
+    <p role="status" className="mb-3 text-sm text-amber-800" data-testid="evidence-outside-settings">
+      This pair is outside the current settings.
+    </p>
+  );
 }
 
 /** Co-mention totals over every video in the window — never a claim of relationship. */
@@ -72,8 +107,7 @@ function FailedScopes({ scopes }: { scopes: FailedScope[] }) {
         onClick={() => setOpen((v) => !v)}
         className={toggleClass}
       >
-        {plural(scopes.length, "transcript", "transcripts")} could not be
-        computed; counts may be incomplete
+        {failedDisclosure(scopes.length)}
       </button>
       {open && (
         <ul id={listId} className="mt-1 space-y-1 text-xs text-slate-600">
@@ -174,6 +208,9 @@ export function EvidencePanel({
   entityBId,
   window = DEFAULT_PROXIMITY_WINDOW,
   onWindowChange,
+  settings,
+  revealRequest = null,
+  onRevealed,
   className = "",
 }: EvidencePanelProps) {
   const {
@@ -187,6 +224,26 @@ export function EvidencePanel({
     fetchNextPage,
     refetch,
   } = usePairPassages(entityAId, entityBId, window);
+
+  const sectionRef = useRef<HTMLElement | null>(null);
+  const headingRef = useRef<HTMLHeadingElement | null>(null);
+  const focusedFor = useRef<number | null>(null);
+  const scrolledFor = useRef<number | null>(null);
+  useEffect(() => {
+    if (revealRequest === null) return;
+    if (focusedFor.current !== revealRequest) {
+      focusedFor.current = revealRequest;
+      // preventScroll: focus() alone scrolls the least it can, leaving the heading on the bottom edge.
+      headingRef.current?.focus({ preventScroll: true });
+    }
+    if (isLoading || scrolledFor.current === revealRequest) return;
+    scrolledFor.current = revealRequest;
+    const reduceMotion =
+      typeof globalThis.matchMedia === "function" &&
+      globalThis.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    sectionRef.current?.scrollIntoView({ block: "start", behavior: reduceMotion ? "auto" : "smooth" });
+    onRevealed?.();
+  }, [revealRequest, isLoading, onRevealed]);
 
   // Infinite scroll: load the next page when a sentinel near the end scrolls into view. The visible
   // "Load more" button below is the keyboard-accessible fallback (and the path tests exercise).
@@ -206,43 +263,38 @@ export function EvidencePanel({
 
   return (
     <section
-      className={`rounded-lg border border-slate-200 bg-white p-4 ${className}`.trim()}
+      ref={sectionRef}
+      className={`scroll-mt-4 rounded-lg border border-slate-200 bg-white p-4 ${className}`.trim()}
       aria-labelledby="evidence-heading"
       data-testid="evidence-panel"
     >
       <h2
+        ref={headingRef}
         id="evidence-heading"
-        className="mb-3 text-sm font-semibold text-slate-800"
+        tabIndex={-1}
+        className="mb-3 text-sm font-semibold text-slate-800 focus:outline-none"
       >
         Where they&apos;re discussed together
       </h2>
 
-      <fieldset className="mb-3 flex flex-wrap items-center gap-2">
-        <legend className="sr-only">Mentioned within</legend>
-        <span aria-hidden="true" className="text-xs text-slate-500">
-          Mentioned within
-        </span>
-        {PROXIMITY_WINDOWS.map((value) => (
-          <label
-            key={value}
-            className={`cursor-pointer rounded-md border px-3 py-1 text-sm focus-within:ring-2 focus-within:ring-indigo-600 ${
-              window === value
-                ? "border-indigo-700 bg-indigo-50 font-semibold text-indigo-900"
-                : "border-slate-300 text-slate-700"
-            }`}
-          >
-            <input
-              type="radio"
-              name="proximity-window"
-              value={value}
-              checked={window === value}
-              onChange={() => onWindowChange?.(value)}
-              className="sr-only"
-            />
-            {value} s
-          </label>
-        ))}
-      </fieldset>
+      <SegmentedRadio
+        name="proximity-window"
+        legend="Mentioned within"
+        caption="Mentioned within"
+        className="mb-3"
+        options={PROXIMITY_WINDOW_OPTIONS}
+        value={window}
+        onChange={(value) => onWindowChange?.(value)}
+      />
+
+      {settings && (
+        <OutsideSettingsNotice
+          entityAId={entityAId}
+          entityBId={entityBId}
+          settings={settings}
+          panelState={first?.state}
+        />
+      )}
 
       {isLoading && (
         <p
@@ -301,9 +353,7 @@ export function EvidencePanel({
               className="mb-2 text-xs text-slate-600"
               data-testid="evidence-pending"
             >
-              Updating: {first.pending_scopes}{" "}
-              {first.pending_scopes === 1 ? "transcript is" : "transcripts are"}{" "}
-              being recomputed; counts may change.
+              {pendingSentence(first.pending_scopes)}
             </p>
           )}
 

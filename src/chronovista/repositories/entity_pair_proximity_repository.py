@@ -17,6 +17,7 @@ cross-language instances without it.
 
 from __future__ import annotations
 
+import math
 import uuid
 from collections.abc import Collection, Sequence
 from datetime import UTC, datetime
@@ -24,7 +25,10 @@ from typing import Any, NamedTuple, TypeVar
 
 from sqlalchemy import (
     ColumnElement,
+    CompoundSelect,
     Select,
+    String,
+    Subquery,
     Update,
     Uuid,
     and_,
@@ -38,13 +42,14 @@ from sqlalchemy import (
     text,
     tuple_,
     union,
+    union_all,
     update,
     values,
 )
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncSession
-from sqlalchemy.orm import aliased
+from sqlalchemy.orm import QueryableAttribute, aliased
 from uuid_utils import uuid7
 
 from chronovista.db.models import EntityMention as EntityMentionDB
@@ -69,6 +74,7 @@ from chronovista.repositories.entity_mention_repository import (
     _folded,
     _visible_names_subquery,
     co_positioned_scopes,
+    positioned_transcript_mention,
     positioned_transcript_mention_qualifies,
 )
 
@@ -211,23 +217,34 @@ def _instance_select(
     )
 
 
-def _entity_scope_select(entity_id: uuid.UUID) -> Select[Any]:
+def _entity_scope_select(
+    entity_id: uuid.UUID,
+    *,
+    record_scopes: Collection[tuple[str, str]] | None = None,
+) -> Select[Any]:
     """Every ``(video_id, language_code)`` scope an entity touches.
 
     The union of scopes holding the entity's positioned transcript mentions and
     scopes whose stored records reference it, so a scope whose last mention of the
     entity was removed is still reachable (research R8). One SELECT per record
-    endpoint, not an OR, so each side can use its own index.
+    endpoint, not an OR, so each side can use its own index. A caller that already
+    holds the record scopes (Feature 123's per-entity read, from its one scan) passes
+    them as ``record_scopes``: a joined VALUES table then replaces the two record arms.
     """
     mention_scopes = select(
         EntityMentionDB.video_id.label("video_id"),
         EntityMentionDB.language_code.label("language_code"),
-    ).where(
-        EntityMentionDB.entity_id == entity_id,
-        EntityMentionDB.mention_source == "transcript",
-        EntityMentionDB.segment_id.is_not(None),
-        EntityMentionDB.language_code.is_not(None),
-    )
+    ).where(EntityMentionDB.entity_id == entity_id, positioned_transcript_mention())
+    if record_scopes is not None:
+        if not record_scopes:
+            both = mention_scopes.subquery()
+            return select(both.c.video_id, both.c.language_code)
+        given = values(
+            column("video_id", String), column("language_code", String), name="given"
+        ).data(sorted(record_scopes))
+        held = select(given.c.video_id, given.c.language_code)
+        both = union(mention_scopes, held).subquery()
+        return select(both.c.video_id, both.c.language_code)
     record_scopes_a = select(
         EntityPairProximityDB.video_id.label("video_id"),
         EntityPairProximityDB.language_code.label("language_code"),
@@ -298,6 +315,109 @@ def _apply_scope_filter(stmt: _Stmt, scope_filter: ScopeFilter | None) -> _Stmt:
             )
         )
     return stmt
+
+
+def _qualifying_anchors(
+    entity_ids: Sequence[uuid.UUID], segments: CompoundSelect[tuple[int]]
+) -> Select[tuple[uuid.UUID, int, float]]:
+    """``(entity_id, segment_id, end_time)`` of the entities' qualifying mentions in ``segments``.
+
+    THE keep rule shared by the passage panel and the graph (P4), as one SQL fragment: a stored
+    record counts only while BOTH of its anchor segments still hold a qualifying mention of
+    their entity. A record whose anchor lost its mention (the library changed since the scope
+    was measured, and the scope is now pending) is left out. Read only through
+    :meth:`EntityMentionRepository.pair_qualifying_mentions`, so the shared rule and the
+    exclusions decide. A segment can hold several qualifying mentions of one entity: its end is
+    the latest. The panel executes it (:func:`_qualifying_segment_ends`); the graph joins it.
+    """
+    qualifying = (
+        EntityMentionRepository.pair_qualifying_mentions(entity_ids)
+        .where(EntityMentionDB.segment_id.in_(segments))
+        .subquery("pair_qualifying_mentions")
+    )
+    return select(
+        qualifying.c.entity_id,
+        qualifying.c.segment_id,
+        func.max(qualifying.c.end_time).label("end_time"),
+    ).group_by(qualifying.c.entity_id, qualifying.c.segment_id)
+
+
+async def _qualifying_segment_ends(
+    session: AsyncSession,
+    entity_ids: Sequence[uuid.UUID],
+    segments: CompoundSelect[tuple[int]],
+) -> dict[tuple[uuid.UUID, int], float]:
+    """``(entity, segment) -> end time`` for the keep rule's anchors (:func:`_qualifying_anchors`)."""
+    rows = await session.execute(_qualifying_anchors(entity_ids, segments))
+    return {(row.entity_id, row.segment_id): float(row.end_time) for row in rows.all()}
+
+
+async def _scope_health(
+    session: AsyncSession,
+    contributing: Subquery,
+    rule_version: str,
+    failing_threshold: int,
+) -> tuple[int, list[tuple[str, str]], int, list[tuple[str, str]]]:
+    """``(pending, failed, scopes, unsettled)`` among ``contributing``; the one ``_is_failing`` reader.
+
+    A scope is **failed** exactly when ``proximity status`` calls it failing; every other scope
+    that is not current, including one with no state row, is **pending**. ``scopes`` counts them
+    all and ``unsettled`` lists the pending and failed ones, all from this one statement (an
+    entity's contributing set is costly to evaluate twice). ``contributing`` has ``video_id``
+    and ``language_code`` columns.
+    """
+    state = ProximityScopeStateDB
+    failing = _is_failing(rule_version, failing_threshold)
+    rows = (
+        await session.execute(
+            select(
+                contributing.c.video_id,
+                contributing.c.language_code,
+                or_(state.video_id.is_(None), _not_current(rule_version)).label(
+                    "unsettled"
+                ),
+                func.coalesce(failing, False).label("failed"),
+            )
+            .outerjoin(
+                state,
+                and_(
+                    state.video_id == contributing.c.video_id,
+                    state.language_code == contributing.c.language_code,
+                ),
+            )
+            .order_by(contributing.c.video_id, contributing.c.language_code)
+        )
+    ).all()
+    failed = [(r.video_id, r.language_code) for r in rows if r.failed]
+    unsettled = [(r.video_id, r.language_code) for r in rows if r.unsettled]
+    return len(unsettled) - len(failed), failed, len(rows), unsettled
+
+
+class PartnerVideos(NamedTuple):
+    """An entity's partners and the scopes their records touch, from one scan (Feature 123).
+
+    ``videos`` is ``partner -> {video_id: closest kept gap}``; ``record_scopes`` are the
+    ``(video_id, language_code)`` scopes holding the entity's records, for
+    :meth:`EntityPairProximityRepository.entity_scope_health`.
+    """
+
+    videos: dict[uuid.UUID, dict[str, float]]
+    record_scopes: set[tuple[str, str]]
+
+
+class EntityScopeHealth(NamedTuple):
+    """One entity's unsettled transcripts and the partners they touch (Feature 123).
+
+    ``pending`` and ``failed`` count transcripts (``(video_id, language_code)`` scopes), the
+    panel's unit (FR-026); ``scopes`` is every transcript the entity touches, so ``scopes`` equal
+    to ``pending + len(failed)`` means none is computed yet. ``updating_partners`` are the
+    partners whose edge is "updating".
+    """
+
+    pending: int
+    failed: list[tuple[str, str]]
+    updating_partners: set[uuid.UUID]
+    scopes: int
 
 
 class CoMentionRow(NamedTuple):
@@ -661,9 +781,7 @@ class EntityPairProximityRepository(
                 EntityMentionDB.entity_id.in_(
                     select(req_a).union(select(req_b)).scalar_subquery()
                 ),
-                EntityMentionDB.mention_source == "transcript",
-                EntityMentionDB.segment_id.is_not(None),
-                EntityMentionDB.language_code.is_not(None),
+                positioned_transcript_mention(),
             )
             .group_by(
                 EntityMentionDB.entity_id,
@@ -865,35 +983,99 @@ class EntityPairProximityRepository(
         """
         lo, hi = sorted((entity_a, entity_b))
         rec = EntityPairProximityDB
-        state = ProximityScopeStateDB
-
         contributing = union(
             select(rec.video_id, rec.language_code).where(
                 rec.entity_a_id == lo, rec.entity_b_id == hi
             ),
             co_positioned_scopes(lo, hi),
         ).subquery("contributing")
-        failing = _is_failing(rule_version, failing_threshold)
-        rows = (
-            await session.execute(
-                select(
-                    contributing.c.video_id,
-                    contributing.c.language_code,
-                    func.coalesce(failing, False).label("failed"),
-                )
-                .outerjoin(
-                    state,
+        pending, failed, _, _ = await _scope_health(
+            session, contributing, rule_version, failing_threshold
+        )
+        return pending, failed
+
+    async def entity_scope_health(
+        self,
+        session: AsyncSession,
+        *,
+        entity_id: uuid.UUID,
+        rule_version: str,
+        failing_threshold: int,
+        record_scopes: Collection[tuple[str, str]] | None = None,
+    ) -> EntityScopeHealth:
+        """Pending and failed transcripts of one entity, and the partners they touch (Feature 123).
+
+        The graph's per-entity form of :meth:`pair_scope_health`, by the same rule: the entity's
+        scopes are :func:`_entity_scope_select` (its positioned mentions UNION its records), which
+        contains every pair's contributing set. So a partner is **updating** exactly when
+        :meth:`pair_scope_health` would report the pair pending or failed: it has a record with the
+        entity in one of those scopes, or it is positioned in one where the entity is too.
+        """
+        contributing = (
+            _entity_scope_select(entity_id)
+            if record_scopes is None
+            else _entity_scope_select(entity_id, record_scopes=record_scopes)
+        ).subquery("contributing")
+        pending, failed, scopes, unsettled = await _scope_health(
+            session, contributing, rule_version, failing_threshold
+        )
+        if not unsettled:
+            return EntityScopeHealth(0, [], set(), scopes)
+        rec = EntityPairProximityDB
+        # A VALUES table joined on both keys: a tuple IN list of this size defeats the planner
+        # (measured: past the 60 s statement timeout for a hub with every scope pending).
+        scopes_table = (
+            values(
+                column("video_id", String),
+                column("language_code", String),
+                name="unsettled",
+            )
+            .data(unsettled)
+            .alias("unsettled")
+        )
+
+        def in_scope(
+            video: QueryableAttribute[str],
+            language: QueryableAttribute[str] | QueryableAttribute[str | None],
+        ) -> ColumnElement[bool]:
+            return and_(
+                video == scopes_table.c.video_id,
+                language == scopes_table.c.language_code,
+            )
+
+        positioned = positioned_transcript_mention()
+        own_unsettled = (
+            select(EntityMentionDB.video_id, EntityMentionDB.language_code)
+            .join(
+                scopes_table,
+                in_scope(EntityMentionDB.video_id, EntityMentionDB.language_code),
+            )
+            .where(EntityMentionDB.entity_id == entity_id, positioned)
+            .distinct()
+            .cte("own_unsettled")
+        )
+        rows = await session.execute(
+            union(
+                select(rec.entity_b_id)
+                .join(scopes_table, in_scope(rec.video_id, rec.language_code))
+                .where(rec.entity_a_id == entity_id),
+                select(rec.entity_a_id)
+                .join(scopes_table, in_scope(rec.video_id, rec.language_code))
+                .where(rec.entity_b_id == entity_id),
+                select(EntityMentionDB.entity_id)
+                .join(
+                    own_unsettled,
                     and_(
-                        state.video_id == contributing.c.video_id,
-                        state.language_code == contributing.c.language_code,
+                        EntityMentionDB.video_id == own_unsettled.c.video_id,
+                        EntityMentionDB.language_code == own_unsettled.c.language_code,
                     ),
                 )
-                .where(or_(state.video_id.is_(None), _not_current(rule_version)))
-                .order_by(contributing.c.video_id, contributing.c.language_code)
+                .where(EntityMentionDB.entity_id != entity_id, positioned),
             )
-        ).all()
-        failed = [(r.video_id, r.language_code) for r in rows if r.failed]
-        return len(rows) - len(failed), failed
+        )
+        return EntityScopeHealth(
+            pending, failed, {row[0] for row in rows.all()}, scopes
+        )
 
     async def pair_comentions(
         self,
@@ -946,28 +1128,14 @@ class EntityPairProximityRepository(
         ).all()
         if not records:
             return []
-        segments = union(
-            select(rec.segment_a_id).where(*in_window),
-            select(rec.segment_b_id).where(*in_window),
+        ends = await _qualifying_segment_ends(
+            session,
+            [lo, hi],
+            union(
+                select(rec.segment_a_id).where(*in_window),
+                select(rec.segment_b_id).where(*in_window),
+            ),
         )
-        qualifying = (
-            EntityMentionRepository.pair_qualifying_mentions([lo, hi])
-            .where(EntityMentionDB.segment_id.in_(segments))
-            .subquery("pair_qualifying_mentions")
-        )
-        # A segment can hold several qualifying mentions of one entity: its end is the latest.
-        ends: dict[tuple[uuid.UUID, int], float] = {
-            (row.entity_id, row.segment_id): float(row.end_time)
-            for row in (
-                await session.execute(
-                    select(
-                        qualifying.c.entity_id,
-                        qualifying.c.segment_id,
-                        func.max(qualifying.c.end_time).label("end_time"),
-                    ).group_by(qualifying.c.entity_id, qualifying.c.segment_id)
-                )
-            ).all()
-        }
         rows: list[CoMentionRow] = []
         for r in records:
             end_lo = ends.get((lo, r.segment_a_id))
@@ -987,6 +1155,140 @@ class EntityPairProximityRepository(
                 )
             )
         return rows
+
+    async def entity_partner_videos(
+        self, session: AsyncSession, *, entity_id: uuid.UUID, rule_version: str
+    ) -> PartnerVideos:
+        """Every transcript partner of one entity: ``partner -> {video_id: closest gap}`` (Feature 123).
+
+        The graph layer's read, and the graph half of P4: a video supports a partner at window
+        ``w`` exactly when the panel would show it there, so the counts at every window are the
+        number of videos whose closest gap is ``<= w``. A partner with no kept record is absent.
+
+        The panel keeps a record only while both its anchors still hold a qualifying mention (the
+        keep rule, :func:`_qualifying_segment_ends`). In a CURRENT scope that rule keeps every
+        record, because a current scope was computed from the current library and every path that
+        changes mentions, exclusions or visible names marks its scopes stale first (P1, whose
+        producer guard pins every such path). So current scopes are counted straight from the
+        stored records in SQL, and the keep rule runs only on records in scopes that are pending,
+        failing or never computed, BEFORE each video's closest gap is taken (dropping a record can
+        widen a gap past a window). Measured on production's busiest entity (1,630 partners,
+        546,689 records, 2026-12-02): re-checking every record took 5.3 s; this takes a fraction.
+        P4 therefore holds while P1 does (the owner's decision, Feature 123 T012).
+
+        The records are scanned once, grouped per (partner, video, language) with whether that
+        scope is current; the same pass yields the scopes the records touch, which
+        :meth:`entity_scope_health` takes instead of scanning them again (a hub's records were
+        otherwise read three times per request).
+        """
+        rec = EntityPairProximityDB
+        state = ProximityScopeStateDB
+        mine = union_all(
+            select(
+                rec.entity_b_id.label("partner"),
+                rec.video_id,
+                rec.language_code,
+                rec.segment_a_id.label("own_segment"),
+                rec.segment_b_id.label("partner_segment"),
+                rec.gap_seconds,
+            ).where(rec.entity_a_id == entity_id),
+            select(
+                rec.entity_a_id.label("partner"),
+                rec.video_id,
+                rec.language_code,
+                rec.segment_b_id.label("own_segment"),
+                rec.segment_a_id.label("partner_segment"),
+                rec.gap_seconds,
+            ).where(rec.entity_b_id == entity_id),
+        ).cte("mine")
+        scope_state = and_(
+            state.video_id == mine.c.video_id,
+            state.language_code == mine.c.language_code,
+        )
+        videos: dict[uuid.UUID, dict[str, float]] = {}
+
+        def keep(partner: uuid.UUID, video_id: str, gap: float) -> None:
+            gaps = videos.setdefault(partner, {})
+            if gap < gaps.get(video_id, math.inf):
+                gaps[video_id] = gap
+
+        # A scope with no state row is not current: _is_current compares the computed rule
+        # version with this (non-null) one, which a missing row cannot match.
+        current = _is_current(rule_version)
+        grouped = await session.execute(
+            select(
+                mine.c.partner,
+                mine.c.video_id,
+                mine.c.language_code,
+                func.min(mine.c.gap_seconds),
+                func.bool_or(current),
+            )
+            .outerjoin(state, scope_state)
+            .group_by(mine.c.partner, mine.c.video_id, mine.c.language_code)
+        )
+        record_scopes: set[tuple[str, str]] = set()
+        any_unsettled = False
+        for partner, video_id, language_code, gap, is_current in grouped.all():
+            record_scopes.add((video_id, language_code))
+            if is_current:
+                keep(partner, video_id, float(gap))
+            else:
+                any_unsettled = True
+        if not any_unsettled:
+            return PartnerVideos(videos, record_scopes)
+
+        unsettled = (
+            select(mine)
+            .outerjoin(state, scope_state)
+            .where(or_(state.video_id.is_(None), _not_current(rule_version)))
+            .cte("unsettled")
+        )
+        partners = (
+            (await session.execute(select(unsettled.c.partner).distinct()))
+            .scalars()
+            .all()
+        )
+        if partners:
+            # Kept and aggregated in SQL: after a rule change every scope is pending, and a
+            # hub's half-million records would otherwise travel to Python on every poll.
+            anchors = (
+                _qualifying_anchors(
+                    [entity_id, *sorted(partners)],
+                    union(
+                        select(unsettled.c.own_segment),
+                        select(unsettled.c.partner_segment),
+                    ),
+                )
+                .cte("anchors")
+                .prefix_with("MATERIALIZED")
+            )
+            own = aliased(anchors, name="own")
+            other = aliased(anchors, name="other")
+            kept = await session.execute(
+                select(
+                    unsettled.c.partner,
+                    unsettled.c.video_id,
+                    func.min(unsettled.c.gap_seconds),
+                )
+                .join(
+                    own,
+                    and_(
+                        own.c.entity_id == entity_id,
+                        own.c.segment_id == unsettled.c.own_segment,
+                    ),
+                )
+                .join(
+                    other,
+                    and_(
+                        other.c.entity_id == unsettled.c.partner,
+                        other.c.segment_id == unsettled.c.partner_segment,
+                    ),
+                )
+                .group_by(unsettled.c.partner, unsettled.c.video_id)
+            )
+            for partner, video_id, gap in kept.all():
+                keep(partner, video_id, float(gap))
+        return PartnerVideos(videos, record_scopes)
 
     async def read_rollup(
         self, session: AsyncSession, *, min_shared_videos: int = 5

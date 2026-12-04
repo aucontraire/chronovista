@@ -13,6 +13,8 @@ export { PlaylistCard, PlaylistCardSkeleton } from "./PlaylistCard";
 export { PlaylistTypeBadge } from "./PlaylistTypeBadge";
 export { PlaylistVideoCard, PlaylistVideoCardSkeleton } from "./PlaylistVideoCard";
 export { PrivacyBadge } from "./PrivacyBadge";
+export { SegmentedRadio } from "./SegmentedRadio";
+export type { SegmentedRadioOption, SegmentedRadioProps } from "./SegmentedRadio";
 export { SkipLink } from "./SkipLink";
 export { TagAutocomplete } from "./TagAutocomplete";
 export { TopicCombobox } from "./TopicCombobox";

@@ -13,9 +13,16 @@ verdicts. ``review_status`` is a *versioned category*, not a boolean — the con
 taxonomy (e.g. related-only vs related-or-about) is decided at the confirm/reject
 stage and recorded per-row in ``review_taxonomy_version`` — so the field is typed
 ``str | None`` rather than a hard enum, to keep later taxonomy versions valid
-without a migration. The concrete verdict categories are deferred to the
-confirm/reject stage (spec §Out of Scope); the MVP emits none, so no enum is
-defined here yet.
+without a migration. The verdict categories of taxonomy ``rtca-v1`` are
+``VerdictCategory`` below (written by the review migration script, read by the
+candidates page and, since Feature 123, by the graph proximity layer).
+
+Contract (Feature 123, FR-013 to FR-015a): the verdicts are partitioned exactly
+into ``KNOWN_RELATION_VERDICTS``, a real relationship, which the graph's "No direct
+imported relationship" filter hides like an imported one, and ``BADGED_VERDICTS``,
+judged on titles and descriptions only, which stay visible with a badge because
+that judgement does not settle what the transcripts show. A new verdict must be
+placed in one group; a contract guard fails until it is.
 """
 
 from __future__ import annotations
@@ -23,9 +30,18 @@ from __future__ import annotations
 import uuid
 from datetime import datetime
 from enum import Enum
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+# The rtca-v1 verdict categories: a row carries one as its review_status once judged.
+VerdictCategory = Literal[
+    "associated_with", "co_cast", "covers", "coincidence", "artifact"
+]
+KNOWN_RELATION_VERDICTS: frozenset[VerdictCategory] = frozenset(
+    {"associated_with", "co_cast", "covers"}
+)
+BADGED_VERDICTS: frozenset[VerdictCategory] = frozenset({"coincidence", "artifact"})
 
 
 class RelationshipCandidateBase(BaseModel):

@@ -18,9 +18,14 @@ vi.mock("cytoscape-fcose", () => ({ default: {} }));
 vi.mock("cytoscape", async () => (await import("./fakeCytoscape")).fakeCytoscapeModule);
 
 const baseHook = vi.fn();
-vi.mock("../../../hooks/useNeighborhood", () => ({
+vi.mock("../../../hooks/useNeighborhood", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../../hooks/useNeighborhood")>()),
   useNeighborhood: (...args: unknown[]) => baseHook(...args),
   useExpansions: () => ({ results: [], pending: 0, failed: 0 }),
+}));
+vi.mock("../../../hooks/useProximityPartners", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../../hooks/useProximityPartners")>()),
+  useProximityPairs: (pairs: unknown[]) => pairs.map(() => undefined),
 }));
 
 function withSubgraph(neighbors: number) {
@@ -52,7 +57,7 @@ describe("maximize: same cy instance, resize + fit", () => {
     render(
       <>
         <button type="button">Outside control</button>
-        <ExplorePanel seeds={["a", "b"]} />
+        <ExplorePanel proximityOn={false} onProximityOnChange={vi.fn()} onProximityChange={vi.fn()} seeds={["a", "b"]} />
       </>,
     );
     await waitFor(() => expect(fake.layoutCalls).toHaveLength(1));
@@ -105,7 +110,7 @@ describe("maximize: same cy instance, resize + fit", () => {
     const toolbar = screen.getByRole("toolbar", { name: /graph controls/i });
     expect(screen.getAllByRole("checkbox", { name: /verified relationships/i })).toHaveLength(1);
 
-    await user.click(within(toolbar).getByRole("checkbox", { name: /co-occurrence hints/i }));
+    await user.click(within(toolbar).getByRole("checkbox", { name: /co-occurrence \(titles/i }));
     expect(baseHook.mock.calls.at(-1)![1]).toMatchObject({
       edgeTypes: ["verified", "category", "co_occurrence"],
     });
@@ -177,11 +182,11 @@ describe("maximize: same cy instance, resize + fit", () => {
 
   it("renders graphs up to the 250-node ceiling (above Connect's 150 default) and hides beyond it", () => {
     withSubgraph(198); // 200 nodes
-    const { unmount } = render(<ExplorePanel seeds={["a"]} />);
+    const { unmount } = render(<ExplorePanel proximityOn={false} onProximityOnChange={vi.fn()} onProximityChange={vi.fn()} seeds={["a"]} />);
     expect(screen.getByTestId("connection-graph")).toBeInTheDocument();
     unmount();
     withSubgraph(258); // 260 nodes
-    render(<ExplorePanel seeds={["a"]} />);
+    render(<ExplorePanel proximityOn={false} onProximityOnChange={vi.fn()} onProximityChange={vi.fn()} seeds={["a"]} />);
     expect(screen.getByTestId("graph-too-large")).toBeInTheDocument();
   });
 });

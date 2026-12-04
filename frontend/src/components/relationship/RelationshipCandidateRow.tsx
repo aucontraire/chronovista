@@ -16,8 +16,8 @@ export const VERDICT_BADGES: Record<
   string,
   { label: string; glyph: string; cls: string; meaning: string }
 > = {
-  associated_with: { label: "associated_with", glyph: "\u2713", cls: "bg-emerald-50 text-emerald-900 border-emerald-300", meaning: "A connected / social relationship." },
-  co_cast: { label: "co_cast", glyph: "\u25CE", cls: "bg-sky-50 text-sky-900 border-sky-300", meaning: "Castmates: appeared together in the same work." },
+  associated_with: { label: "associated with", glyph: "\u2713", cls: "bg-emerald-50 text-emerald-900 border-emerald-300", meaning: "A connected / social relationship." },
+  co_cast: { label: "co-cast", glyph: "\u25CE", cls: "bg-sky-50 text-sky-900 border-sky-300", meaning: "Castmates: appeared together in the same work." },
   covers: { label: "covers", glyph: "\u25A4", cls: "bg-violet-50 text-violet-900 border-violet-300", meaning: "One entity covers or focuses on the other." },
   coincidence: { label: "coincidence", glyph: "\u2248", cls: "bg-amber-50 text-amber-900 border-amber-300", meaning: "Merely discussed together; not a relationship." },
   artifact: { label: "artifact", glyph: "\u2715", cls: "bg-rose-50 text-rose-900 border-rose-300", meaning: "Not a real pair, or undecided." },

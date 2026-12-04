@@ -92,6 +92,17 @@ class EntityNotInGraphError(LookupError):
         self.kind = kind
 
 
+# The layers Explore shows when none are requested (FR-007): co-occurrence and transcript
+# proximity are opt-in.
+DEFAULT_EXPLORE_LAYERS: frozenset[EdgeLayer] = frozenset(
+    {EdgeLayer.VERIFIED, EdgeLayer.CATEGORY}
+)
+
+# Edge types Explore never draws (Feature 123, FR-002): the same-video transcript snapshot edge is
+# replaced in Explore by the live transcript proximity layer, read from Postgres. Connect mode's
+# path finder still uses it. Applied to the neighbour fetch AND the mesh among kept nodes.
+EXPLORE_EXCLUDED_EDGE_TYPES: frozenset[str] = frozenset({"CO_OCCURS_TRANSCRIPT"})
+
 # Explore-mode neighborhood ranking (Feature 115). Verified facts rank before categories,
 # categories before co-occurrence hints — so when a cap binds, CO_OCCURRENCE is dropped FIRST
 # (FR-004/SC-005). Single home for that order; the guarantee is mutation-tested.
@@ -932,21 +943,37 @@ class Neo4jGraphRepository:
 
     # ---- Explore mode: neighborhood subgraph (Feature 115) ------------------
 
-    async def _resolve_seed_nodes(self, seeds: list[UUID]) -> list[dict[str, Any]]:
-        """Seed entities → rows with ``elem`` (elementId node_key) + GraphNode fields.
+    async def nodes_for_entities(
+        self, entity_ids: list[UUID]
+    ) -> dict[UUID, tuple[str, GraphNode]]:
+        """``entity_id -> (node_key, GraphNode)`` for the entities present in the graph, in one query.
 
-        The three neighborhood query helpers return ``dict[str, Any]`` rows: Neo4j record values
-        are dynamically typed at the driver boundary (Principle II documented ``Any``), and the
-        values flow into ``GraphNode``/``int`` which validate/coerce them at use.
+        ``node_key`` is the node's ``elementId``. An id absent from the graph is absent from the
+        result. Used for the Explore seeds, and by the proximity layer (Feature 123) so a partner
+        that IS in the graph reuses its key instead of appearing twice.
         """
+        if not entity_ids:
+            return {}
         query = (
             "MATCH (s:Entity) WHERE s.entityId IN $ids "
             "RETURN s.entityId AS entity_id, elementId(s) AS elem, s.name AS name, "
             "s.entityType AS label"
         )
         async with self._client.session() as session:
-            result = await session.run(query, ids=[str(s) for s in seeds])
-            return [dict(record) async for record in result]
+            result = await session.run(query, ids=[str(s) for s in entity_ids])
+            rows = [record async for record in result]
+        return {
+            UUID(str(row["entity_id"])): (
+                str(row["elem"]),
+                GraphNode(
+                    entity_id=row["entity_id"],
+                    name=str(row["name"] or ""),
+                    label=str(row["label"] or ""),
+                    is_bridge=False,
+                ),
+            )
+            for row in rows
+        }
 
     async def _neighbor_edges(
         self, frontier: list[str], max_category_size: int | None
@@ -1001,6 +1028,8 @@ class Neo4jGraphRepository:
             rows = [record async for record in result]
         edges: list[GraphEdge] = []
         for row in rows:
+            if str(row["rtype"]) in EXPLORE_EXCLUDED_EDGE_TYPES:
+                continue
             layer = edge_layer_for(str(row["rtype"]), row["rlayer"])
             if layer not in wanted:
                 continue
@@ -1024,6 +1053,7 @@ class Neo4jGraphRepository:
         ceiling: int = 250,
         layers: frozenset[EdgeLayer] | None = None,
         max_category_size: int | None = 500,
+        seed_nodes: dict[UUID, tuple[str, GraphNode]] | None = None,
     ) -> GraphSubgraph:
         """A bounded, ranked neighborhood subgraph around *seeds* (Feature 115, read-only).
 
@@ -1038,26 +1068,14 @@ class Neo4jGraphRepository:
         Raises :class:`EntityNotInGraphError` (``kind='id'``) if a seed is absent from the graph
         (→ 404), consistent with :meth:`get_entity_node`.
         """
-        wanted = (
-            layers
-            if layers is not None
-            else frozenset({EdgeLayer.VERIFIED, EdgeLayer.CATEGORY})
-        )
+        wanted = layers if layers is not None else DEFAULT_EXPLORE_LAYERS
         radius = max(1, min(int(radius), 2))
-        seed_rows = await self._resolve_seed_nodes(seeds)
-        present = {UUID(str(row["entity_id"])) for row in seed_rows}
+        if seed_nodes is None:
+            seed_nodes = await self.nodes_for_entities(seeds)
         for seed in seeds:
-            if seed not in present:
+            if seed not in seed_nodes:
                 raise EntityNotInGraphError(seed, kind="id")
-        nodes: dict[str, GraphNode] = {}
-        for row in seed_rows:
-            elem = str(row["elem"])
-            nodes[elem] = GraphNode(
-                entity_id=row["entity_id"],
-                name=str(row["name"] or ""),
-                label=str(row["label"] or ""),
-                is_bridge=False,
-            )
+        nodes: dict[str, GraphNode] = dict(seed_nodes.values())
         kept: set[str] = set(nodes)
         frontier = list(nodes)
         truncated = False
@@ -1067,6 +1085,8 @@ class Neo4jGraphRepository:
             hop_candidates: list[NeighborCandidate] = []
             row_by_key: dict[str, dict[str, Any]] = {}
             for row in rows:
+                if str(row["rtype"]) in EXPLORE_EXCLUDED_EDGE_TYPES:
+                    continue
                 layer = edge_layer_for(str(row["rtype"]), row["rlayer"])
                 if layer not in wanted:
                     continue
@@ -1120,7 +1140,7 @@ class Neo4jGraphRepository:
             nodes=subnodes,
             edges=edges,
             truncated=truncated,
-            total_available=len(seed_rows) + len(candidates_seen),
+            total_available=len(seed_nodes) + len(candidates_seen),
             seeds=list(seeds),
             at_ceiling=len(kept) >= ceiling,
         )

@@ -27,6 +27,11 @@ from pydantic import (
     model_validator,
 )
 
+from chronovista.models.connection_evidence import (
+    ProximityEdgeDetail,
+    ProximityLayerSummary,
+)
+
 
 class ServingHealth(BaseModel):
     """Serving-state + servability of the graph (Feature 113, FR-009/FR-010/FR-017).
@@ -370,11 +375,17 @@ class EdgeLayer(str, Enum):
       (it is the opposite of a verified relationship, so it belongs with the weak layer)
 
     An edge matching none of these raises in :func:`edge_layer_for` — no silent "unknown".
+
+    **PROXIMITY** (Feature 123) is the transcript proximity layer: two entities mentioned close
+    together in transcripts, read live from Postgres, never from the exported graph. So
+    :func:`edge_layer_for` never returns it, and Explore no longer draws ``CO_OCCURS_TRANSCRIPT``
+    (Connect still uses it). CO_OCCURRENCE in Explore means titles, descriptions, tags and manual.
     """
 
     VERIFIED = "verified"
     CATEGORY = "category"
     CO_OCCURRENCE = "co_occurrence"
+    PROXIMITY = "proximity"
 
 
 def edge_layer_for(rel_type: str, rel_layer: str | None) -> EdgeLayer:
@@ -411,15 +422,26 @@ class GraphEdge(BaseModel):
     layer: EdgeLayer
     forward: bool = True
     specificity: float | None = None
+    # Feature 123: only a PROXIMITY edge carries it, and every PROXIMITY edge does. A proximity
+    # edge is undirected: source and target are the pair in canonical order (smaller id first).
+    proximity: ProximityEdgeDetail | None = None
 
     model_config = ConfigDict(strict=True)
+
+    @model_validator(mode="after")
+    def _proximity_detail_matches_layer(self) -> Self:
+        if (self.layer is EdgeLayer.PROXIMITY) != (self.proximity is not None):
+            raise ValueError("proximity details are set exactly on a proximity edge")
+        return self
 
 
 class SubgraphNode(BaseModel):
     """A node in an Explore subgraph: its stable ``node_key`` plus the reused :class:`GraphNode`.
 
-    ``node_key`` is the entity UUID (as a string) for an entity, or the graph element id for a
-    bridge (category / stub). Edges reference this key. ``GraphNode`` is reused unchanged, so
+    ``node_key`` is the graph's element id for every node in the exported graph, entities
+    included (the frontend treats it as opaque and navigates by ``node.entity_id``). A transcript
+    partner absent from the exported graph is keyed ``"entity:<uuid>"`` (Feature 123), which
+    cannot collide with an element id. Edges reference this key. ``GraphNode`` is reused unchanged, so
     Connect mode's response shape is untouched (FR-026).
     """
 
@@ -444,6 +466,8 @@ class GraphSubgraph(BaseModel):
     total_available: int = Field(default=0, ge=0)
     seeds: list[UUID] = Field(default_factory=list)
     at_ceiling: bool = False
+    # Feature 123: one summary per explored seed when the proximity layer was requested.
+    proximity: list[ProximityLayerSummary] = Field(default_factory=list)
 
     model_config = ConfigDict(strict=True)
 

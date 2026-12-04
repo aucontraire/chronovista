@@ -38,7 +38,7 @@ _KIND_LABEL: dict[ConnectionKind, str] = {
     ConnectionKind.ASSERTED: "asserted",
     ConnectionKind.SHARED_REFERENT: "shared affiliation",
     ConnectionKind.SHARED_CATEGORY: "shared category",
-    ConnectionKind.CO_OCCURRENCE_TRANSCRIPT: "discussed alongside (transcript)",
+    ConnectionKind.CO_OCCURRENCE_TRANSCRIPT: "mentioned in the same videos (transcript)",
     ConnectionKind.CO_OCCURRENCE_TITLEDESC: "billed together (title/description)",
     ConnectionKind.CO_OCCURRENCE_TAGS: "co-creates content (tags)",
     ConnectionKind.CO_OCCURRENCE_MANUAL: "hand-linked (manual)",

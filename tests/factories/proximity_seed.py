@@ -25,6 +25,7 @@ from chronovista.db.models import EntityPairProximity as EntityPairProximityDB
 from chronovista.db.models import EntityVideoExclusion as EntityVideoExclusionDB
 from chronovista.db.models import NamedEntity as NamedEntityDB
 from chronovista.db.models import ProximityScopeState as ProximityScopeStateDB
+from chronovista.db.models import RelationshipCandidate as RelationshipCandidateDB
 from chronovista.db.models import TranscriptSegment as TranscriptSegmentDB
 from chronovista.db.models import UserLanguagePreference as UserLanguagePreferenceDB
 from chronovista.db.models import Video as VideoDB
@@ -503,3 +504,169 @@ async def logical_records(session: AsyncSession) -> set[LogicalRecord]:
         )
     )
     return {(r[0], r[1], r[2], r[3], r[4], r[5], round(r[6], 6)) for r in rows.all()}
+
+
+async def seed_review(
+    session: AsyncSession, *, entity_a: uuid.UUID, entity_b: uuid.UUID, verdict: str
+) -> None:
+    """A reviewed relationship candidate for the pair, as the review migration records it.
+
+    Only what the verdict needs; the counts are the table's minimum (five shared videos).
+    """
+    lo, hi = canonical(entity_a, entity_b)
+    session.add(
+        RelationshipCandidateDB(
+            entity_a_id=lo,
+            entity_b_id=hi,
+            channel="transcript",
+            shared_video_count=5,
+            entity_a_video_count=5,
+            entity_b_video_count=5,
+            channel_video_universe=10,
+            review_status=verdict,
+            review_taxonomy_version="rtca-v1",
+        )
+    )
+    await session.flush()
+
+
+async def seed_imported_relation(
+    session: AsyncSession,
+    *,
+    source: uuid.UUID,
+    target: uuid.UUID,
+    field: str = "author",
+) -> None:
+    """An imported relationship ``source -[field]-> target``, as enrichment stores it.
+
+    Each entity gets a synthetic ``Qt…`` id (never a real QID, invariant R1) unless it has one,
+    and ``source``'s ``properties[field]['qids']`` names ``target``'s.
+    """
+    qids: dict[uuid.UUID, str] = {}
+    for entity_id in (source, target):
+        entity = await session.get(NamedEntityDB, entity_id)
+        assert entity is not None
+        wikidata = (entity.external_ids or {}).get("wikidata") or {}
+        qids[entity_id] = wikidata.get("id") or f"Qt{uuid.uuid4().hex[:10]}"
+        entity.external_ids = {
+            **(entity.external_ids or {}),
+            "wikidata": {"id": qids[entity_id]},
+        }
+    source_row = await session.get(NamedEntityDB, source)
+    assert source_row is not None
+    source_row.properties = {
+        **(source_row.properties or {}),
+        field: {"qids": [qids[target]]},
+    }
+    await session.flush()
+
+
+class CommittedWorld:
+    """Seeds committed, self-cleaning data and remembers what to remove.
+
+    For API tests, whose requests read through the app's own sessions and so see only
+    committed rows (moved here from ``test_pair_passages_api`` when Feature 123's API tests
+    needed it too).
+    """
+
+    def __init__(self, factory: async_sessionmaker[AsyncSession]) -> None:
+        self.factory = factory
+        self.entities: list[uuid.UUID] = []
+        self.videos: list[str] = []
+        self._run = uuid.uuid4().hex[:6]
+        self.user_id = f"test-{self._run}"
+        self._n = 0
+
+    def video_id(self) -> str:
+        self._n += 1
+        video_id = f"p{self._run}{self._n:03d}"
+        self.videos.append(video_id)
+        return video_id
+
+    async def pair(self, *, a_is_lo: bool | None = None) -> tuple[uuid.UUID, uuid.UUID]:
+        """Two fresh entities. ``a_is_lo`` fixes which one the records store first
+        (canonical order); by default it is whatever the ids happen to sort to."""
+        async with self.factory() as session:
+            a = await seed_entity(session, unique=True)
+            b = await seed_entity(session, unique=True)
+            await session.commit()
+        self.entities += [a, b]
+        if a_is_lo is not None and (a < b) != a_is_lo:
+            a, b = b, a
+        return a, b
+
+    async def entity(self) -> uuid.UUID:
+        async with self.factory() as session:
+            entity_id = await seed_entity(session, unique=True)
+            await session.commit()
+        self.entities.append(entity_id)
+        return entity_id
+
+    async def comentions(
+        self,
+        a: uuid.UUID,
+        b: uuid.UUID,
+        moments: Sequence[tuple[float, float]],
+        *,
+        video_id: str | None = None,
+        language_code: str = "en",
+        create_video: bool = True,
+    ) -> str:
+        video_id = video_id or self.video_id()
+        async with self.factory() as session:
+            await seed_timed_comentions(
+                session,
+                entity_a=a,
+                entity_b=b,
+                video_id=video_id,
+                moments=moments,
+                language_code=language_code,
+                create_video=create_video,
+            )
+            await session.commit()
+        return video_id
+
+    async def prefer(self, *preferences: tuple[str, str, int]) -> str:
+        """Seed this test user's language preferences: (language, type, priority)."""
+        async with self.factory() as session:
+            for language_code, preference_type, priority in preferences:
+                await seed_preference(
+                    session,
+                    user_id=self.user_id,
+                    language_code=language_code,
+                    preference_type=preference_type,
+                    priority=priority,
+                )
+            await session.commit()
+        return self.user_id
+
+    async def cleanup(self) -> None:
+        async with self.factory() as session:
+            await session.execute(
+                delete(UserLanguagePreferenceDB).where(
+                    UserLanguagePreferenceDB.user_id == self.user_id
+                )
+            )
+            await session.execute(
+                delete(ProximityScopeStateDB).where(
+                    ProximityScopeStateDB.video_id.in_(self.videos)
+                )
+            )
+            # Entity delete cascades mentions, exclusions and proximity rows.
+            await session.execute(
+                delete(NamedEntityDB).where(NamedEntityDB.id.in_(self.entities))
+            )
+            await session.execute(
+                delete(TranscriptSegmentDB).where(
+                    TranscriptSegmentDB.video_id.in_(self.videos)
+                )
+            )
+            await session.execute(
+                delete(VideoTranscriptDB).where(
+                    VideoTranscriptDB.video_id.in_(self.videos)
+                )
+            )
+            await session.execute(
+                delete(VideoDB).where(VideoDB.video_id.in_(self.videos))
+            )
+            await session.commit()

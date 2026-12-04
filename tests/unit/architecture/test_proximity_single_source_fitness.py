@@ -161,15 +161,27 @@ def test_the_failing_predicate_has_one_home_and_three_readers() -> None:
 
 
 def test_every_passage_panel_reader_goes_through_the_qualifying_helper() -> None:
-    """Feature 118: the three readers of mentions behind the passage panel read them only
+    """Feature 118: the readers of mentions behind the passage panel read them only
     through ``pair_qualifying_mentions``. The call-count guard above would not notice a new
-    reader selecting raw ``EntityMentionDB`` rows; this pins the readers by name."""
-    from chronovista.repositories import entity_pair_proximity_repository
+    reader selecting raw ``EntityMentionDB`` rows; this pins the readers by name.
 
-    readers = (
+    Feature 123 (P4): the panel and the graph layer keep stored records by ONE keep rule, the
+    SQL fragment ``_qualifying_anchors``: the panel executes it (``_qualifying_segment_ends``),
+    the graph's per-entity read joins it. So the two cannot count different records."""
+    from chronovista.repositories import entity_pair_proximity_repository as eppr
+
+    direct = (
         entity_mention_repository.EntityMentionRepository.passage_texts,
         entity_mention_repository.EntityMentionRepository.pair_mention_starts,
-        entity_pair_proximity_repository.EntityPairProximityRepository.pair_comentions,
+        entity_mention_repository.EntityMentionRepository.has_qualifying_transcript_mention,
     )
-    for reader in readers:
+    for reader in direct:
         assert "pair_qualifying_mentions(" in inspect.getsource(reader), reader.__name__
+    assert "pair_qualifying_mentions(" in inspect.getsource(eppr._qualifying_anchors)
+    assert "_qualifying_anchors(" in inspect.getsource(eppr._qualifying_segment_ends)
+    assert "_qualifying_segment_ends(" in inspect.getsource(
+        eppr.EntityPairProximityRepository.pair_comentions
+    )
+    assert "_qualifying_anchors(" in inspect.getsource(
+        eppr.EntityPairProximityRepository.entity_partner_videos
+    )

@@ -7,6 +7,58 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.137.0] - 2026-12-02
+
+The Explore view can now show which entities are discussed close together in your transcripts,
+including pairs that share a single video, and open the passages behind any of them. This
+transcript proximity layer replaces the old "co-occurs in transcripts" edge in Explore. The
+old edge counted two shared videos with no notion of time, as of the last graph export, so a
+pair discussed together in one video never appeared, and the graph could disagree with the
+evidence panel about the same pair. See
+[See how two entities connect](https://aucontraire.github.io/chronovista/user-guide/connection-explorer/).
+
+### Added
+
+- **A transcript proximity layer in Explore.** Each explored entity is linked to the entities
+  mentioned within a chosen window of it (15, 30, 60 or 120 seconds) in at least one video,
+  read live from the library. Each edge says how many videos support it, and partners are
+  ordered by that count, never by "relevance". Partners missing from the exported graph are
+  drawn too, from library data.
+- **Controls for the layer**: the window (one setting, shared with the evidence panel), a
+  supporting-video range with presets (One video, 1–2 videos, All), and a sentence that says
+  what is shown. Every setting is kept in the page address.
+- **"No direct imported relationship"** hides the transcript edge to partners already linked
+  by a relationship imported into this library, in either direction, or reviewed as a real
+  relationship. Pairs reviewed as coincidence or artifact stay visible with a badge, because
+  those verdicts were judged on titles and descriptions only. **"Hide transcript edges of pairs
+  I've reviewed"** hides the transcript edge of every reviewed pair. Both act on the transcript
+  layer only; a partner another layer draws stays on the graph.
+- **A companion list** pages through every matching partner in the graph's order, when an
+  entity has more than the graph shows. A partner can be added to the graph from it, and the
+  graph says how many it shows of how many match.
+- **Opening a pair's evidence from the graph**: click a transcript edge, or use "Show
+  evidence" in the table or the companion list, and the evidence panel opens for that pair at
+  the graph's window without changing what is explored.
+- **`GET /api/v1/graph/proximity/partners`** and **`GET /api/v1/graph/proximity/pair`**
+  (one pair under the layer's settings, read as the evidence panel reads it), both needing
+  only the library database, and new parameters on
+  `GET /api/v1/graph/neighborhood` (`edge_types=proximity`, `window`, `min_videos`,
+  `max_videos`, `exclude_related`, `hide_reviewed`, `proximity_limit`).
+
+### Changed
+
+- **The graph and the evidence panel now report the same videos, counts and pending state for
+  a pair** (new invariant P4). While a transcript is being recomputed, both say so, and the
+  graph refreshes itself until it is done; nothing pending is shown as zero.
+- **The remaining co-occurrence layer in Explore** is labelled "Co-occurrence (titles,
+  descriptions, tags, manual)". Connect mode still uses the old transcript edge for paths,
+  now labelled "mentioned in the same videos", in the app and the CLI.
+- **One shared segmented control** replaces three copies of the same markup
+  ([#423](https://github.com/aucontraire/chronovista/issues/423)).
+- **The relationship-candidate check and the graph filter share one definition** of a direct
+  imported relationship. Two entities sharing a Wikidata id now resolve in a fixed order;
+  the owner's library had none (measured 2026-12-02), so no candidate changed there.
+
 ## [0.136.0] - 2026-12-01
 
 A name the speaker stumbled over (*"Quade uh Marlowe"*, *"Quade Quade Marlowe"*,

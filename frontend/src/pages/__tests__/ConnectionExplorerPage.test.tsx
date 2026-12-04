@@ -4,13 +4,34 @@
  * search are stubbed; assertions run against the role-queryable table and states.
  */
 
-import { describe, it, expect, vi, beforeEach } from "vitest";
-import { fireEvent, render, screen } from "@testing-library/react";
-import type { ConnectionKind } from "../../api/graph";
-import { MemoryRouter, useLocation } from "react-router-dom";
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import type { ConnectionKind, GraphSubgraph, ProximityRequest } from "../../api/graph";
+import {
+  createMemoryRouter,
+  MemoryRouter,
+  RouterProvider,
+  ScrollRestoration,
+  useLocation,
+  useNavigationType,
+} from "react-router-dom";
 
 import { ConnectionExplorerPage } from "../ConnectionExplorerPage";
-import { A_ID, B_ID, entityB, fixtureConnection, noPathConnection } from "../../components/graph/__tests__/fixtures";
+import {
+  A_ID,
+  B_ID,
+  entityB,
+  fixtureConnection,
+  fixturePairPassages,
+  fixtureSubgraph,
+  node as graphNode,
+  noPathConnection,
+} from "../../components/graph/__tests__/fixtures";
+
+const PARTNER_A = "33333333-3333-4333-8333-333333333333";
+const PARTNER_B = "44444444-4444-4444-8444-444444444444";
 
 const connectionMock = vi.fn();
 const healthMock = vi.fn();
@@ -25,21 +46,80 @@ vi.mock("../../hooks/usePairPassages", () => ({
 }));
 vi.mock("../../components/graph/EvidencePanel", () => ({
   EvidencePanel: ({
+    entityAId,
+    entityBId,
     window,
     onWindowChange,
+    settings,
+    revealRequest,
+    onRevealed,
   }: {
+    revealRequest?: number | null;
+    onRevealed?: () => void;
+    entityAId: string;
+    entityBId: string;
     window: number;
     onWindowChange: (w: number) => void;
+    settings?: { window: number };
   }) => (
-    <div data-testid="evidence-panel" data-window={window}>
+    <div
+      data-testid="evidence-panel"
+      data-window={window}
+      data-a={entityAId}
+      data-b={entityBId}
+      data-settings-window={settings?.window ?? ""}
+      data-reveal-request={revealRequest ?? ""}
+    >
+      <h2 id="evidence-heading" tabIndex={-1}>
+        Evidence heading
+      </h2>
       <button type="button" onClick={() => onWindowChange(120)}>
         pick 120
+      </button>
+      <button type="button" onClick={() => onRevealed?.()}>
+        revealed
       </button>
     </div>
   ),
 }));
+const explorePanelProps = vi.fn();
 vi.mock("../../components/graph/ExplorePanel", () => ({
-  ExplorePanel: () => <div data-testid="explore-panel" />,
+  ExplorePanel: (props: {
+    proximity: ProximityRequest;
+    proximityOn: boolean;
+    onProximityOnChange: (on: boolean) => void;
+    onProximityChange: (next: ProximityRequest) => void;
+    onShowEvidence: (a: string, b: string) => void;
+  }) => {
+    explorePanelProps(props);
+    return (
+      <div data-testid="explore-panel">
+        <button type="button" onClick={() => props.onProximityOnChange(!props.proximityOn)}>
+          toggle layer
+        </button>
+        <button
+          type="button"
+          onClick={() =>
+            props.onProximityChange({
+              window: 60,
+              minVideos: 2,
+              maxVideos: 4,
+              excludeRelated: true,
+              hideReviewed: true,
+            })
+          }
+        >
+          change settings
+        </button>
+        <button type="button" onClick={() => props.onProximityChange({ ...props.proximity, maxVideos: null })}>
+          any maximum
+        </button>
+        <button type="button" onClick={() => props.onShowEvidence(PARTNER_A, PARTNER_B)}>
+          show evidence
+        </button>
+      </div>
+    );
+  },
 }));
 vi.mock("../../hooks/useEntitySearch", () => ({
   useEntitySearch: () => ({ entities: [], isLoading: false, isFetched: false, isError: false, isBelowMinChars: true }),
@@ -50,6 +130,8 @@ vi.mock("../../hooks/useEntityDetail", () => ({
 vi.mock("../../components/graph/ConnectionGraph", () => ({
   ConnectionGraph: () => <div data-testid="connection-graph" />,
 }));
+vi.mock("cytoscape-fcose", () => ({ default: {} }));
+vi.mock("cytoscape", async () => (await import("../../components/graph/__tests__/fakeCytoscape")).fakeCytoscapeModule);
 
 function result(overrides: Record<string, unknown> = {}) {
   return { connection: undefined, isLoading: false, failure: null, refetch: vi.fn(), ...overrides };
@@ -57,7 +139,13 @@ function result(overrides: Record<string, unknown> = {}) {
 
 function LocationProbe() {
   const { search } = useLocation();
-  return <output data-testid="location-search">{search}</output>;
+  const navigationType = useNavigationType();
+  return (
+    <>
+      <output data-testid="location-search">{search}</output>
+      <output data-testid="navigation-type">{navigationType}</output>
+    </>
+  );
 }
 
 function renderAt(url: string) {
@@ -73,6 +161,7 @@ describe("ConnectionExplorerPage", () => {
   beforeEach(() => {
     connectionMock.mockReset();
     healthMock.mockReset();
+    explorePanelProps.mockReset();
     healthMock.mockReturnValue({ health: { status: "complete", servable: true, loaded_at: null, declared_layers: [] }, isLoading: false });
   });
 
@@ -80,6 +169,273 @@ describe("ConnectionExplorerPage", () => {
     connectionMock.mockReturnValue(result({ connection: noPathConnection() }));
     renderAt(`/connections?a=${A_ID}&b=${B_ID}`);
     expect(screen.getByTestId("evidence-panel")).toBeInTheDocument();
+  });
+
+  describe("proximity layer in the URL", () => {
+    const base = `/connections?a=${A_ID}&b=${B_ID}&mode=explore`;
+    const latest = () => explorePanelProps.mock.calls.at(-1)![0] as {
+      proximity: ProximityRequest;
+      proximityOn: boolean;
+    };
+
+    beforeEach(() => {
+      connectionMock.mockReturnValue(result());
+    });
+
+    it("restores the layer, window, range and both filters from the address", () => {
+      renderAt(`${base}&px=1&window=120&vmin=2&vmax=5&novel=1&hidereviewed=1`);
+      expect(latest().proximityOn).toBe(true);
+      expect(latest().proximity).toEqual({
+        window: 120,
+        minVideos: 2,
+        maxVideos: 5,
+        excludeRelated: true,
+        hideReviewed: true,
+      });
+      expect(screen.getByTestId("evidence-panel")).toHaveAttribute("data-window", "120");
+    });
+
+    it("defaults to layer off, 30 s, one to Any, and both filters off", () => {
+      renderAt(base);
+      expect(latest().proximityOn).toBe(false);
+      expect(latest().proximity).toEqual({
+        window: 30,
+        minVideos: 1,
+        maxVideos: null,
+        excludeRelated: false,
+        hideReviewed: false,
+      });
+    });
+
+    it("falls back to the defaults for invalid values, leaving the address alone", () => {
+      renderAt(`${base}&px=yes&window=45&vmin=0&vmax=abc&novel=true&hidereviewed=2`);
+      expect(latest().proximityOn).toBe(false);
+      expect(latest().proximity).toEqual({
+        window: 30,
+        minVideos: 1,
+        maxVideos: null,
+        excludeRelated: false,
+        hideReviewed: false,
+      });
+      expect(screen.getByTestId("location-search").textContent).toContain("vmax=abc");
+    });
+
+    it("treats a maximum below the minimum, or a fraction, as Any and Any minimum as 1", () => {
+      renderAt(`${base}&vmin=3&vmax=2`);
+      expect(latest().proximity).toMatchObject({ minVideos: 3, maxVideos: null });
+      renderAt(`${base}&vmin=1.5&vmax=2.5`);
+      expect(latest().proximity).toMatchObject({ minVideos: 1, maxVideos: null });
+    });
+
+    it("writes the layer's on/off state, keeping the seeds, mode and other settings", () => {
+      renderAt(`${base}&window=60`);
+      fireEvent.click(screen.getByRole("button", { name: "toggle layer" }));
+      let search = screen.getByTestId("location-search").textContent ?? "";
+      expect(search).toContain("px=1");
+      expect(search).toContain("window=60");
+      expect(search).toContain(`a=${A_ID}`);
+      expect(search).toContain("mode=explore");
+      fireEvent.click(screen.getByRole("button", { name: "toggle layer" }));
+      search = screen.getByTestId("location-search").textContent ?? "";
+      expect(search).not.toContain("px");
+    });
+
+    it("writes every setting on a change, and drops vmax for Any and a filter that is switched off", () => {
+      renderAt(`${base}&px=1`);
+      fireEvent.click(screen.getByRole("button", { name: "change settings" }));
+      let search = screen.getByTestId("location-search").textContent ?? "";
+      for (const part of ["px=1", "window=60", "vmin=2", "vmax=4", "novel=1", "hidereviewed=1"]) {
+        expect(search).toContain(part);
+      }
+      expect(latest().proximity.maxVideos).toBe(4);
+      fireEvent.click(screen.getByRole("button", { name: "any maximum" }));
+      search = screen.getByTestId("location-search").textContent ?? "";
+      expect(search).not.toContain("vmax");
+      expect(latest().proximity.maxVideos).toBeNull();
+    });
+
+    it("does not restore expansions from the address", () => {
+      renderAt(`${base}&px=1&expanded=some-entity&expand=some-entity`);
+      const props = explorePanelProps.mock.calls.at(-1)![0] as Record<string, unknown>;
+      expect(Object.keys(props).sort()).toEqual(
+        [
+          "enabled",
+          "maxCategorySize",
+          "onProximityChange",
+          "onProximityOnChange",
+          "onShowEvidence",
+          "proximity",
+          "proximityOn",
+          "seeds",
+        ],
+      );
+      // Only the seeds and the settings reach the panel as data, and none of it names the entity.
+      expect(props["seeds"]).toEqual([A_ID, B_ID]);
+      const data = Object.fromEntries(Object.entries(props).filter(([, v]) => typeof v !== "function"));
+      expect(JSON.stringify(data)).not.toContain("some-entity");
+    });
+
+    it("parses vmin and vmax as plain digits within a safe cap, else the default", () => {
+      renderAt(`${base}&vmin=1e21&vmax=1e21`);
+      expect(latest().proximity).toMatchObject({ minVideos: 1, maxVideos: null });
+      renderAt(`${base}&vmin=10001&vmax=99999`);
+      expect(latest().proximity).toMatchObject({ minVideos: 1, maxVideos: null });
+      renderAt(`${base}&vmin=+2&vmax=0x5`);
+      expect(latest().proximity).toMatchObject({ minVideos: 1, maxVideos: null });
+      renderAt(`${base}&vmin=10000&vmax=10000`);
+      expect(latest().proximity).toMatchObject({ minVideos: 10000, maxVideos: 10000 });
+    });
+
+    it("replaces rather than stacks history entries for settings, but not for the layer toggle", () => {
+      renderAt(`${base}&px=1`);
+      fireEvent.click(screen.getByRole("button", { name: "change settings" }));
+      expect(screen.getByTestId("navigation-type").textContent).toBe("REPLACE");
+      fireEvent.click(screen.getByRole("button", { name: "pick 120" }));
+      expect(screen.getByTestId("navigation-type").textContent).toBe("REPLACE");
+      fireEvent.click(screen.getByRole("button", { name: "toggle layer" }));
+      expect(screen.getByTestId("navigation-type").textContent).toBe("PUSH");
+    });
+
+    it("drops window and vmin from the address when they are set back to their defaults", () => {
+      renderAt(`${base}&px=1&window=60&vmin=2`);
+      const props = explorePanelProps.mock.calls.at(-1)![0] as {
+        proximity: ProximityRequest;
+        onProximityChange: (next: ProximityRequest) => void;
+      };
+      act(() => props.onProximityChange({ ...props.proximity, window: 30, minVideos: 1 }));
+      const search = screen.getByTestId("location-search").textContent ?? "";
+      expect(search).not.toContain("window");
+      expect(search).not.toContain("vmin");
+      expect(latest().proximity).toMatchObject({ window: 30, minVideos: 1 });
+    });
+  });
+
+  describe("evidence pair in the URL", () => {
+    const base = `/connections?a=${A_ID}&b=${B_ID}&mode=explore&px=1&window=60`;
+    const panel = () => screen.getByTestId("evidence-panel");
+
+    beforeEach(() => {
+      connectionMock.mockReturnValue(result());
+    });
+
+    it("shows the selected pair until an edge or row opens another", () => {
+      renderAt(base);
+      expect(panel()).toHaveAttribute("data-a", A_ID);
+      expect(panel()).toHaveAttribute("data-b", B_ID);
+
+      const before = explorePanelProps.mock.calls.at(-1)![0] as { seeds: string[] };
+      fireEvent.click(screen.getByRole("button", { name: "show evidence" }));
+
+      const search = screen.getByTestId("location-search").textContent ?? "";
+      expect(search).toContain(`ea=${PARTNER_A}`);
+      expect(search).toContain(`eb=${PARTNER_B}`);
+      expect(search).toContain(`a=${A_ID}`);
+      expect(search).toContain(`b=${B_ID}`);
+      expect(panel()).toHaveAttribute("data-a", PARTNER_A);
+      expect(panel()).toHaveAttribute("data-b", PARTNER_B);
+      // The explored graph, its layers and its window are as they were.
+      const after = explorePanelProps.mock.calls.at(-1)![0] as {
+        seeds: string[];
+        proximityOn: boolean;
+        proximity: ProximityRequest;
+      };
+      expect(after.seeds).toEqual(before.seeds);
+      expect(after.proximityOn).toBe(true);
+      expect(after.proximity.window).toBe(60);
+      expect(panel()).toHaveAttribute("data-window", "60");
+    });
+
+    it("changing the window in the panel changes the graph's request, keeping the evidence pair", () => {
+      renderAt(`${base}&ea=${PARTNER_A}&eb=${PARTNER_B}`);
+      fireEvent.click(screen.getByRole("button", { name: "pick 120" }));
+      expect((explorePanelProps.mock.calls.at(-1)![0] as { proximity: ProximityRequest }).proximity.window).toBe(120);
+      expect(panel()).toHaveAttribute("data-a", PARTNER_A);
+      expect(panel()).toHaveAttribute("data-window", "120");
+    });
+
+    it("restores the evidence pair on reload, even with a single seed", () => {
+      renderAt(`/connections?a=${A_ID}&mode=explore&ea=${PARTNER_A}&eb=${PARTNER_B}`);
+      expect(panel()).toHaveAttribute("data-a", PARTNER_A);
+      expect(panel()).toHaveAttribute("data-b", PARTNER_B);
+    });
+
+    it("goes back to the selected pair on request", () => {
+      renderAt(`${base}&ea=${PARTNER_A}&eb=${PARTNER_B}`);
+      fireEvent.click(screen.getByRole("button", { name: "Show the selected pair instead" }));
+      expect(screen.getByTestId("location-search").textContent).not.toContain("ea=");
+      expect(panel()).toHaveAttribute("data-a", A_ID);
+    });
+
+    it("asks the panel to reveal itself when evidence is shown, not on load, and clears the request when done", () => {
+      renderAt(`${base}&ea=${PARTNER_A}&eb=${PARTNER_B}`);
+      expect(panel()).toHaveAttribute("data-reveal-request", "");
+      fireEvent.click(screen.getByRole("button", { name: "show evidence" }));
+      expect(panel()).toHaveAttribute("data-reveal-request", "1");
+      fireEvent.click(screen.getByRole("button", { name: "revealed" }));
+      expect(panel()).toHaveAttribute("data-reveal-request", "");
+    });
+
+    it("gives every Show evidence click a request id it has not used before", () => {
+      renderAt(`${base}&ea=${PARTNER_A}&eb=${PARTNER_B}`);
+      const requestId = () => panel().getAttribute("data-reveal-request");
+      fireEvent.click(screen.getByRole("button", { name: "show evidence" }));
+      const first = requestId();
+      fireEvent.click(screen.getByRole("button", { name: "revealed" }));
+      expect(requestId()).toBe("");
+      fireEvent.click(screen.getByRole("button", { name: "show evidence" }));
+      const second = requestId();
+      expect(first).not.toBe("");
+      expect(second).not.toBe("");
+      expect(second).not.toBe(first);
+    });
+
+    it("hands the reveal request to a panel that appears with it, when evidence is opened with a single seed", () => {
+      renderAt(`/connections?a=${A_ID}&mode=explore&px=1`);
+      expect(screen.queryByTestId("evidence-panel")).not.toBeInTheDocument();
+      fireEvent.click(screen.getByRole("button", { name: "show evidence" }));
+      expect(panel()).toHaveAttribute("data-reveal-request", "1");
+    });
+
+    it("ignores an evidence pair that is not made of entity ids", () => {
+      renderAt(`${base}&ea=not-an-id&eb=${PARTNER_B}`);
+      expect(panel()).toHaveAttribute("data-a", A_ID);
+      expect(screen.queryByTestId("evidence-pair-notice")).not.toBeInTheDocument();
+    });
+
+    it("offers the selected pair only when the evidence pair is another one", () => {
+      renderAt(`${base}&ea=${A_ID}&eb=${B_ID}`);
+      expect(screen.getByTestId("evidence-pair-notice")).toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: "Show the selected pair instead" })).not.toBeInTheDocument();
+    });
+
+    it("treats the selected pair the same in either order", () => {
+      renderAt(`${base}&ea=${B_ID}&eb=${A_ID}`);
+      expect(screen.queryByRole("button", { name: "Show the selected pair instead" })).not.toBeInTheDocument();
+    });
+
+    it("drops the evidence pair when switching to Connect", () => {
+      renderAt(`${base}&ea=${PARTNER_A}&eb=${PARTNER_B}`);
+      fireEvent.click(screen.getByRole("radio", { name: "Connect" }));
+      const search = screen.getByTestId("location-search").textContent ?? "";
+      expect(search).not.toContain("ea=");
+      expect(search).not.toContain("eb=");
+      expect(search).not.toContain("mode=");
+      expect(search).toContain(`a=${A_ID}`);
+    });
+
+    it("ignores an incomplete or degenerate evidence pair", () => {
+      renderAt(`${base}&ea=${PARTNER_A}`);
+      expect(panel()).toHaveAttribute("data-a", A_ID);
+      renderAt(`${base}&ea=${PARTNER_A}&eb=${PARTNER_A}`);
+      expect(screen.getAllByTestId("evidence-panel").at(-1)).toHaveAttribute("data-a", A_ID);
+    });
+
+    it("gives the panel the layer's settings only while the layer is on", () => {
+      renderAt(base);
+      expect(panel()).toHaveAttribute("data-settings-window", "60");
+      renderAt(`/connections?a=${A_ID}&b=${B_ID}&mode=explore&window=60`);
+      expect(screen.getAllByTestId("evidence-panel").at(-1)).toHaveAttribute("data-settings-window", "");
+    });
   });
 
   describe("proximity window in the URL", () => {
@@ -317,5 +673,171 @@ describe("ConnectionExplorerPage", () => {
     const view = screen.getByTestId("no-connection");
     expect(view).toHaveTextContent(/maximum reach/);
     expect(view).not.toHaveTextContent(/try a larger reach/);
+  });
+});
+
+/**
+ * SC-001, end to end: the real page, panel, controls and hooks. Only the network (`apiFetch`) and
+ * the canvas (`cytoscape`) are replaced, so a break between any two of the parts fails here.
+ */
+describe("Explore journey: layer on, one video, a tapped edge opens its evidence (SC-001)", () => {
+  const PARTNER_ID = "33333333-3333-4333-8333-333333333333";
+  const apiFetch = vi.fn();
+
+  const withProximityEdge = (): GraphSubgraph => {
+    const base = fixtureSubgraph(0);
+    return {
+      ...base,
+      nodes: [
+        ...base.nodes,
+        { node_key: `entity:${PARTNER_ID}`, node: graphNode({ entity_id: PARTNER_ID, name: "Ilsa Varga", label: "Person" }) },
+      ],
+      edges: [
+        {
+          source_key: "key-a",
+          target_key: `entity:${PARTNER_ID}`,
+          edge_type: "PROXIMITY",
+          layer: "proximity",
+          forward: true,
+          specificity: null,
+          proximity: { video_count: 1, closest_gap_seconds: 4, verdict: null, updating: false },
+        },
+      ],
+      proximity: [
+        {
+          entity_id: A_ID,
+          settings: { window_seconds: 60, min_videos: 1, max_videos: 1, exclude_related: false, hide_reviewed: false },
+          state: "partners",
+          at_window: 1,
+          matched: 1,
+          shown: 1,
+          max_video_count: 1,
+          pending_transcripts: 0,
+          failed_transcripts: 0,
+        },
+      ],
+    };
+  };
+
+  beforeEach(() => {
+    vi.stubGlobal(
+      "ResizeObserver",
+      class {
+        observe() {}
+        disconnect() {}
+      },
+    );
+    apiFetch.mockReset();
+    apiFetch.mockImplementation(async (url: string) => {
+      if (url.startsWith("/graph/health")) {
+        return { status: "complete", servable: true, loaded_at: null, declared_layers: [] };
+      }
+      if (url.startsWith("/graph/neighborhood")) {
+        return new URLSearchParams(url.split("?")[1]).getAll("edge_types").includes("proximity")
+          ? withProximityEdge()
+          : fixtureSubgraph(0);
+      }
+      if (url.startsWith("/graph/connect/passages?")) return fixturePairPassages();
+      throw new Error(`unrouted request: ${url}`);
+    });
+  });
+  afterEach(() => vi.unstubAllGlobals());
+
+  it("requests the tapped pair's passages at the graph's window", async () => {
+    for (const mocked of [
+      "../../hooks/useConnection",
+      "../../hooks/usePairPassages",
+      "../../hooks/useEntitySearch",
+      "../../hooks/useEntityDetail",
+      "../../components/graph/EvidencePanel",
+      "../../components/graph/ExplorePanel",
+      "../../components/graph/ConnectionGraph",
+    ]) {
+      vi.doUnmock(mocked);
+    }
+    vi.doMock("../../api/config", async (importOriginal) => ({
+      ...(await importOriginal<typeof import("../../api/config")>()),
+      apiFetch: (...args: unknown[]) => apiFetch(...args),
+    }));
+    vi.resetModules();
+    const { ConnectionExplorerPage: RealPage } = await import("../ConnectionExplorerPage");
+    const { fake } = await import("../../components/graph/__tests__/fakeCytoscape");
+    fake.reset();
+
+    render(
+      <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
+        <MemoryRouter initialEntries={[`/connections?mode=explore&a=${A_ID}&b=${B_ID}`]}>
+          <RealPage />
+          <LocationProbe />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+
+    await screen.findByTestId("explore-count");
+    await userEvent.click(screen.getByRole("checkbox", { name: /Transcript proximity/ }));
+    const windowGroup = await screen.findByRole("group", { name: "Graph window: mentioned within" });
+    await userEvent.click(within(windowGroup).getByRole("radio", { name: "60 s" }));
+    await userEvent.click(screen.getByRole("radio", { name: "One video" }));
+    expect(screen.getByTestId("location-search").textContent).toContain("px=1");
+    expect(screen.getByTestId("location-search").textContent).toContain("vmax=1");
+
+    const proximityEdge = () =>
+      fake.instances[0]?.added.find((d) => d.group === "edges" && d.classes?.includes("layer-proximity"));
+    await waitFor(() => expect(proximityEdge()).toBeDefined());
+    const neighborhoodUrls = apiFetch.mock.calls.map((c) => String(c[0])).filter((u) => u.startsWith("/graph/neighborhood"));
+    expect(neighborhoodUrls.at(-1)).toContain("window=60");
+    expect(neighborhoodUrls.at(-1)).toContain("max_videos=1");
+
+    act(() => fake.instances[0]!.emit("tap", String(proximityEdge()!.data["id"])));
+
+    await waitFor(() => {
+      const passageUrls = apiFetch.mock.calls.map((c) => String(c[0])).filter((u) => u.startsWith("/graph/connect/passages?"));
+      const params = new URLSearchParams(passageUrls.at(-1)?.split("?")[1]);
+      expect(params.get("a")).toBe(A_ID);
+      expect(params.get("b")).toBe(PARTNER_ID);
+      expect(params.get("window")).toBe("60");
+    });
+    expect(screen.getByTestId("location-search").textContent).toContain(`ea=${A_ID}`);
+    expect(screen.getByTestId("location-search").textContent).toContain(`eb=${PARTNER_ID}`);
+  });
+});
+
+describe("ConnectionExplorerPage under a data router with scroll restoration", () => {
+  beforeEach(() => {
+    connectionMock.mockReset();
+    healthMock.mockReset();
+    explorePanelProps.mockReset();
+    healthMock.mockReturnValue({ health: { status: "complete", servable: true, loaded_at: null, declared_layers: [] }, isLoading: false });
+    connectionMock.mockReturnValue(result());
+  });
+
+  it("keeps the scroll position when evidence is shown or a setting is changed in the address", () => {
+    const scrollTo = vi.spyOn(window, "scrollTo").mockImplementation(() => {});
+    try {
+      const router = createMemoryRouter(
+        [
+          {
+            path: "/connections",
+            element: (
+              <>
+                <ConnectionExplorerPage />
+                <ScrollRestoration />
+              </>
+            ),
+          },
+        ],
+        { initialEntries: [`/connections?a=${A_ID}&mode=explore&px=1`] },
+      );
+      render(<RouterProvider router={router} />);
+      scrollTo.mockClear();
+
+      fireEvent.click(screen.getByRole("button", { name: "show evidence" }));
+      expect(router.state.location.search).toContain("ea=");
+      fireEvent.click(screen.getByRole("button", { name: "pick 120" }));
+      expect(router.state.location.search).toContain("window=120");
+      expect(scrollTo).not.toHaveBeenCalled();
+    } finally {
+      scrollTo.mockRestore();
+    }
   });
 });

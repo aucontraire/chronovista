@@ -9,10 +9,18 @@ Mutation check: swap _LAYER_RANK so co-occurrence sorts first, and
 
 from __future__ import annotations
 
-from chronovista.models.graph_connection import EdgeLayer
+from collections.abc import AsyncIterator
+from uuid import uuid4
+
+from chronovista.models.graph_connection import EdgeLayer, GraphNode
 from chronovista.repositories.neo4j_graph_repository import (
     NeighborCandidate,
+    Neo4jGraphRepository,
     rank_and_cap_neighbors,
+)
+from chronovista.services.connection_service import (
+    cap_proximity_partners,
+    proximity_edge_key,
 )
 
 
@@ -89,3 +97,154 @@ def test_not_truncated_when_all_fit() -> None:
     assert set(kept) == {"v1", "cat"}
     assert truncated is False
     assert total == 2
+
+
+class TestProximityQuota:
+    """Feature 123 (FR-019, research R4): the transcript layer has its own quota.
+
+    The other layers are capped by ``rank_and_cap_neighbors`` with their own limit and order,
+    unchanged. Proximity partners are a separate, already-ordered list per explored entity.
+    When the union would pass the ceiling, the proximity quota shrinks first, but never below
+    ``floor``, which the caller sizes (at most ``min(proximity_limit, limit)``). Node keys are
+    synthetic.
+    """
+
+    def test_each_explored_entity_gets_its_own_quota(self) -> None:
+        kept, shrunk = cap_proximity_partners(
+            [["p1", "p2", "p3"], ["q1", "q2", "q3"]],
+            graph_keys={"s1", "s2"},
+            quota=2,
+            floor=1,
+            ceiling=250,
+        )
+        assert kept == [["p1", "p2"], ["q1", "q2"]]
+        assert shrunk is False
+
+    def test_a_partner_already_in_the_graph_is_one_node(self) -> None:
+        # "g1" is both a graph neighbour and a transcript partner: the union counts it once,
+        # so a ceiling that fits only with the overlap counted once is not shrunk.
+        kept, shrunk = cap_proximity_partners(
+            [["g1", "p1"]], graph_keys={"s1", "g1"}, quota=2, floor=1, ceiling=3
+        )
+        assert (kept, shrunk) == ([["g1", "p1"]], False)
+
+    def test_the_ceiling_shrinks_the_proximity_quota_first(self) -> None:
+        graph = {f"g{n}" for n in range(6)}
+        kept, shrunk = cap_proximity_partners(
+            [[f"p{n}" for n in range(5)]], graph_keys=graph, quota=5, floor=1, ceiling=8
+        )
+        assert kept == [["p0", "p1"]]  # 6 graph nodes + 2 partners = the ceiling
+        assert shrunk is True
+        assert not graph & set(kept[0])  # the shrink only ever drops partners
+
+    def test_the_quota_never_shrinks_below_its_floor(self) -> None:
+        kept, shrunk = cap_proximity_partners(
+            [[f"p{n}" for n in range(5)]],
+            graph_keys={f"g{n}" for n in range(10)},
+            quota=5,
+            floor=3,
+            ceiling=8,
+        )
+        assert kept == [["p0", "p1", "p2"]]
+        assert shrunk is True
+
+    def test_a_quota_already_at_its_floor_is_not_shrunk_by_the_ceiling(self) -> None:
+        # proximity_limit 2 below limit 60 makes the floor min(2, 60) = 2: under ceiling
+        # pressure the quota stays at 2 rather than dropping toward 0.
+        kept, shrunk = cap_proximity_partners(
+            [["p1", "p2", "p3"]],
+            graph_keys={f"g{n}" for n in range(9)},
+            quota=2,
+            floor=2,
+            ceiling=10,
+        )
+        assert (kept, shrunk) == ([["p1", "p2"]], False)
+
+    def test_two_explored_partners_of_each_other_are_one_edge(self) -> None:
+        a, b = uuid4(), uuid4()
+        assert proximity_edge_key(a, b) == proximity_edge_key(b, a)
+        assert proximity_edge_key(a, b) == tuple(sorted((a, b)))
+
+
+class _Result:
+    def __init__(self, rows: list[dict[str, object]]) -> None:
+        self._rows = rows
+
+    def __aiter__(self) -> AsyncIterator[dict[str, object]]:
+        async def gen() -> AsyncIterator[dict[str, object]]:
+            for row in self._rows:
+                yield row
+
+        return gen()
+
+
+class _Session:
+    """Answers the neighbour fetch and the mesh read; every row is synthetic."""
+
+    def __init__(self, seed: str) -> None:
+        self._seed = seed
+
+    async def __aenter__(self) -> _Session:
+        return self
+
+    async def __aexit__(self, *_: object) -> None:
+        return None
+
+    async def run(self, query: str, **_: object) -> _Result:
+        def neighbour(rtype: str, key: str) -> dict[str, object]:
+            return {
+                "rtype": rtype,
+                "rlayer": None,
+                "n_elem": key,
+                "n_entity_id": uuid4(),
+                "n_name": key,
+                "n_globalsize": None,
+                "n_label": "person",
+            }
+
+        def mesh(rtype: str, key: str) -> dict[str, object]:
+            return {
+                "a_elem": self._seed,
+                "b_elem": key,
+                "rtype": rtype,
+                "rlayer": None,
+                "a_src": True,
+            }
+
+        if "a_elem" in query:
+            return _Result(
+                [
+                    mesh("CO_OCCURS_TRANSCRIPT", "n-tags"),
+                    mesh("CO_OCCURS_TAGS", "n-tags"),
+                ]
+            )
+        return _Result(
+            [
+                neighbour("CO_OCCURS_TRANSCRIPT", "n-transcript"),
+                neighbour("CO_OCCURS_TAGS", "n-tags"),
+            ]
+        )
+
+
+class _Client:
+    def __init__(self, seed: str) -> None:
+        self._seed = seed
+
+    def session(self) -> _Session:
+        return _Session(self._seed)
+
+
+async def test_explore_never_draws_the_same_video_transcript_edge() -> None:
+    """FR-002: the old transcript edge is dropped from BOTH the neighbour fetch (so it adds no
+    node) and the mesh among kept nodes (so it adds no edge between nodes kept for another
+    reason). Mutation check: remove either ``EXPLORE_EXCLUDED_EDGE_TYPES`` test and this fails.
+    """
+    seed = uuid4()
+    repo = Neo4jGraphRepository(_Client("n-seed"))  # type: ignore[arg-type]
+    sub = await repo.neighborhood(
+        [seed],
+        layers=frozenset({EdgeLayer.CO_OCCURRENCE}),
+        seed_nodes={seed: ("n-seed", GraphNode(entity_id=seed, name="s", label="x"))},
+    )
+    assert {n.node_key for n in sub.nodes} == {"n-seed", "n-tags"}
+    assert [e.edge_type for e in sub.edges] == ["CO_OCCURS_TAGS"]

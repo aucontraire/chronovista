@@ -16,7 +16,9 @@ export interface FakeDef {
 
 interface FakeEl {
   id: () => string;
-  classes: string;
+  classNames: string;
+  data: (patch: Record<string, unknown>) => void;
+  classes: (next: string) => void;
   position: () => { x: number; y: number };
   addClass: (c: string) => void;
   removeClass: (c: string) => void;
@@ -34,7 +36,7 @@ export interface FakeCy {
   setPosition: (id: string, pos: { x: number; y: number }) => void;
   /** Sets what `cy.pan()` / `cy.zoom()` report (the user's current view). */
   setViewport: (v: { pan: { x: number; y: number }; zoom: number }) => void;
-  /** Fires registered handlers for an event on an element, e.g. `emit("dbltap", "node-id")`. */
+  /** Fires registered handlers for an event on an element, e.g. `emit("tap", "node-id")`. */
   emit: (event: string, id?: string) => void;
   /** Ids of elements currently carrying a class (e.g. "filtered"). */
   withClass: (cls: string) => string[];
@@ -81,7 +83,7 @@ class Coll {
   not(sel: string) {
     const cls = sel.replace(".", "");
     return new Coll(
-      this.items.filter((e) => !e.classes.split(" ").includes(cls)),
+      this.items.filter((e) => !e.classNames.split(" ").includes(cls)),
       this.store,
     );
   }
@@ -99,8 +101,14 @@ class Coll {
 const factory = vi.fn(() => {
   const store = new Map<string, { def: FakeDef; el: FakeEl }>();
   const positions = new Map<string, { x: number; y: number }>();
-  type Handler = (evt: { target: { data: (k: string) => unknown; renderedPosition: () => { x: number; y: number } } }) => void;
-  const handlers = new Map<string, Handler[]>();
+  type Handler = (evt: {
+    target: {
+      isNode: () => boolean;
+      data: (k: string) => unknown;
+      renderedPosition: () => { x: number; y: number };
+    };
+  }) => void;
+  const handlers = new Map<string, { selector: string | undefined; fn: Handler }[]>();
   const view = { pan: { x: 0, y: 0 }, zoom: 1 };
   const all = (group?: string) =>
     new Coll(
@@ -120,35 +128,46 @@ const factory = vi.fn(() => {
         const id = String(def.data["id"]);
         const el: FakeEl = {
           id: () => id,
-          classes: def.classes ?? "",
+          classNames: def.classes ?? "",
+          data: (patch) => void Object.assign(def.data, patch),
+          classes: (next) => void (el.classNames = next),
           position: () => positions.get(id) ?? { x: 0, y: 0 },
           addClass: (c) => {
-            if (!el.hasClass(c)) el.classes = `${el.classes} ${c}`.trim();
+            if (!el.hasClass(c)) el.classNames = `${el.classNames} ${c}`.trim();
           },
           removeClass: (c) => {
-            el.classes = el.classes.split(" ").filter((x) => x !== c).join(" ");
+            el.classNames = el.classNames.split(" ").filter((x) => x !== c).join(" ");
           },
-          hasClass: (c) => el.classes.split(" ").includes(c),
+          hasClass: (c) => el.classNames.split(" ").includes(c),
         };
         store.set(id, { def, el });
         cy.added.push(def);
       }
     },
+    getElementById: (id: string) => store.get(id)?.el,
     elements: () => all(),
     edges: () => all("edges"),
     nodes: () => all("nodes"),
     // cy.on(events, selector, fn) or cy.on(events, fn); "a b" registers both events.
     on(events: string, a: unknown, b?: unknown) {
       const fn = (typeof a === "function" ? a : b) as Handler;
-      for (const event of events.split(" ")) handlers.set(event, [...(handlers.get(event) ?? []), fn]);
+      const selector = typeof a === "string" ? a : undefined;
+      for (const event of events.split(" ")) {
+        handlers.set(event, [...(handlers.get(event) ?? []), { selector, fn }]);
+      }
     },
     setPosition: (id, pos) => void positions.set(id, pos),
     setViewport: (v) => void Object.assign(view, v),
     emit(event, id) {
       const def = id ? store.get(id)?.def : undefined;
-      for (const fn of handlers.get(event) ?? []) {
+      const isEdge = def?.group === "edges";
+      for (const { selector, fn } of handlers.get(event) ?? []) {
+        // A "node"/"edge" selector only matches an element of that kind; an emit with no element
+        // (layout events) reaches every handler, as before.
+        if (def && (selector === "edge" ? !isEdge : selector === "node" ? isEdge : false)) continue;
         fn({
           target: {
+            isNode: () => def?.group === "nodes",
             data: (k: string) => def?.data[k],
             renderedPosition: () => (id ? positions.get(id) : undefined) ?? { x: 0, y: 0 },
           },

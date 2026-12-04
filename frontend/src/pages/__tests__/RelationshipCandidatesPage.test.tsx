@@ -247,7 +247,7 @@ describe("RelationshipCandidatesPage", () => {
     expect(hookMock).toHaveBeenLastCalledWith(expect.objectContaining({ verdict: [] }));
     expect(screen.getAllByRole("listitem")).toHaveLength(3);
     fireEvent.click(screen.getByRole("button", { name: "Next" }));
-    fireEvent.click(screen.getByRole("checkbox", { name: /co_cast/ }));
+    fireEvent.click(screen.getByRole("checkbox", { name: /co-cast/ }));
     fireEvent.click(screen.getByRole("checkbox", { name: /covers/ }));
     expect(hookMock).toHaveBeenLastCalledWith(
       expect.objectContaining({ verdict: ["co_cast", "covers"], offset: 0 })
@@ -265,11 +265,11 @@ describe("RelationshipCandidatesPage", () => {
     const btn = screen.getByRole("button", { name: "What do these terms mean?" });
     expect(btn).toHaveAttribute("aria-expanded", "false");
     expect(screen.queryByText(/Legend & glossary/)).toBeNull();
-    expect(screen.queryByText("co_cast", { selector: "span" })).toBeNull();
+    expect(screen.queryByText("co-cast", { selector: "span" })).toBeNull();
     fireEvent.click(btn);
     expect(btn).toHaveAttribute("aria-expanded", "true");
     const panel = screen.getByRole("region", { name: "Relationship candidate key" });
-    for (const v of ["associated_with", "co_cast", "covers", "coincidence", "artifact", "unreviewed"]) {
+    for (const v of ["associated with", "co-cast", "covers", "coincidence", "artifact", "unreviewed"]) {
       expect(within(panel).getByText(v)).toBeInTheDocument();
     }
     expect(within(panel).getByText(/castmates/i)).toBeInTheDocument();

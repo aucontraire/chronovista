@@ -7,10 +7,13 @@ from uuid import UUID, uuid4
 
 import pytest
 
+from chronovista.models.connection_evidence import ProximityEdgeDetail
 from chronovista.models.graph_connection import (
     ConnectionChain,
     ConnectionKind,
+    EdgeLayer,
     GraphConnection,
+    GraphEdge,
     GraphNode,
     PathStep,
     ReviewedVerdict,
@@ -251,3 +254,36 @@ class TestGraphConnection:
             searched_max_hops=4,
         )
         assert gc.has_connection is True
+
+
+class TestProximityEdge:
+    """Feature 123: proximity details ride exactly on a proximity edge."""
+
+    def test_a_proximity_edge_carries_its_details(self) -> None:
+        edge = GraphEdge(
+            source_key="entity:a",
+            target_key="entity:b",
+            edge_type="PROXIMITY",
+            layer=EdgeLayer.PROXIMITY,
+            proximity=ProximityEdgeDetail(video_count=2, closest_gap_seconds=4.0),
+        )
+        assert edge.proximity is not None and edge.proximity.video_count == 2
+
+    def test_a_proximity_edge_without_details_is_rejected(self) -> None:
+        with pytest.raises(ValueError, match="proximity details"):
+            GraphEdge(
+                source_key="a",
+                target_key="b",
+                edge_type="PROXIMITY",
+                layer=EdgeLayer.PROXIMITY,
+            )
+
+    def test_details_on_another_layer_are_rejected(self) -> None:
+        with pytest.raises(ValueError, match="proximity details"):
+            GraphEdge(
+                source_key="a",
+                target_key="b",
+                edge_type="MEMBER_OF",
+                layer=EdgeLayer.VERIFIED,
+                proximity=ProximityEdgeDetail(video_count=1, closest_gap_seconds=0.0),
+            )

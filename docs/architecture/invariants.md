@@ -355,6 +355,8 @@ The evidence panel and the proximity computation use the same mentions.
   `122.0+false_start,filler,repeat` by itself, in 8½ minutes.
 - **Check:** none on data; that guard.
 - **Receipt:** Feature 117.
+- **Readers since Feature 123:** the graph layer's per-entity read and its "no transcript evidence" check both read
+  mentions through `pair_qualifying_mentions`, so the call sites stay at three; the guard names every reader.
 
 ### P3: Proximity is keyed per segment pair
 
@@ -364,6 +366,36 @@ proximity. A change to that key makes M2 matter for proximity too.
 - **Status:** Enforced by the schema.
 - **Check:** none on data; the unique constraint.
 - **Receipt:** the first #426 write-up assumed duplicates inflated proximity. They do not.
+
+### P4: The graph edge and the evidence panel agree about a pair
+
+For any pair and window, the graph's transcript proximity edge and the evidence panel report the same qualifying
+videos, the same video count and closest gap, and the same pending state. The graph reads every partner of an entity
+at once and the panel reads one pair's passages, so they are two reads by necessity; this keeps them one behaviour.
+
+- **Home:** the keep rule `_qualifying_anchors` in `repositories/entity_pair_proximity_repository.py`: a stored
+  record counts while both of its anchor segments still hold a qualifying mention. The panel executes it
+  (`pair_comentions`); the graph's `entity_partner_videos` joins it. "Updating" is decided by `_scope_health` for
+  both (`pair_scope_health`, `entity_scope_health`). The graph's read scans the entity's records once and hands
+  the scopes they touch to `entity_scope_health`, and a test checks that equals reading the scopes again.
+- **Holds while P1 holds.** In a current scope the keep rule keeps every record, because every write that changes
+  mentions, exclusions or visible names marks its scopes stale first (P1). So the graph counts current scopes from
+  stored records and applies the keep rule only to records in scopes that are pending, failing or never computed
+  (owner decision, Feature 123: re-checking every record took 5.3 s for the busiest entity). A write that skipped
+  P1 would make proximity itself wrong, and the graph and panel could then differ for that scope.
+- **Status:** Enforced: `TestGraphAgreesWithPanel` and `TestEntityHealthMatchesPairHealth` in
+  `tests/integration/services/test_graph_proximity_layer.py`, on fixtures in exactly the states where the two reads
+  could differ (an anchor mention removed, an exclusion added, a pending scope, two languages with different gaps,
+  a dropped record that widens a gap, the explored entity's own mention removed, a gap on the window boundary,
+  records whose transcript was never computed), built from both sides of the stored pair order, at every window;
+  the companion list's agreement with the panel in `tests/integration/api/test_proximity_partners_api.py`. Mutation-verified. The keep rule's readers are pinned by
+  `test_every_passage_panel_reader_goes_through_the_qualifying_helper`.
+- **Check:** none on data. In the converged state the two reads agree by construction (measured 2026-12-02:
+  0 of 2,008,433 records lacked their anchor mention, 0 scopes pending), so a data check over current scopes would
+  always pass having tested nothing, and the audit has no "nothing examined" outcome to say so.
+- **Receipt:** Feature 123 (milestone acceptance example 9). The per-entity read Feature 117 shipped counted stored
+  records without the keep rule, so while a scope was pending the graph and the panel could disagree.
+- **Explained in:** [The graph layer](transcript-proximity.md#the-graph-layer-transcript-partners-in-explore).
 
 ## Changing production data
 

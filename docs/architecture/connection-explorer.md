@@ -230,7 +230,7 @@ instead of a `GraphConnection`.
 Three design points carry over from the engine's honesty rules and a prior measurement:
 
 - **Trust layers are server-assigned, consumed verbatim.** Every edge is classified once, on the
-  server, into `verified` / `category` / `co_occurrence` (the `EdgeLayer` taxonomy — the single home
+  server, into `verified` / `category` / `co_occurrence` / `proximity` (the `EdgeLayer` taxonomy — the single home
   for the mapping, guarded by a contract test). The browser styles by that layer and never
   re-derives it from the edge type (FR-024), so the picture cannot disagree with the engine. The
   classifier folds the graph's two "stated" edge kinds — Wikidata facts and human-reviewed
@@ -240,7 +240,8 @@ Three design points carry over from the engine's honesty rules and a prior measu
   growing by expansion to a ceiling (default 250). When a cap binds, co-occurrence edges are dropped
   **before** verified ones (FR-004). This encodes the finding that co-occurrence means "discussed
   together", not "related": it is shown (opt-in), distinctly, but it is the first thing sacrificed
-  for legibility and never crowds out a fact.
+  for legibility and never crowds out a fact. The transcript proximity layer (below) is not part
+  of this ranking: it has its own quota.
 - **Read-only, and only what's loaded.** Explore infers nothing. It renders relationships already in
   the graph; the "extract new relationships from transcripts" idea a prior spike refuted is
   deliberately absent.
@@ -268,6 +269,29 @@ Two refinements keep Explore legible without weakening the one-model rule:
   re-render, freezing the nodes mid-spread into a line. (Expanded nodes, which live in component
   state, are not yet persisted.)
 
+### The transcript proximity layer (Feature 123)
+
+Explore's fourth layer, `proximity`, is the one layer not read from Neo4j. It draws an edge from each
+explored entity to the entities mentioned close together with it in transcripts, read live from
+Postgres and merged into the subgraph on the server. It replaces the `CO_OCCURS_TRANSCRIPT` edge in
+Explore: that edge measured something different (any mention in two or more shared videos, as of the
+last export), so the `co_occurrence` layer now carries titles, descriptions, tags and manual links
+only. Connect keeps the old edge, labelled "mentioned in the same videos".
+
+Three design points matter here:
+
+- **The edge is never classified by Neo4j.** `edge_layer_for` never returns `proximity`; only the
+  server's merge creates `PROXIMITY` edges, each with its `proximity` detail (video count, closest gap,
+  review verdict, updating). The browser still styles by layer.
+- **Its own quota.** Transcript partners and the graph's layers have separate limits, so a busy entity
+  never loses the layer being explored, and the layer never removes imported context.
+- **One behaviour with the evidence panel.** The edge's count and pending state equal the panel's for
+  the same pair and window (invariant
+  [P4](invariants.md#p4-the-graph-edge-and-the-evidence-panel-agree-about-a-pair)).
+
+The full design, including why the old edge was replaced and the measured costs, is in
+[The graph layer](transcript-proximity.md#the-graph-layer-transcript-partners-in-explore).
+
 ## Where the graph runs: dev vs production
 
 The two surfaces read two different Neo4j instances, and conflating them is the easy mistake:
@@ -285,8 +309,8 @@ The two surfaces read two different Neo4j instances, and conflating them is the 
 
 ## The read-only API
 
-Features 113 and 115 expose four read-only endpoints under `/api/v1/graph/*`, all behind auth, all
-through the read-only repository. They are documented as reference in the
+Features 113, 115 and 123 expose the read-only endpoints below under `/api/v1/graph/*`, all behind
+auth, all through read-only reads. They are documented as reference in the
 [API overview](../api/index.md#connection-graph-feature-113) and
 [error responses](../api/error-responses.md#connection-graph-errors); the design points are:
 
@@ -305,7 +329,13 @@ through the read-only repository. They are documented as reference in the
   one or two seeds behind the **same servability gate** as `/graph/connect` (503 / 404 / 422). Each
   edge carries its server-assigned trust **layer** — the single home for that classification, which
   the browser consumes verbatim rather than re-deriving, so the picture can't disagree with the
-  engine.
+  engine. With `edge_types=proximity` (Feature 123) it also reads transcript partners from Postgres;
+  a seed that is live in the library but absent from the graph is then served its partners rather
+  than a 404.
+- `GET /graph/proximity/partners` (Feature 123) pages through one entity's transcript partners in the
+  graph's order, for a list beside the graph. It reads only Postgres, so it does not need the graph at
+  all: every partner is keyed `entity:<uuid>`, and the browser places it on the graph it has drawn by
+  entity id. `GET /graph/proximity/pair` reads one pair the same way.
 
 The frontend keys on the HTTP status (503 / 404 / 422), not on a graph-specific `type` URI, so the
 honest states map onto the shared RFC-7807 problem vocabulary (Feature 013) without inventing new

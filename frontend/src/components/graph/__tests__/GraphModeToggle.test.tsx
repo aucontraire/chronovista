@@ -22,9 +22,14 @@ vi.mock("../../../hooks/useConnection", () => ({
   }),
   useGraphPresence: () => ({ present: new Set<string>(), isLoading: false }),
 }));
-vi.mock("../../../hooks/useNeighborhood", () => ({
+vi.mock("../../../hooks/useNeighborhood", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../../hooks/useNeighborhood")>()),
   useNeighborhood: (...args: unknown[]) => neighborhoodMock(...args),
   useExpansions: () => ({ results: [], pending: 0, failed: 0 }),
+}));
+vi.mock("../../../hooks/useProximityPartners", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../../hooks/useProximityPartners")>()),
+  useProximityPairs: (pairs: unknown[]) => pairs.map(() => undefined),
 }));
 vi.mock("../../../hooks/usePairPassages", () => ({
   EVIDENCE_PAGE_SIZE: 12,

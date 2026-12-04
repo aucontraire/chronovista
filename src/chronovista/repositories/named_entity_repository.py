@@ -150,6 +150,43 @@ class NamedEntityRepository(
         )
         return set(result.scalars().all())
 
+    async def live_summaries(
+        self, session: AsyncSession, ids: Sequence[uuid.UUID]
+    ) -> dict[uuid.UUID, tuple[str, str]]:
+        """``id -> (canonical_name, entity_type)`` for the live entities among ``ids``.
+
+        Live means active and not merged. Used by the graph proximity layer (Feature 123) to
+        draw partners from library data, including partners the exported graph lacks, and to
+        drop merged or deprecated ones: no proximity read filters entity status.
+
+        Parameters
+        ----------
+        session : AsyncSession
+            Database session.
+        ids : Sequence[uuid.UUID]
+            Candidate entity ids.
+
+        Returns
+        -------
+        dict[uuid.UUID, tuple[str, str]]
+            One entry per live id; absent for an unknown, merged or deprecated one.
+        """
+        id_list = list(ids)
+        if not id_list:
+            return {}
+        result = await session.execute(
+            select(
+                NamedEntityDB.id,
+                NamedEntityDB.canonical_name,
+                NamedEntityDB.entity_type,
+            ).where(
+                NamedEntityDB.id.in_(id_list),
+                NamedEntityDB.status == "active",
+                NamedEntityDB.merged_into_id.is_(None),
+            )
+        )
+        return {row[0]: (row[1], row[2]) for row in result.all()}
+
     async def find_active_by_normalized_and_type(
         self, session: AsyncSession, normalized_name: str, entity_type: str
     ) -> NamedEntityDB | None:

@@ -345,10 +345,16 @@ class OnboardingService:
 
     @staticmethod
     async def _count_enriched_videos(session: AsyncSession) -> int:
-        """Count videos that have been enriched via the YouTube API.
+        """Count *available* videos that have been enriched via the YouTube API.
 
         Enriched videos have a non-NULL ``view_count`` — a field that is
         never populated by Takeout import, only by API enrichment.
+
+        Only available videos are counted, so this is a subset of
+        ``_count_available_videos`` and the two are equal exactly when no
+        available video is left to enrich. A video enriched before it went
+        unavailable keeps its ``view_count``; counting it here let such
+        videos offset un-enriched available ones and hid the Enrich step.
 
         Parameters
         ----------
@@ -358,10 +364,13 @@ class OnboardingService:
         Returns
         -------
         int
-            Number of enriched video rows.
+            Number of enriched, available video rows.
         """
         result = await session.execute(
-            select(func.count()).select_from(Video).where(Video.view_count.is_not(None))
+            select(func.count())
+            .select_from(Video)
+            .where(Video.view_count.is_not(None))
+            .where(Video.availability_status == "available")
         )
         return result.scalar_one()
 
@@ -779,9 +788,9 @@ class OnboardingService:
             ):
                 return PipelineStepStatus.AVAILABLE
             # Special case: enrich_metadata can be re-run when there are
-            # un-enriched *available* videos.  Unavailable/deleted videos
-            # can never be enriched, so we compare enriched count against
-            # available videos only.
+            # un-enriched *available* videos.  Both counts cover available
+            # videos only (unavailable ones can never be enriched), so the
+            # enriched count falls short exactly when one is left.
             if (
                 step_def.operation_type == OperationType.ENRICH_METADATA
                 and counts.enriched_videos < counts.available_videos

@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **Enrich Metadata is offered again whenever an available video still needs enriching.** The
+  onboarding page compared enriched videos against available ones, but its enriched count also
+  included videos that were enriched before they went unavailable. Each of those offset one new
+  video still waiting, so after a new export the step could show as done with videos left
+  un-enriched. The enriched count now covers available videos only, so the step's number can
+  be lower than before.
+
 ## [0.137.0] - 2026-12-02
 
 The Explore view can now show which entities are discussed close together in your transcripts,

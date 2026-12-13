@@ -170,4 +170,72 @@ describe('HighlightedText', () => {
       expect(marks[1]).toHaveTextContent('learning');
     });
   });
+
+  describe('Overlapping Terms', () => {
+    it.each([
+      ['short term first', ['Alex', 'Alex Doe']],
+      ['long term first', ['Alex Doe', 'Alex']],
+    ])('highlights the longer term whole (%s)', (_label, queryTerms) => {
+      const { container } = render(
+        <HighlightedText text="Alex Doe said hello" queryTerms={queryTerms} />
+      );
+
+      const marks = container.querySelectorAll('mark');
+      expect(marks).toHaveLength(1);
+      expect(marks[0]).toHaveTextContent(/^Alex Doe$/);
+      expect(container.textContent).toBe('Alex Doe said hello');
+    });
+
+    it('still highlights the shorter term where the longer one does not match', () => {
+      const { container } = render(
+        <HighlightedText text="Alex Doe met Alex" queryTerms={['Alex', 'Alex Doe']} />
+      );
+
+      const marks = container.querySelectorAll('mark');
+      expect(marks).toHaveLength(2);
+      expect(marks[0]).toHaveTextContent(/^Alex Doe$/);
+      expect(marks[1]).toHaveTextContent(/^Alex$/);
+    });
+
+    it('orders by raw length, not escaped length', () => {
+      const { container } = render(
+        <HighlightedText text="a.b and abc" queryTerms={['a.b', 'a.b and']} />
+      );
+
+      const marks = container.querySelectorAll('mark');
+      expect(marks).toHaveLength(1);
+      expect(marks[0]).toHaveTextContent(/^a\.b and$/);
+    });
+  });
+
+  describe('Empty and Duplicate Terms', () => {
+    it('ignores an empty term', () => {
+      const { container } = render(
+        <HighlightedText text="Alex Doe" queryTerms={['', 'Doe']} />
+      );
+
+      const marks = container.querySelectorAll('mark');
+      expect(marks).toHaveLength(1);
+      expect(marks[0]).toHaveTextContent(/^Doe$/);
+      expect(container.textContent).toBe('Alex Doe');
+    });
+
+    it('returns plain text when every term is empty', () => {
+      const { container } = render(<HighlightedText text="Alex Doe" queryTerms={['', '']} />);
+
+      expect(container.querySelector('mark')).not.toBeInTheDocument();
+      expect(container.textContent).toBe('Alex Doe');
+    });
+
+    it('treats case-variant and repeated terms as one', () => {
+      const { container } = render(
+        <HighlightedText text="Alex Doe and ALEX" queryTerms={['alex', 'Alex', 'ALEX Doe', 'Alex']} />
+      );
+
+      const marks = container.querySelectorAll('mark');
+      expect(marks).toHaveLength(2);
+      expect(marks[0]).toHaveTextContent(/^Alex Doe$/);
+      expect(marks[1]).toHaveTextContent(/^ALEX$/);
+    });
+  });
 });

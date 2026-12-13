@@ -44,11 +44,25 @@ export function HighlightedText({ text, queryTerms }: HighlightedTextProps) {
   const escapeRegex = (str: string): string =>
     str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
+  // Regex alternation takes the first alternative that matches, not the longest,
+  // so longer terms must come first or a short alias cuts a longer name in half.
+  // Sorted by raw length (the length of what is matched), not escaped length.
+  const seen = new Set<string>();
+  const terms = queryTerms
+    .filter((term) => {
+      const key = term.toLowerCase();
+      if (!term || seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    })
+    .sort((a, b) => b.length - a.length);
+
+  if (!terms.length) {
+    return <>{text}</>;
+  }
+
   // Build case-insensitive pattern from all query terms
-  const pattern = new RegExp(
-    `(${queryTerms.map(escapeRegex).join('|')})`,
-    'gi'
-  );
+  const pattern = new RegExp(`(${terms.map(escapeRegex).join('|')})`, 'gi');
 
   // Split text by matches (preserves matched terms in array)
   const parts = text.split(pattern);
@@ -56,7 +70,7 @@ export function HighlightedText({ text, queryTerms }: HighlightedTextProps) {
   return (
     <>
       {parts.map((part, i) =>
-        queryTerms.some((term) => term.toLowerCase() === part.toLowerCase()) ? (
+        terms.some((term) => term.toLowerCase() === part.toLowerCase()) ? (
           <mark
             key={i}
             className="bg-yellow-200 text-yellow-900 font-semibold px-0.5 rounded-sm"

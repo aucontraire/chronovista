@@ -15,6 +15,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   video still waiting, so after a new export the step could show as done with videos left
   un-enriched. The enriched count now covers available videos only, so the step's number can
   be lower than before.
+- **Search highlighting marks the whole word when one search word starts another** (#425). With a
+  query such as `learn learning`, the highlight could stop at "learn" and leave "ing" plain,
+  depending on the order of the words. The longest matching word now wins.
 
 ## [0.137.0] - 2026-12-02
 

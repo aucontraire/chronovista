@@ -4,7 +4,7 @@ Every table in the PostgreSQL schema, generated from the SQLAlchemy models
 at build time — the same metadata Alembic autogenerates migrations from, so
 this page cannot drift from the shipped database.
 
-**41 tables.** For the reasoning behind the design, see
+**42 tables.** For the reasoning behind the design, see
 [Data Model](../architecture/data-model.md).
 
 ## Core Content
@@ -897,6 +897,34 @@ Provenance row for one relationship-candidate generation run.
 **Indexes:**
 
 - UNIQUE INDEX `uq_relationship_generation_runs_active` on `channel`
+
+### `pair_verdicts`
+
+A review verdict on a pair that is not a relationship candidate (Feature 124).
+
+| Column | Type | Null | Default | Notes |
+|--------|------|------|---------|-------|
+| `id` | UUID | no |  | **PK** |
+| `entity_a_id` | UUID | no |  | FK → `named_entities.id` |
+| `entity_b_id` | UUID | no |  | FK → `named_entities.id` |
+| `review_status` | VARCHAR(30) | no |  |  |
+| `review_taxonomy_version` | VARCHAR(30) | yes |  |  |
+| `reviewed_by` | VARCHAR(255) | yes |  |  |
+| `reviewed_at` | TIMESTAMP WITH TIME ZONE | yes |  |  |
+| `provenance` | JSONB | no | `'{}'::jsonb` |  |
+| `created_at` | TIMESTAMP WITH TIME ZONE | no | `now()` |  |
+| `updated_at` | TIMESTAMP WITH TIME ZONE | no | `now()` |  |
+
+**Constraints:**
+
+- UNIQUE on `entity_a_id`, `entity_b_id` (`uq_pair_verdict_pair`)
+- CHECK `chk_pair_verdict_canonical_order`: `entity_a_id < entity_b_id`
+- CHECK `chk_pair_verdict_no_self_pair`: `entity_a_id <> entity_b_id`
+
+**Indexes:**
+
+- INDEX `idx_pair_verdicts_entity_a` on `entity_a_id`
+- INDEX `idx_pair_verdicts_entity_b` on `entity_b_id`
 
 ### `channel_principals`
 

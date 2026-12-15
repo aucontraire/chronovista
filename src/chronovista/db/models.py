@@ -1659,6 +1659,66 @@ class RelationshipCandidate(Base):
     )
 
 
+class PairVerdict(Base):
+    """A review verdict on a pair that is not a relationship candidate (Feature 124).
+
+    The second home of verdicts: a pair the owner judged that never met the candidate
+    rule (``chk_relationship_shared_min``), so it has no candidate row to carry one. The
+    verdict columns mirror ``RelationshipCandidate``'s, and ``review_status`` has no CHECK
+    for the same reason. Read only through
+    ``RelationshipCandidateRepository._verdicts()``, where a candidate's verdict for the
+    same pair takes precedence.
+    """
+
+    __tablename__ = "pair_verdicts"
+
+    id: Mapped[UUID] = mapped_column(
+        PGUUID(as_uuid=True), primary_key=True, default=uuid7
+    )
+    entity_a_id: Mapped[UUID] = mapped_column(
+        PGUUID(as_uuid=True),
+        ForeignKey("named_entities.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    entity_b_id: Mapped[UUID] = mapped_column(
+        PGUUID(as_uuid=True),
+        ForeignKey("named_entities.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    review_status: Mapped[str] = mapped_column(String(30), nullable=False)
+    review_taxonomy_version: Mapped[str | None] = mapped_column(
+        String(30), nullable=True
+    )
+    reviewed_by: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    reviewed_at: Mapped[datetime.datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    provenance: Mapped[dict[str, Any]] = mapped_column(
+        JSONB, nullable=False, default=dict, server_default=sql_text("'{}'::jsonb")
+    )
+    created_at: Mapped[datetime.datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    updated_at: Mapped[datetime.datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+        onupdate=func.now(),
+    )
+
+    __table_args__ = (
+        UniqueConstraint("entity_a_id", "entity_b_id", name="uq_pair_verdict_pair"),
+        CheckConstraint(
+            "entity_a_id <> entity_b_id", name="chk_pair_verdict_no_self_pair"
+        ),
+        CheckConstraint(
+            "entity_a_id < entity_b_id", name="chk_pair_verdict_canonical_order"
+        ),
+        Index("idx_pair_verdicts_entity_a", "entity_a_id"),
+        Index("idx_pair_verdicts_entity_b", "entity_b_id"),
+    )
+
+
 class RelationshipCandidateSignal(Base):
     """Per-signal evidence for a candidate pair (Option-C child, Feature 116).
 

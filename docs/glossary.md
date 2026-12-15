@@ -248,6 +248,12 @@ Project-specific terminology used throughout chronovista documentation and code.
 **Queue head**
 :   The highest-ranked slice of the candidate queue, the only part any consumer reads. Head membership is **global**: the top-ranked rows of the whole qualifying population (everything meeting the support floor). Narrowing filters such as support or eligibility select *within* that fixed head and never promote a lower-ranked row into it — otherwise a filter documented as narrowing rows would be deciding head membership. Support thins with rank and goes flat below a measured boundary, so reviewing past that boundary buys nothing. The cutoff is applied after ordering in the single shared read path — not as a default page size, which any caller could ask past — and the rows below it are **retained in storage**, because every recalibration of the cutoff so far has been a measurement of the tail.
 
+**Verdict (review verdict)**
+:   The owner's judgement of a pair: *associated with*, *co-cast*, *covers*, *coincidence* or *artifact*. A versioned category rather than a yes/no, because a pair can be real without being a fact worth asserting (see **structural novelty**). The library is the one record of verdicts; the graph's reviewed layer is derived from it at each reload, and artifact has no graph edge.
+
+**Pair verdict**
+:   A verdict on a pair that is not a relationship candidate, kept in its own record because the candidate queue only holds pairs that pass its thresholds. Every reader looks up a pair's verdict in both places by one rule, and a candidate's verdict takes precedence.
+
 **Generator version**
 :   The version of the generation logic that produced a derived row, stored on the row. A lift value or a novelty verdict is uninterpretable without it: both the metric and the filter evolve, so two rows from different generators are not comparable. Bumping it before a regeneration is what makes the pre-change and post-change populations distinguishable afterwards.
 

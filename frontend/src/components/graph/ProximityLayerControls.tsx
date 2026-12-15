@@ -220,8 +220,8 @@ export function ProximityLayerControls({ settings, maxVideoCount, onChange }: Pr
           Hide transcript edges of pairs I&apos;ve reviewed
         </ToggleRow>
         <p id={`${id}-reviewed-help`} className="ml-6 text-xs text-slate-600">
-          Reviews exist only for pairs sharing five or more videos. Edges in other layers, such as a
-          reviewed coincidence in the co-occurrence layer, stay.
+          Hides the transcript edge of any pair you&apos;ve given a verdict. Edges in other layers,
+          such as a reviewed coincidence in the co-occurrence layer, stay.
         </p>
       </fieldset>
 

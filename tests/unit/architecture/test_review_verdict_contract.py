@@ -9,18 +9,38 @@ guard (FR-015a).
 
 Mutation-verify (before merge): add a verdict to ``VerdictCategory``, put one verdict in both
 groups, or delete the contract sentence from the module docstring → this guard goes red.
+
+Feature 124 (#446) adds the graph treatment. The reviewed layer is derived from the library
+through ``GRAPH_EDGE_FOR_VERDICT``, and Connect still reads it by hard-coded edge types, so the
+mapping, the layer classification and Connect's query must agree. Mutations, each verified red
+then reverted:
+
+1. drop a verdict from ``GRAPH_EDGE_FOR_VERDICT``;
+2. map a known-relation verdict to an edge ``edge_layer_for`` does not call verified (e.g.
+   ``"CO_OCCURS_TAGS"``);
+3. map coincidence to ``"ASSOCIATED_WITH"``;
+4. add or remove a type in ``get_reviewed_verdict``'s ``IN [...]`` list, or in
+   ``_REVIEWED_RELATION``;
+5. delete the mapping lines or the precedence sentence from the module docstring.
 """
 
 from __future__ import annotations
 
+import ast
+import inspect
+import textwrap
 from typing import get_args
 
 from chronovista.models import relationship_candidate
+from chronovista.models.graph_connection import EdgeLayer, edge_layer_for
 from chronovista.models.relationship_candidate import (
     BADGED_VERDICTS,
+    GRAPH_EDGE_FOR_VERDICT,
     KNOWN_RELATION_VERDICTS,
     VerdictCategory,
 )
+from chronovista.repositories import neo4j_graph_repository
+from chronovista.repositories.neo4j_graph_repository import Neo4jGraphRepository
 
 
 def test_the_verdict_set_is_the_one_the_filter_was_decided_for() -> None:
@@ -42,3 +62,53 @@ def test_every_verdict_is_hidden_or_badged_and_never_both() -> None:
 def test_the_partition_is_stated_where_the_verdicts_are_defined() -> None:
     doc = relationship_candidate.__doc__ or ""
     assert "KNOWN_RELATION_VERDICTS" in doc and "BADGED_VERDICTS" in doc
+
+
+def test_every_verdict_has_a_graph_treatment() -> None:
+    assert set(GRAPH_EDGE_FOR_VERDICT) == set(
+        get_args(VerdictCategory)
+    ), "Every verdict needs an entry in GRAPH_EDGE_FOR_VERDICT (None means no edge)."
+
+
+def test_a_known_relation_is_a_verified_edge() -> None:
+    for verdict in KNOWN_RELATION_VERDICTS:
+        edge = GRAPH_EDGE_FOR_VERDICT[verdict]
+        assert edge is not None, f"{verdict} must have an edge"
+        assert edge_layer_for(edge, "reviewed") is EdgeLayer.VERIFIED, verdict
+
+
+def test_a_coincidence_is_a_co_occurrence_edge() -> None:
+    edge = GRAPH_EDGE_FOR_VERDICT["coincidence"]
+    assert edge is not None
+    assert edge_layer_for(edge, "reviewed") is EdgeLayer.CO_OCCURRENCE
+
+
+def _reviewed_verdict_query_types() -> set[str]:
+    """The edge types in ``get_reviewed_verdict``'s ``type(r) IN [...]`` Cypher list."""
+    source = inspect.getsource(Neo4jGraphRepository.get_reviewed_verdict)
+    cypher = "".join(
+        node.value
+        for node in ast.walk(ast.parse(textwrap.dedent(source)))
+        if isinstance(node, ast.Constant) and isinstance(node.value, str)
+    )
+    start = cypher.index("type(r) IN [") + len("type(r) IN [")
+    listed = cypher[start : cypher.index("]", start)]
+    return {item.strip().strip("'\"") for item in listed.split(",")}
+
+
+def test_connect_reads_exactly_the_known_relation_edges() -> None:
+    known = {GRAPH_EDGE_FOR_VERDICT[v] for v in KNOWN_RELATION_VERDICTS}
+    assert _reviewed_verdict_query_types() == known
+    assert set(neo4j_graph_repository._REVIEWED_RELATION) == known
+    assert all(
+        GRAPH_EDGE_FOR_VERDICT[relation] == edge
+        for edge, relation in neo4j_graph_repository._REVIEWED_RELATION.items()
+    )
+
+
+def test_the_mapping_and_precedence_are_stated_where_the_verdicts_are_defined() -> None:
+    doc = relationship_candidate.__doc__ or ""
+    assert "GRAPH_EDGE_FOR_VERDICT" in doc
+    for verdict, edge in GRAPH_EDGE_FOR_VERDICT.items():
+        assert f"{verdict} -> {edge or 'no edge'}" in doc, verdict
+    assert "candidate's verdict takes precedence" in doc

@@ -65,6 +65,40 @@ The ranking applies no further support floor by design.
 ## What it is for
 
 The queue is a measurement instrument: look at the top of the ranked list and judge
-whether these are real relationships worth capturing. The MVP asserts nothing and
+whether these are real relationships worth capturing. The page asserts nothing and
 writes no verdicts — it exists to inform whether a full confirm/reject workflow is
 worth building.
+
+## Import review verdicts (one-time)
+
+Verdicts from a review done outside the app are brought into the library with one
+command. It is a one-time import: after it, the library is the only record of your
+verdicts, and the graph's reviewed layer is rebuilt from it at each graph reload.
+
+```bash
+# Preview: read the file and the library, report what would be written, write nothing
+chronovista candidates relationships import-verdicts --file verdicts.jsonl --dry-run
+
+# Import
+chronovista candidates relationships import-verdicts --file verdicts.jsonl
+```
+
+The file is JSON Lines, one verdict per line, keyed by the two entity ids; names in it
+are ignored. A pair that is a candidate gets its verdict on the candidate row; any other
+pair is kept in a separate pair-verdict record, and every reader looks in both. The
+command prints its target database first, then per-record counts of verdicts written,
+unchanged and skipped (a pair whose entity no longer exists is skipped).
+
+- The whole file is validated before anything is written, and the write is one
+  transaction, so a failure leaves nothing changed.
+- The dry run's report equals the real run's.
+- Running it again changes nothing.
+
+| Exit code | Meaning |
+|---|---|
+| 0 | Success, including nothing to do |
+| 1 | The file is unreadable or malformed, a pair is out of order or listed twice, or the database refused a write |
+| 2 | A candidate already holds a different verdict from another source; nothing is written |
+
+Afterwards, `chronovista audit-invariants --check V1` confirms each pair's verdict has
+one home.

@@ -114,3 +114,145 @@ def test_default_channel_does_not_call_transcript(
 def test_invalid_channel_rejected() -> None:
     result = runner.invoke(mod.relationship_app, ["generate", "--channel", "bogus"])
     assert result.exit_code != 0
+
+
+# --- import-verdicts (Feature 124) ---------------------------------------------------------
+
+from pathlib import Path  # noqa: E402
+
+from chronovista.services.verdict_import_service import (  # noqa: E402
+    HomeCounts,
+    ImportReport,
+    VerdictImportError,
+)
+
+_SECRET_ID = "00000000-0000-4000-8000-00000000abcd"
+
+
+def _report(**over: Any) -> ImportReport:
+    base: dict[str, Any] = {
+        "target": "db-host:5432/db-name",
+        "in_file": 980,
+        "candidates": HomeCounts(written=0, unchanged=933, skipped=0),
+        "pair_verdicts": HomeCounts(written=47, unchanged=0, skipped=0),
+        "written_by_verdict": {
+            "associated_with": 34,
+            "co_cast": 9,
+            "coincidence": 2,
+            "artifact": 2,
+        },
+    }
+    base.update(over)
+    return ImportReport(**base)
+
+
+@pytest.fixture
+def _import(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
+    calls: dict[str, Any] = {"report": _report()}
+
+    async def _fake(path: Path, *, dry_run: bool) -> ImportReport:
+        calls["path"], calls["dry_run"] = path, dry_run
+        error = calls.get("error")
+        if error is not None:
+            raise error
+        report: ImportReport = calls["report"]
+        return report
+
+    monkeypatch.setattr(mod, "import_verdicts", _fake)
+    monkeypatch.setattr(mod, "target_database", lambda: "db-host:5432/db-name")
+    return calls
+
+
+def _run(*args: str) -> Any:
+    return runner.invoke(
+        mod.relationship_app, ["import-verdicts", "--file", "v.jsonl", *args]
+    )
+
+
+def test_import_prints_target_first_then_the_counts_table(
+    _import: dict[str, Any],
+) -> None:
+    result = _run("--dry-run")
+    assert result.exit_code == 0
+    assert _import["dry_run"] is True and _import["path"] == Path("v.jsonl")
+    lines = result.stdout.splitlines()
+    assert lines[0] == "Target database: db-host:5432/db-name"
+    assert "Verdicts in file: 980" in lines
+    assert any(
+        line.split() == ["candidates", "0", "933", "0"] for line in lines
+    ), result.stdout
+    assert any(line.split() == ["pair", "verdicts", "47", "0", "0"] for line in lines)
+    assert (
+        "  by verdict (written): artifact 2, associated_with 34, co_cast 9, "
+        "coincidence 2" in lines
+    )
+    assert "  skipped: entity missing 0" in lines
+    assert lines[-1] == (
+        '(dry run — nothing written; "written" is what a real run would write)'
+    )
+
+
+def test_the_target_line_never_shows_credentials(_import: dict[str, Any]) -> None:
+    result = _run()
+    assert "password" not in result.stdout and "@" not in result.stdout
+
+
+def test_a_real_run_exits_0_without_the_dry_run_note(_import: dict[str, Any]) -> None:
+    result = _run()
+    assert result.exit_code == 0
+    assert _import["dry_run"] is False
+    assert "dry run" not in result.stdout
+    assert result.stdout.splitlines()[-1] == "Written in one transaction."
+
+
+def test_a_real_run_with_nothing_to_do_says_so(_import: dict[str, Any]) -> None:
+    _import["report"] = _report(
+        candidates=HomeCounts(unchanged=933),
+        pair_verdicts=HomeCounts(unchanged=47),
+        written_by_verdict={},
+    )
+    result = _run()
+    assert result.exit_code == 0
+    assert result.stdout.splitlines()[-1] == (
+        "Nothing to write (every verdict is already imported)."
+    )
+
+
+def test_a_database_error_exits_1_without_parameters(_import: dict[str, Any]) -> None:
+    from sqlalchemy.exc import IntegrityError
+
+    _import["error"] = IntegrityError(
+        "INSERT INTO pair_verdicts ...", {"entity_a_id": _SECRET_ID}, Exception("fk")
+    )
+    result = _run()
+    assert result.exit_code == 1
+    assert "the database refused a write (IntegrityError)" in result.stdout
+    assert _SECRET_ID not in result.stdout and "INSERT" not in result.stdout
+
+
+def test_an_invalid_file_exits_1(_import: dict[str, Any]) -> None:
+    _import["error"] = VerdictImportError("line 3 has a malformed pair")
+    result = _run()
+    assert result.exit_code == 1
+    assert "Nothing imported: line 3 has a malformed pair" in result.stdout
+
+
+def test_a_conflict_exits_2_and_says_nothing_was_written(
+    _import: dict[str, Any],
+) -> None:
+    _import["report"] = _report(
+        conflicts=1,
+        candidates=HomeCounts(written=0, unchanged=932, skipped=1),
+    )
+    result = _run()
+    assert result.exit_code == 2
+    # an aborted run shows no planned counts, which would read as written
+    assert "by verdict" not in result.stdout and "933" not in result.stdout
+    assert "Nothing written: 1 conflicting verdict(s)." in result.stdout
+
+
+def test_output_carries_no_identifiers(_import: dict[str, Any]) -> None:
+    _import["error"] = VerdictImportError("1 pair(s) are listed more than once")
+    for result in (_run(), _run("--dry-run")):
+        assert _SECRET_ID not in result.stdout
+        assert "__" not in result.stdout

@@ -51,6 +51,7 @@ from tests.factories.proximity_seed import (
     seed_timed_comentions,
     seed_video,
 )
+from tests.factories.relationship_verdict_factory import create_pair_verdict_db
 
 pytestmark = pytest.mark.asyncio
 
@@ -812,6 +813,82 @@ class TestRelationshipFilter:
         )
         novel = await _partners(db_session, x, exclude_related=True)
         assert {via, shared} <= {p.entity_id for p in novel.items}
+
+
+class TestSecondHomeVerdict:
+    """Feature 124 (FR-003, FR-017): a verdict held only in ``pair_verdicts`` filters and
+    badges exactly like a candidate's, and changes nothing about the partner's evidence (P4).
+    """
+
+    async def _partner_of(self, session: AsyncSession, x: uuid.UUID) -> uuid.UUID:
+        partner = await seed_entity(session)
+        await seed_timed_comentions(
+            session,
+            entity_a=x,
+            entity_b=partner,
+            video_id=_video(),
+            moments=[(1.0, 2.0)],
+        )
+        return partner
+
+    @staticmethod
+    def _evidence(page: ProximityPartnerPage) -> dict[uuid.UUID, tuple[Any, ...]]:
+        return {
+            p.entity_id: (p.video_count, p.closest_gap_seconds, p.updating)
+            for p in page.items
+        }
+
+    async def test_both_filters_read_the_second_home(
+        self, db_session: AsyncSession
+    ) -> None:
+        x = await seed_entity(db_session)
+        related, coincidence, plain = [
+            await self._partner_of(db_session, x) for _ in range(3)
+        ]
+        before = await _partners(db_session, x)
+        without = self._evidence(before)
+
+        db_session.add_all(
+            [
+                create_pair_verdict_db(x, related, review_status="associated_with"),
+                create_pair_verdict_db(x, coincidence, review_status="coincidence"),
+            ]
+        )
+        await db_session.flush()
+
+        everyone = await _partners(db_session, x)
+        assert self._evidence(everyone) == without  # P4: the verdict moves no evidence
+        assert everyone.summary.at_window == before.summary.at_window
+        assert {p.entity_id: p.verdict for p in everyone.items} == {
+            related: "associated_with",
+            coincidence: "coincidence",
+            plain: None,
+        }
+
+        novel = await _partners(db_session, x, exclude_related=True)
+        assert {p.entity_id: p.verdict for p in novel.items} == {
+            coincidence: "coincidence",  # badged, not hidden
+            plain: None,
+        }
+
+        unreviewed = await _partners(db_session, x, hide_reviewed=True)
+        assert [p.entity_id for p in unreviewed.items] == [plain]
+
+        # The panel's read agrees, asked from either side of the pair.
+        for entity, partner, settings, matches in [
+            (x, related, {"exclude_related": True}, False),
+            (related, x, {"exclude_related": True}, False),
+            (x, coincidence, {"exclude_related": True}, True),
+            (coincidence, x, {"hide_reviewed": True}, False),
+            (x, plain, {"hide_reviewed": True}, True),
+        ]:
+            status = await proximity_service.pair_status(
+                db_session,
+                entity_id=entity,
+                partner_id=partner,
+                settings=ProximitySettings(**settings),  # type: ignore[arg-type]
+            )
+            assert status.matches is matches, (entity == x, settings)
 
 
 class TestPendingState:

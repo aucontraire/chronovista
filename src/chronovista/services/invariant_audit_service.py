@@ -32,6 +32,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from chronovista import __version__
 from chronovista.repositories.canonical_tag_repository import CanonicalTagRepository
 from chronovista.repositories.entity_mention_repository import EntityMentionRepository
+from chronovista.repositories.relationship_candidate_repository import (
+    RelationshipCandidateRepository,
+)
 from chronovista.repositories.transcript_segment_repository import (
     TranscriptSegmentRepository,
 )
@@ -394,6 +397,7 @@ _segments = TranscriptSegmentRepository()
 _tags = CanonicalTagRepository()
 _mentions = EntityMentionRepository()
 _transcripts = VideoTranscriptRepository()
+_candidates = RelationshipCandidateRepository()
 
 
 async def _t1_flag(session: AsyncSession) -> dict[str, set[str]]:
@@ -430,6 +434,12 @@ async def _c3(session: AsyncSession) -> dict[str, set[str]]:
 
 async def _m9(session: AsyncSession) -> dict[str, set[str]]:
     return {"M9-mention-shape": await _mentions.mention_shape_violations(session)}
+
+
+async def _v1(session: AsyncSession) -> dict[str, set[str]]:
+    return {
+        "V1-one-verdict-per-pair": await _candidates.verdict_record_violations(session)
+    }
 
 
 async def _m1_m2(session: AsyncSession) -> dict[str, set[str]]:
@@ -518,6 +528,12 @@ REGISTRY: tuple[InvariantCheck, ...] = validate_registry(
             "M2-one-row-per-occurrence",
             "No entity has two transcript mentions over one occurrence.",
             _m1_m2,
+        ),
+        _check(
+            "V1-one-verdict-per-pair",
+            "A pair's verdict has one home, and every stored verdict is in the verdict set.",
+            _v1,
+            "library_identifier",
         ),
     ]
 )

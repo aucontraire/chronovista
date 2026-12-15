@@ -11,18 +11,19 @@
 # Layers loaded:
 #   1. observed          (load_neo4j.py --wipe)  : :Entity nodes + CO_OCCURS_* (typed per channel)
 #   2. Wikidata semantic (load_semantic.py)      : :WikidataItem stubs + typed relations
-#   3. reviewed          (load_reviewed.py)       : :ASSOCIATED_WITH / :COVERS / :CO_CAST (from verdicts.jsonl)
+#   3. reviewed          (load_reviewed.py)       : :ASSOCIATED_WITH / :CO_CAST / :COVERS / :REVIEWED_COINCIDENCE
+#                                                   (from the library's verdicts; parity-checked after loading)
 #   4. categories        (load_categories.py)     : :Category nodes + :IN_CATEGORY (DBpedia, Features 083-086)
 #
 # Env (required by the loaders): NEO4J_URI, NEO4J_USER(/NAME), NEO4J_PWD(/PASSWORD), DB_NAME optional.
 # Optional: CHRONO_CHANNEL (transcript|titledesc, default transcript), and $1 = co-occurrence threshold.
 #
 # Usage:
-#   ./reload_all.sh            # full clean rebuild of all three layers
+#   ./reload_all.sh            # full clean rebuild of all four layers
 #   ./reload_all.sh 3          # same, co-occurrence threshold 3
 #
-# For a VERDICT-ONLY change (a re-sort / new review marks, no prod change) you do NOT need this —
-# just: python load_reviewed.py --wipe-reviewed
+# After a verdict change in the library you do NOT need this — just: python load_reviewed.py
+# (every run replaces the reviewed layer and checks it against the library).
 set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$HERE"
@@ -59,9 +60,9 @@ fi
 
 echo "===> [1/5] export_graph.sh (read-only from prod)";  ./export_graph.sh "${THRESHOLD_ARG:-2}"
 # Serving-state (Feature 113): DECLARE which layers this build will contain (declared, not
-# inferred from whether verdicts.jsonl exists). The reviewed layer is included unless the
-# deployment opts out with CHRONO_REVIEWED_EXPECTED=0 (a fresh deployment with no owner-only
-# verdicts file; load_reviewed.py then self-skips). `begin` runs AFTER the read-only export and
+# inferred from whether the library holds verdicts). The reviewed layer is included unless the
+# deployment opts out with CHRONO_REVIEWED_EXPECTED=0 (a deployment with no review verdicts;
+# load_reviewed.py then self-skips; when expected, an empty record fails the load). `begin` runs AFTER the read-only export and
 # BEFORE the wipe, so the previous complete graph stays servable until the wipe tears it down —
 # minimising the unavailability window. A failed load step below aborts (set -e) before `end`,
 # leaving :Meta at 'loading' = unservable (the fail-safe).
@@ -78,4 +79,4 @@ echo "===> [4/5] load_reviewed.py (reviewed layer — the step that gets forgott
 echo "===> [5/5] load_categories.py (category layer — loaded last so a semantic wipe can't clobber it)"; python load_categories.py $ALLOW_REMOTE_FLAG
 echo "===> serving-state: end build (close outer bracket -> graph becomes servable)"
 python serving_state_cli.py end $ALLOW_REMOTE_FLAG
-echo "===> Done. All four layers reloaded and in sync with prod + verdicts.jsonl."
+echo "===> Done. All four layers reloaded and in sync with prod (reviewed layer parity-checked)."

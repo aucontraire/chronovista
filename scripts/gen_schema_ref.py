@@ -87,6 +87,7 @@ GROUPS: list[tuple[str, str, list[str]]] = [
             "relationship_candidates",
             "relationship_candidate_signals",
             "relationship_candidate_generation_runs",
+            "pair_verdicts",
             "channel_principals",
             "channel_ownership_assertions",
         ],

@@ -116,6 +116,23 @@ class, so it is handled carefully:
   treated as no verdict;
 - the inferred chains are always still computed, so a mistaken coincidence stays recoverable.
 
+## Where the reviewed layer comes from
+
+Review verdicts have one record: the library (Feature 124, #446). A pair's verdict is on its
+relationship candidate or, for a pair that is not a candidate, in `pair_verdicts`, and one
+lookup (`RelationshipCandidateRepository._verdicts()`) reads both, the candidate's taking
+precedence. The proximity filters read it per pair; the graph loader (`load_reviewed.py`) reads
+it whole and derives the reviewed layer through one mapping, `GRAPH_EDGE_FOR_VERDICT`:
+*associated with*, *co-cast* and *covers* become `ASSOCIATED_WITH`, `CO_CAST` and `COVERS`, a
+coincidence becomes `REVIEWED_COINCIDENCE`, and an artifact verdict has no edge.
+
+Before this, the graph read the review file directly while the filters read the library, and the
+two copies disagreed. A derived copy can still drift, so the loader checks it: every run replaces
+the whole layer, then compares the graph's reviewed edges per type with the library's verdicts per
+kind. Any difference fails the reload and leaves the graph unservable under the serving-state
+contract below, so Connect and Explore never answer from a reviewed layer the library does not
+hold. Invariant V1 in the register states the rule and its guards.
+
 ## Where it sits
 
 The explorer is read-only and lazily connected: a `Neo4jGraphRepository` owns the Cypher, a

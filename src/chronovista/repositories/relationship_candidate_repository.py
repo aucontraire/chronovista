@@ -19,23 +19,32 @@ from datetime import UTC, datetime
 from typing import Any, Literal, cast, get_args
 
 from sqlalchemy import (
+    Float,
+    Integer,
+    Row,
+    Select,
     String,
+    Subquery,
     any_,
     bindparam,
     delete,
+    exists,
     func,
+    literal,
+    null,
     select,
     tuple_,
     union_all,
     update,
 )
-from sqlalchemy.dialects.postgresql import ARRAY
+from sqlalchemy.dialects.postgresql import ARRAY, JSONB
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from chronovista.db.models import EntityMention as EntityMentionDB
 from chronovista.db.models import NamedEntity
+from chronovista.db.models import PairVerdict as PairVerdictDB
 from chronovista.db.models import RelationshipCandidate as RelationshipCandidateDB
 from chronovista.db.models import (
     RelationshipCandidateGenerationRun as RelationshipCandidateGenerationRunDB,
@@ -44,12 +53,18 @@ from chronovista.db.models import (
     RelationshipCandidateSignal as RelationshipCandidateSignalDB,
 )
 from chronovista.models.relationship_candidate import (
+    VERDICT_PROVENANCE_KEYS,
+    VERDICT_TIMESTAMP_KEYS,
     CandidateSignal,
+    PairVerdictCreate,
+    PairVerdictRow,
     RankedCandidate,
     RelationshipCandidateCreate,
     RelationshipCandidateSignalCreate,
     RelationshipCandidateUpdate,
+    StoredVerdict,
     VerdictCategory,
+    VerdictValues,
 )
 from chronovista.repositories.base import BaseSQLAlchemyRepository
 
@@ -643,6 +658,52 @@ class RelationshipCandidateRepository(
         )
         return [(row[0], row[1] or {}, row[2] or {}) for row in result.all()]
 
+    def _verdicts(self) -> Subquery:
+        """The one rule for "the verdict for a pair", across both homes (Feature 124, FR-003).
+
+        A ``UNION ALL`` of candidate rows that carry a verdict and ``pair_verdicts`` rows whose
+        pair has no candidate verdict, so each pair yields at most one row and the candidate's
+        verdict takes precedence. Only values in the verdict set count, in either home: a
+        status outside it is no verdict and never hides a valid one. A disagreement between
+        the homes, and a status outside the set, are reported by audit V1, not resolved here.
+        Columns: the pair, ``review_status``, ``provenance``, ``reviewed_by``,
+        ``reviewed_at``, ``shared_video_count`` and ``lift`` (null in the second home) and
+        ``home``.
+        """
+        rc = RelationshipCandidateDB
+        pv = PairVerdictDB
+        verdict_set = get_args(VerdictCategory)
+        candidate_home = select(
+            rc.entity_a_id,
+            rc.entity_b_id,
+            rc.review_status,
+            rc.provenance,
+            rc.reviewed_by,
+            rc.reviewed_at,
+            rc.shared_video_count,
+            rc.lift,
+            literal("candidate", String).label("home"),
+        ).where(rc.review_status.in_(verdict_set))
+        pair_home = select(
+            pv.entity_a_id,
+            pv.entity_b_id,
+            pv.review_status,
+            pv.provenance,
+            pv.reviewed_by,
+            pv.reviewed_at,
+            null().cast(Integer).label("shared_video_count"),
+            null().cast(Float).label("lift"),
+            literal("pair", String).label("home"),
+        ).where(
+            pv.review_status.in_(verdict_set),
+            ~exists().where(
+                rc.entity_a_id == pv.entity_a_id,
+                rc.entity_b_id == pv.entity_b_id,
+                rc.review_status.in_(verdict_set),
+            ),
+        )
+        return union_all(candidate_home, pair_home).subquery("verdicts")
+
     async def review_status_for(
         self,
         session: AsyncSession,
@@ -651,30 +712,204 @@ class RelationshipCandidateRepository(
     ) -> dict[uuid.UUID, VerdictCategory]:
         """``partner -> verdict`` for the reviewed pairs of ``entity_id`` among ``partner_ids``.
 
-        The library's review status is the record of verdicts (Feature 123, FR-016). Pairs are
-        stored canonically (``entity_a_id < entity_b_id``), so each side is matched on its own
-        index. An unreviewed pair, or a status outside the verdict set, is absent.
+        Read through :meth:`_verdicts`, so a verdict in either home counts (Feature 124). Pairs
+        are stored canonically (``entity_a_id < entity_b_id``), so each side is matched on its
+        own. An unreviewed pair, or a status outside the verdict set, is absent.
         """
         partners = list(partner_ids)
         if not partners:
             return {}
-        rc = RelationshipCandidateDB
+        v = self._verdicts()
         rows = await session.execute(
             union_all(
-                select(rc.entity_b_id, rc.review_status).where(
-                    rc.entity_a_id == entity_id, rc.entity_b_id.in_(partners)
+                select(v.c.entity_b_id, v.c.review_status).where(
+                    v.c.entity_a_id == entity_id, v.c.entity_b_id.in_(partners)
                 ),
-                select(rc.entity_a_id, rc.review_status).where(
-                    rc.entity_b_id == entity_id, rc.entity_a_id.in_(partners)
+                select(v.c.entity_a_id, v.c.review_status).where(
+                    v.c.entity_b_id == entity_id, v.c.entity_a_id.in_(partners)
                 ),
             )
         )
-        verdicts = set(get_args(VerdictCategory))
         return {
-            partner: cast(VerdictCategory, status)
-            for partner, status in rows.all()
-            if status in verdicts
+            partner: cast(VerdictCategory, status) for partner, status in rows.all()
         }
+
+    async def all_verdicts(self, session: AsyncSession) -> list[PairVerdictRow]:
+        """Every pair's verdict from both homes, in pair order (the graph loader's read).
+
+        A status outside the verdict set is left out; audit V1 reports it.
+        """
+        v = self._verdicts()
+        rows = await session.execute(
+            select(v).order_by(v.c.entity_a_id, v.c.entity_b_id)
+        )
+        return [
+            PairVerdictRow.model_validate(dict(row)) for row in rows.mappings().all()
+        ]
+
+    async def verdict_counts(self, session: AsyncSession) -> dict[VerdictCategory, int]:
+        """How many pairs hold each verdict, across both homes (the reload's parity check).
+
+        Every verdict is a key, with 0 when none holds it. A status outside the set is not
+        counted; audit V1 reports it.
+        """
+        v = self._verdicts()
+        rows = await session.execute(
+            select(v.c.review_status, func.count()).group_by(v.c.review_status)
+        )
+        counts: dict[VerdictCategory, int] = dict.fromkeys(get_args(VerdictCategory), 0)
+        for status, n in rows.all():
+            counts[cast(VerdictCategory, status)] = n
+        return counts
+
+    async def verdict_record_violations(self, session: AsyncSession) -> set[str]:
+        """Audit V1: pairs whose verdict does not have exactly one valid home (Feature 124).
+
+        A key is ``<entity_a_id>__<entity_b_id>:<reason>``, one per reason a pair breaks:
+
+        - ``second-home-on-candidate``: a ``pair_verdicts`` row for a pair that has a candidate
+          row. The second home is only for pairs that are not candidates, so this covers two
+          homes that disagree, two that agree, and a verdict the candidate row does not show
+          (regeneration made the pair a candidate after its verdict was recorded).
+        - ``candidate-status-outside-set`` / ``pair-status-outside-set``: a stored status that
+          is not a ``VerdictCategory``; the lookup treats it as no verdict.
+        """
+        rc = RelationshipCandidateDB
+        pv = PairVerdictDB
+        verdict_set = get_args(VerdictCategory)
+        found: list[tuple[str, Select[tuple[uuid.UUID, uuid.UUID]]]] = [
+            (
+                "second-home-on-candidate",
+                select(pv.entity_a_id, pv.entity_b_id).join(
+                    rc,
+                    (rc.entity_a_id == pv.entity_a_id)
+                    & (rc.entity_b_id == pv.entity_b_id),
+                ),
+            ),
+            (
+                "candidate-status-outside-set",
+                select(rc.entity_a_id, rc.entity_b_id).where(
+                    rc.review_status.is_not(None),
+                    rc.review_status.not_in(verdict_set),
+                ),
+            ),
+            (
+                "pair-status-outside-set",
+                select(pv.entity_a_id, pv.entity_b_id).where(
+                    pv.review_status.not_in(verdict_set)
+                ),
+            ),
+        ]
+        keys: set[str] = set()
+        for reason, query in found:
+            for a, b in (await session.execute(query)).all():
+                keys.add(f"{a}__{b}:{reason}")
+        return keys
+
+    async def candidate_verdicts_for(
+        self, session: AsyncSession, pairs: Collection[tuple[uuid.UUID, uuid.UUID]]
+    ) -> dict[tuple[uuid.UUID, uuid.UUID], StoredVerdict]:
+        """The verdict columns of the candidate rows among canonical ``pairs`` (import planning).
+
+        Every candidate row is returned, reviewed or not; a pair with no row is absent.
+        """
+        if not pairs:
+            return {}
+        rc = RelationshipCandidateDB
+        rows = await session.execute(
+            select(
+                rc.entity_a_id,
+                rc.entity_b_id,
+                rc.review_status,
+                rc.review_taxonomy_version,
+                rc.reviewed_by,
+                rc.reviewed_at,
+                rc.provenance,
+            ).where(tuple_(rc.entity_a_id, rc.entity_b_id).in_(list(pairs)))
+        )
+        return {(r.entity_a_id, r.entity_b_id): _stored(r) for r in rows.all()}
+
+    async def pair_verdicts_for(
+        self, session: AsyncSession, pairs: Collection[tuple[uuid.UUID, uuid.UUID]]
+    ) -> dict[tuple[uuid.UUID, uuid.UUID], StoredVerdict]:
+        """The ``pair_verdicts`` rows among canonical ``pairs`` (import planning)."""
+        if not pairs:
+            return {}
+        pv = PairVerdictDB
+        rows = await session.execute(
+            select(
+                pv.entity_a_id,
+                pv.entity_b_id,
+                pv.review_status,
+                pv.review_taxonomy_version,
+                pv.reviewed_by,
+                pv.reviewed_at,
+                pv.provenance,
+            ).where(tuple_(pv.entity_a_id, pv.entity_b_id).in_(list(pairs)))
+        )
+        return {(r.entity_a_id, r.entity_b_id): _stored(r) for r in rows.all()}
+
+    async def set_candidate_verdict(
+        self,
+        session: AsyncSession,
+        *,
+        entity_a_id: uuid.UUID,
+        entity_b_id: uuid.UUID,
+        values: VerdictValues,
+        expected_status: str | None,
+    ) -> int:
+        """Write a verdict onto a candidate row still holding ``expected_status``.
+
+        A compare-and-set: it updates the row only if its ``review_status`` is still the one
+        the caller planned against, and returns the rows updated (0 or 1), so a row deleted or
+        re-judged in between is not overwritten. Sets only the verdict columns and
+        ``updated_at``; the provenance's verdict keys and timestamps are replaced and its
+        generation keys kept.
+        """
+        rc = RelationshipCandidateDB
+        dropped = sorted(VERDICT_PROVENANCE_KEYS | VERDICT_TIMESTAMP_KEYS)
+        result = await session.execute(
+            update(rc)
+            .where(
+                rc.entity_a_id == entity_a_id,
+                rc.entity_b_id == entity_b_id,
+                rc.review_status.is_not_distinct_from(expected_status),
+            )
+            .values(
+                review_status=values.review_status,
+                review_taxonomy_version=values.review_taxonomy_version,
+                reviewed_by=values.reviewed_by,
+                reviewed_at=values.reviewed_at,
+                provenance=rc.provenance.op("-")(
+                    bindparam("dropped", dropped, type_=ARRAY(String))
+                ).op("||")(bindparam("added", values.provenance, type_=JSONB)),
+                updated_at=func.now(),
+            )
+        )
+        return result.rowcount or 0
+
+    async def upsert_pair_verdict(
+        self, session: AsyncSession, *, verdict: PairVerdictCreate
+    ) -> None:
+        """Insert or replace a verdict in ``pair_verdicts``, keyed by the canonical pair.
+
+        ``updated_at`` is set explicitly, because ``ON CONFLICT DO UPDATE`` does not fire the
+        ORM's ``onupdate``.
+        """
+        insert_stmt = pg_insert(PairVerdictDB).values(**verdict.model_dump())
+        await session.execute(
+            insert_stmt.on_conflict_do_update(
+                index_elements=["entity_a_id", "entity_b_id"],
+                set_={
+                    "review_status": insert_stmt.excluded.review_status,
+                    "review_taxonomy_version": insert_stmt.excluded.review_taxonomy_version,
+                    "reviewed_by": insert_stmt.excluded.reviewed_by,
+                    "reviewed_at": insert_stmt.excluded.reviewed_at,
+                    "provenance": insert_stmt.excluded.provenance,
+                    "updated_at": func.now(),
+                },
+            )
+        )
 
     async def fetch_entity_summaries(
         self, session: AsyncSession, *, ids: list[uuid.UUID]
@@ -755,3 +990,13 @@ class RelationshipCandidateRepository(
             )
         )
         await session.flush()
+
+
+def _stored(row: Row[Any]) -> StoredVerdict:
+    return StoredVerdict(
+        review_status=row.review_status,
+        review_taxonomy_version=row.review_taxonomy_version,
+        reviewed_by=row.reviewed_by,
+        reviewed_at=row.reviewed_at,
+        provenance=row.provenance or {},
+    )

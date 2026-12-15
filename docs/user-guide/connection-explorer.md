@@ -359,7 +359,7 @@ The layer's controls appear while it is on:
 - **Hide transcript edges of pairs I've reviewed** — hides the transcript edge of every reviewed
   pair, whatever the verdict. It works with or without the filter above. Edges in other layers
   stay: a pair you reviewed as coincidence also appears in the co-occurrence layer as a dotted
-  edge labelled *"reviewed: coincidence"* (drawn from the copy of your reviews taken at the last
+  edge labelled *"reviewed: coincidence"* (drawn from your verdicts as they were at the last
   graph reload), and this toggle does not hide it.
 
 A sentence under the controls says what the graph is showing, for example *"Pairs mentioned within
@@ -372,11 +372,17 @@ alongside almost everyone and so come first. The filter removes what the library
 so the associations it lacks move up. Ties are broken by the closest gap, then by name, so the same
 data and settings always give the same order.
 
-**Reviewed pairs.** A pair you reviewed on the relationship-candidates page carries a badge in its
-label, for example *"3 videos · reviewed: coincidence"*, whatever the filter state. Pairs reviewed as
-*coincidence* or *artifact* stay visible under the filter, with that badge, because those verdicts
-were judged on titles and descriptions only, not on what the transcripts show. Reviews exist only for
-pairs sharing five or more videos, so a one-video pair is never badged or hidden as reviewed.
+**Reviewed pairs.** A pair you have a review verdict for carries a badge in its label, for example
+*"3 videos · reviewed: coincidence"*, whatever the filter state. Pairs reviewed as *coincidence* or
+*artifact* stay visible under the filter, with that badge, because those verdicts were judged on
+titles and descriptions only, not on what the transcripts show.
+
+Verdicts are not entered in the app. They were recorded in an earlier review outside it and imported
+into the library once (`chronovista candidates relationships import-verdicts`). The library is their
+one record: these filters, the badges, the graph's reviewed layer and Connect all read it, so a pair
+gets the same verdict on every screen. Most reviewed pairs are relationship candidates; a few are not,
+and their verdicts are kept alongside. The graph's reviewed layer is rebuilt from the library at each
+graph reload, so a verdict reaches the graph's own edges at the next reload.
 
 !!! note "The filter reads current library data"
     The filter checks the relationships imported into this library now, not the outside sources

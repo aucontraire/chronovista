@@ -513,3 +513,81 @@ class TestOrphanGuard:
         assert summary["written"] == 1  # the (a, b) pair
         assert summary["children"] == 1  # D1: the td child was written
         assert await repo.count_childless_parents(db_session) == 0
+
+
+class TestGenerationKeepsVerdictsInBothHomes:
+    """Feature 124: a generation run never changes a verdict, in either home.
+
+    The spec's assumption that the import is one-time rests on this. Includes the promotion
+    case: a pair whose verdict is in ``pair_verdicts`` becomes a candidate, unreviewed, and the
+    lookup still returns its verdict (audit V1 reports the pair; owner decision 2026-12-14).
+    """
+
+    async def test_verdicts_survive_a_run_that_touches_their_pairs(
+        self, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from chronovista.db.models import PairVerdict as PairVerdictDB
+        from tests.factories.relationship_verdict_factory import (
+            canonical_pair,
+            create_candidate_with_verdict_db,
+            create_pair_verdict_db,
+        )
+
+        repo = RelationshipCandidateRepository()
+        await _clear(db_session)
+        e = [await _entity(db_session, f"Keep {n}") for n in range(6)]
+        reviewed, promoted, quiet = (
+            canonical_pair(e[0], e[1]),
+            canonical_pair(e[2], e[3]),
+            canonical_pair(e[4], e[5]),
+        )
+        db_session.add(
+            create_candidate_with_verdict_db(*reviewed, review_status="covers")
+        )
+        db_session.add(
+            create_pair_verdict_db(*promoted, review_status="associated_with")
+        )
+        db_session.add(create_pair_verdict_db(*quiet, review_status="coincidence"))
+        await db_session.flush()
+        await _rollup(db_session, *reviewed, shared=7)
+        await _rollup(db_session, *promoted, shared=7)
+
+        async def homes() -> tuple[list[tuple[Any, ...]], list[tuple[Any, ...]]]:
+            cand = await db_session.execute(
+                select(
+                    RelationshipCandidateDB.entity_a_id,
+                    RelationshipCandidateDB.review_status,
+                    RelationshipCandidateDB.reviewed_at,
+                    RelationshipCandidateDB.provenance,
+                )
+                .where(RelationshipCandidateDB.review_status.is_not(None))
+                .order_by(RelationshipCandidateDB.entity_a_id)
+                .execution_options(populate_existing=True)
+            )
+            pair = await db_session.execute(
+                select(
+                    PairVerdictDB.entity_a_id,
+                    PairVerdictDB.review_status,
+                    PairVerdictDB.provenance,
+                    PairVerdictDB.updated_at,
+                )
+                .order_by(PairVerdictDB.entity_a_id)
+                .execution_options(populate_existing=True)
+            )
+            return [tuple(r) for r in cand], [tuple(r) for r in pair]
+
+        before = await homes()
+        _patch_session(monkeypatch, db_session)
+
+        summary = await svc.generate_transcript_candidates()
+
+        assert (
+            summary["written"] == 1
+        )  # the promoted pair became an (unreviewed) candidate
+        assert await homes() == before
+        assert await repo.review_status_for(db_session, promoted[0], [promoted[1]]) == {
+            promoted[1]: "associated_with"
+        }
+        assert await repo.review_status_for(db_session, reviewed[0], [reviewed[1]]) == {
+            reviewed[1]: "covers"
+        }

@@ -23,16 +23,31 @@ imported relationship" filter hides like an imported one, and ``BADGED_VERDICTS`
 judged on titles and descriptions only, which stay visible with a badge because
 that judgement does not settle what the transcripts show. A new verdict must be
 placed in one group; a contract guard fails until it is.
+
+Contract (Feature 124, #446): the library is the one record of verdicts, in two homes.
+A candidate row carries its pair's verdict; a pair that is not a candidate keeps its
+verdict in ``pair_verdicts``. When both homes hold a verdict for one pair, the
+candidate's verdict takes precedence (audit V1 reports the disagreement). Every reader
+goes through ``RelationshipCandidateRepository._verdicts()``.
+
+The graph's reviewed layer is derived from that record through ``GRAPH_EDGE_FOR_VERDICT``:
+associated_with -> ASSOCIATED_WITH, co_cast -> CO_CAST, covers -> COVERS,
+coincidence -> REVIEWED_COINCIDENCE, and artifact -> no edge. Edge type names are
+unchanged from the file-based loader. The verdicts file's codes translate by
+``verdict_from_code`` (the one-time import), and a verdict's confidence comes from its
+origin by ``confidence_for_origin``, which the import and the graph loader share.
 """
 
 from __future__ import annotations
 
 import uuid
+from collections.abc import Mapping
 from datetime import datetime
 from enum import Enum
+from types import MappingProxyType
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
 
 # The rtca-v1 verdict categories: a row carries one as its review_status once judged.
 VerdictCategory = Literal[
@@ -42,6 +57,40 @@ KNOWN_RELATION_VERDICTS: frozenset[VerdictCategory] = frozenset(
     {"associated_with", "co_cast", "covers"}
 )
 BADGED_VERDICTS: frozenset[VerdictCategory] = frozenset({"coincidence", "artifact"})
+
+# The verdict -> graph edge type of the derived reviewed layer; ``None`` means no edge.
+GRAPH_EDGE_FOR_VERDICT: Mapping[VerdictCategory, str | None] = MappingProxyType(
+    {
+        "associated_with": "ASSOCIATED_WITH",
+        "co_cast": "CO_CAST",
+        "covers": "COVERS",
+        "coincidence": "REVIEWED_COINCIDENCE",
+        "artifact": None,
+    }
+)
+
+_CODE_VERDICTS: Mapping[str, VerdictCategory] = MappingProxyType(
+    {"T": "covers", "C": "coincidence", "A": "artifact"}
+)
+
+
+def verdict_from_code(code: str, via: str | None) -> VerdictCategory:
+    """Translate a verdicts-file code into the verdict set (taxonomy ``rtca-v1``).
+
+    ``R`` is co_cast when ``via`` names a shared cast (``cast:<work>``) and associated_with
+    otherwise; ``T`` is covers, ``C`` coincidence, and ``A``, ``?`` or anything else artifact.
+    """
+    if code == "R":
+        return "co_cast" if (via or "").startswith("cast:") else "associated_with"
+    return _CODE_VERDICTS.get(code, "artifact")
+
+
+def confidence_for_origin(origin: str | None) -> Literal["high", "medium"]:
+    """A verdict's confidence: medium when machine-proposed and kept (``suggested-agreed``).
+
+    Every other origin, and none (a human-originated verdict), is high.
+    """
+    return "medium" if origin == "suggested-agreed" else "high"
 
 
 class RelationshipCandidateBase(BaseModel):
@@ -277,3 +326,99 @@ class RelationshipCandidateSignalRead(RelationshipCandidateSignalBase):
     model_config = ConfigDict(from_attributes=True)
 
     id: uuid.UUID
+
+
+class PairVerdictCreate(BaseModel):
+    """A verdict for the second home, ``pair_verdicts`` (Feature 124): a pair with no candidate."""
+
+    entity_a_id: uuid.UUID = Field(
+        ..., description="Canonically the smaller of the two entity ids"
+    )
+    entity_b_id: uuid.UUID = Field(
+        ..., description="Canonically the larger of the two entity ids"
+    )
+    review_status: VerdictCategory
+    review_taxonomy_version: str | None = Field(default=None, max_length=30)
+    reviewed_by: str | None = Field(default=None, max_length=255)
+    reviewed_at: AwareDatetime | None = None
+    provenance: dict[str, Any] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def _canonical_order(self) -> PairVerdictCreate:
+        """Enforce the undirected-pair invariant (mirrors the table's CHECK constraints)."""
+        if self.entity_a_id == self.entity_b_id:
+            raise ValueError("a pair verdict cannot pair an entity with itself")
+        if self.entity_a_id >= self.entity_b_id:
+            raise ValueError(
+                "entity_a_id must be < entity_b_id (canonical order); "
+                "order the pair before constructing the verdict"
+            )
+        return self
+
+
+class PairVerdictRow(BaseModel):
+    """One pair's verdict as the lookup rule reads it, from either home (Feature 124).
+
+    ``home`` says where it is stored. ``shared_video_count`` and ``lift`` are the candidate's
+    evidence and are ``None`` for a verdict in ``pair_verdicts``.
+    """
+
+    model_config = ConfigDict(frozen=True)
+
+    entity_a_id: uuid.UUID
+    entity_b_id: uuid.UUID
+    review_status: VerdictCategory
+    provenance: dict[str, Any]
+    reviewed_by: str | None
+    reviewed_at: datetime | None
+    shared_video_count: int | None
+    lift: float | None
+    home: Literal["candidate", "pair"]
+
+
+# Provenance keys a verdict owns, in either home. A candidate's provenance also carries its
+# generation keys (``N``, ``channel``, ...), which a verdict write keeps and never compares.
+VERDICT_PROVENANCE_KEYS: frozenset[str] = frozenset(
+    {
+        "verdict_source",
+        "verdict_code",
+        "source",
+        "confidence",
+        "origin",
+        "reason",
+        "resort",
+        "repaired",
+        "via",
+        "direction",
+    }
+)
+# When a verdict was written; replaced on every write and never compared.
+VERDICT_TIMESTAMP_KEYS: frozenset[str] = frozenset({"imported_at", "migrated_at"})
+
+
+class VerdictValues(BaseModel):
+    """The verdict columns one write sets, in either home (Feature 124)."""
+
+    model_config = ConfigDict(frozen=True)
+
+    review_status: VerdictCategory
+    review_taxonomy_version: str = Field(..., max_length=30)
+    reviewed_by: str | None = Field(default=None, max_length=255)
+    reviewed_at: AwareDatetime | None = None
+    provenance: dict[str, Any] = Field(default_factory=dict)
+
+
+class StoredVerdict(BaseModel):
+    """A pair's stored verdict columns in one home, as read for planning (Feature 124).
+
+    ``review_status`` is ``None`` for an unreviewed candidate, and may hold a value outside the
+    verdict set, which planning treats as a verdict to replace only if it came from the file.
+    """
+
+    model_config = ConfigDict(frozen=True)
+
+    review_status: str | None
+    review_taxonomy_version: str | None
+    reviewed_by: str | None
+    reviewed_at: datetime | None
+    provenance: dict[str, Any]

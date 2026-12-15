@@ -1,6 +1,6 @@
 # System invariants
 
-*Created 2026-11-25 · Last updated 2026-12-02*
+*Created 2026-11-25 · Last updated 2026-12-14*
 
 This page lists what must stay true in chronovista, whatever a feature changes. Each entry says what the rule is, why
 we know it matters, what enforces it, and how to check it on the data.
@@ -396,6 +396,46 @@ at once and the panel reads one pair's passages, so they are two reads by necess
 - **Receipt:** Feature 123 (milestone acceptance example 9). The per-entity read Feature 117 shipped counted stored
   records without the keep rule, so while a scope was pending the graph and the panel could disagree.
 - **Explained in:** [The graph layer](transcript-proximity.md#the-graph-layer-transcript-partners-in-explore).
+
+## Review verdicts
+
+### V1: One verdict per pair, and the graph shows exactly that verdict
+
+A pair of entities has at most one review verdict, in one home, and it is a value in the verdict set.
+The verdict lives on the pair's relationship candidate, or in `pair_verdicts` when the pair is not a
+candidate. Every reader gets it through one lookup, and the graph's reviewed layer is derived from that
+lookup: each verdict gives the edge `GRAPH_EDGE_FOR_VERDICT` names, artifact gives none.
+
+- **Home:** `RelationshipCandidateRepository._verdicts()`, read through `review_status_for` (the
+  proximity filters), `all_verdicts` and `verdict_counts` (the graph loader). The verdict-to-edge
+  mapping is `GRAPH_EDGE_FOR_VERDICT` in `models/relationship_candidate.py`.
+- **Status:** Enforced (Feature 124).
+  - `tests/unit/architecture/test_review_verdict_single_source_fitness.py` pins every reference to a
+    pair's verdict, and keeps the second home and the lookup inside the repository.
+  - `tests/unit/architecture/test_review_verdict_contract.py` fails when a verdict kind has no graph
+    treatment.
+  - `scripts/graph/load_reviewed.py` replaces the reviewed layer on every run, then compares the graph's
+    edges per type with the record's verdicts per kind. On any difference it exits non-zero and leaves
+    the graph unservable (Feature 113's serving state) until a reload passes.
+  - `tests/integration/repositories/test_verdict_lookup.py` and
+    `tests/integration/services/test_graph_proximity_layer.py` (`TestSecondHomeVerdict`) drive both homes
+    through every reader.
+- **Check:** `V1-one-verdict-per-pair`. It reports a `pair_verdicts` row whose pair has a candidate row,
+  and a stored status outside the verdict set in either home. Keys are `<entity>__<entity>:<reason>`.
+- **Expected after `candidates relationships generate`:** regeneration can make a pair with a
+  `pair_verdicts` row into a candidate. Its verdict is then kept and still found, but the candidates page
+  shows the pair unreviewed, and V1 reports it as `second-home-on-candidate` (owner decision, Feature 124:
+  report, don't move). A before-and-after audit around `generate` therefore fails on these keys.
+  Nothing moves the verdict automatically yet; resolve one by hand by setting the candidate's verdict
+  and deleting the `pair_verdicts` row in one transaction.
+- **Known gap:** entities cannot be merged today, but a future entity merge must re-point or report
+  verdicts in both homes, or a pair can end up with two.
+- **Rule version:** V1's is 1. A change to the verdict set changes what V1 reports, so bump it then.
+- **Receipt:** #446. Before Feature 124, verdicts came from one file through two scripts that translated
+  it differently. The graph held 47 verdicts that the record did not, because their pairs were not
+  candidates, and the record held artifact verdicts that the graph did not. The Feature 123 smoke test
+  showed it on screen: a pair reviewed as a coincidence kept its reviewed edge in the graph while
+  "Hide pairs I've reviewed" was on.
 
 ## Changing production data
 

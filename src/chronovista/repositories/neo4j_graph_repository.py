@@ -47,9 +47,10 @@ _CO_OCCURS_KIND: dict[str, ConnectionKind] = {
     "CO_OCCURS_MANUAL": ConnectionKind.CO_OCCURRENCE_MANUAL,
 }
 
-# Reviewed relationship edge type -> the ReviewedVerdict.relation value. The graph carries
-# only RELATIONSHIP verdicts; coincidence verdicts produce no edge (load_reviewed skips them),
-# so a direct reviewed edge is always a relationship verdict.
+# Reviewed relationship edge type -> the ReviewedVerdict.relation value. A coincidence verdict
+# is a separate REVIEWED_COINCIDENCE edge (read by get_coincidence_verdict) and artifact has no
+# edge, so an edge of one of these three types is always a relationship verdict. The mapping
+# from verdict to edge is GRAPH_EDGE_FOR_VERDICT (models/relationship_candidate.py).
 _REVIEWED_RELATION: dict[str, Literal["associated_with", "covers", "co_cast"]] = {
     "ASSOCIATED_WITH": "associated_with",
     "COVERS": "covers",

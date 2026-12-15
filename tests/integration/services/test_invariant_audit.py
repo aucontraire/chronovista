@@ -52,7 +52,13 @@ from tests.factories.mention_world import (
     place,
     seed_world,
 )
+from tests.factories.named_entity_orm_factory import create_named_entity_db
 from tests.factories.proximity_seed import seed_mention, seed_segment, seed_video
+from tests.factories.relationship_verdict_factory import (
+    canonical_pair,
+    create_candidate_with_verdict_db,
+    create_pair_verdict_db,
+)
 
 pytestmark = pytest.mark.asyncio
 
@@ -877,3 +883,104 @@ class TestLanguageCodeCheck:
         after = await _keys(db_session, "T2-case-duplicate-codes")
 
         assert after - before == {f"{duplicated}/en-us"}
+
+
+class TestVerdictCheck:
+    """V1: a pair's verdict has one home, and every stored verdict is in the set (#446)."""
+
+    async def _pairs(
+        self, session: AsyncSession, n: int
+    ) -> list[tuple[uuid.UUID, uuid.UUID]]:
+        rows = [create_named_entity_db() for _ in range(2 * n)]
+        session.add_all(rows)
+        await session.flush()
+        return [canonical_pair(rows[i].id, rows[i + 1].id) for i in range(0, 2 * n, 2)]
+
+    async def test_v1_reports_a_second_home_on_a_candidate_and_out_of_set_values(
+        self, db_session: AsyncSession
+    ) -> None:
+        """Mutation: drop the join arm, or narrow it to differing verdicts; the agreeing
+        and the unreviewed-candidate pairs are then missed and this test goes red.
+        """
+        before = await _keys(db_session, "V1-one-verdict-per-pair")
+        clean_c, clean_p, differ, agree, promoted, bad_c, bad_p, unreviewed = (
+            await self._pairs(db_session, 8)
+        )
+        db_session.add_all(
+            [
+                create_candidate_with_verdict_db(*clean_c, review_status="covers"),
+                create_pair_verdict_db(*clean_p, review_status="coincidence"),
+                create_candidate_with_verdict_db(*differ, review_status="covers"),
+                create_pair_verdict_db(*differ, review_status="artifact"),
+                create_candidate_with_verdict_db(*agree, review_status="co_cast"),
+                create_pair_verdict_db(*agree, review_status="co_cast"),
+                create_candidate_with_verdict_db(
+                    *promoted, review_status=None, review_taxonomy_version=None
+                ),
+                create_pair_verdict_db(*promoted, review_status="associated_with"),
+                create_candidate_with_verdict_db(*bad_c, review_status="not-a-verdict"),
+                create_pair_verdict_db(*bad_p, review_status="not-a-verdict"),
+                create_candidate_with_verdict_db(
+                    *unreviewed, review_status=None, review_taxonomy_version=None
+                ),
+            ]
+        )
+        await db_session.flush()
+
+        after = await _keys(db_session, "V1-one-verdict-per-pair")
+
+        def key(pair: tuple[uuid.UUID, uuid.UUID], reason: str) -> str:
+            return f"{pair[0]}__{pair[1]}:{reason}"
+
+        assert after - before == {
+            key(differ, "second-home-on-candidate"),
+            key(agree, "second-home-on-candidate"),
+            key(promoted, "second-home-on-candidate"),
+            key(bad_c, "candidate-status-outside-set"),
+            key(bad_p, "pair-status-outside-set"),
+        }
+
+    async def test_v1_keys_are_identifiers_and_the_check_is_selectable(
+        self, db_session: AsyncSession
+    ) -> None:
+        (pair,) = await self._pairs(db_session, 1)
+        db_session.add(create_pair_verdict_db(*pair, review_status="not-a-verdict"))
+        await db_session.flush()
+        [check] = select_checks(REGISTRY, ["V1"])
+        assert check.check_id == "V1-one-verdict-per-pair"
+        assert check.key_kind == "library_identifier"
+        keys = await _keys(db_session, "V1-one-verdict-per-pair")
+        mine = {k for k in keys if k.startswith(str(pair[0]))}
+        assert mine == {f"{pair[0]}__{pair[1]}:pair-status-outside-set"}
+        names = {
+            n
+            for (n,) in (
+                await db_session.execute(
+                    select(NamedEntityDB.canonical_name).where(
+                        NamedEntityDB.id.in_(pair)
+                    )
+                )
+            ).all()
+        }
+        assert not any(name in k for name in names for k in keys)
+
+    async def test_v1_gives_one_key_per_reason_a_pair_breaks(
+        self, db_session: AsyncSession
+    ) -> None:
+        """A pair out of set in both homes, and so also second-home-on-candidate."""
+        before = await _keys(db_session, "V1-one-verdict-per-pair")
+        (pair,) = await self._pairs(db_session, 1)
+        db_session.add_all(
+            [
+                create_candidate_with_verdict_db(*pair, review_status="Covers"),
+                create_pair_verdict_db(*pair, review_status=" covers"),
+            ]
+        )
+        await db_session.flush()
+        after = await _keys(db_session, "V1-one-verdict-per-pair")
+        prefix = f"{pair[0]}__{pair[1]}:"
+        assert after - before == {
+            prefix + "second-home-on-candidate",
+            prefix + "candidate-status-outside-set",
+            prefix + "pair-status-outside-set",
+        }

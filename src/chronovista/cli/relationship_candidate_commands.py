@@ -10,13 +10,21 @@ from __future__ import annotations
 
 import asyncio
 from enum import Enum
+from pathlib import Path
 
 import typer
 from rich.console import Console
+from sqlalchemy.exc import SQLAlchemyError
 
 from chronovista.services.relationship_candidate_service import (
     generate_relationship_candidates,
     generate_transcript_candidates,
+)
+from chronovista.services.verdict_import_service import (
+    ImportReport,
+    VerdictImportError,
+    import_verdicts,
+    target_database,
 )
 
 
@@ -102,3 +110,76 @@ def _print_transcript_summary(summary: dict[str, int], dry_run: bool) -> None:
     )
     console.print(f"  channel video universe (N):  {summary['channel_video_universe']}")
     console.print(f"  corpus size (entities):      {summary.get('corpus_size', 0)}")
+
+
+@relationship_app.command("import-verdicts")
+def import_verdicts_command(
+    file: Path = typer.Option(
+        ...,
+        "--file",
+        help="JSON Lines, one verdict per line; names in the file are ignored.",
+    ),
+    dry_run: bool = typer.Option(
+        False,
+        "--dry-run",
+        help="Plan and report without writing. The report equals the real run's.",
+    ),
+) -> None:
+    """Import the owner's review verdicts into the library (one-time).
+
+    A pair that is a candidate gets its verdict on the candidate row; any other pair is recorded in the pair-verdicts table. The whole file is validated first and written in one transaction, so a failure leaves nothing changed. Running it again changes nothing. The database is read even with --dry-run.
+
+    \b
+    Exit codes:
+      0  success (including nothing to do)
+      1  file unreadable or malformed, a pair out of order or listed twice,
+         or the database refused a write
+      2  a candidate already holds a different verdict from another source
+    Nothing is written in any failure case.
+    """
+    console.print(f"[bold]Target database:[/bold] {target_database()}")
+    try:
+        report = asyncio.run(import_verdicts(file, dry_run=dry_run))
+    except VerdictImportError as exc:
+        console.print(f"[red]Nothing imported:[/red] {exc}")
+        raise typer.Exit(code=1) from None
+    except SQLAlchemyError as exc:
+        # Never print the statement or its parameters: they hold library identifiers.
+        console.print(
+            "[red]Nothing imported:[/red] the database refused a write "
+            f"({type(exc).__name__}); the transaction was rolled back."
+        )
+        raise typer.Exit(code=1) from None
+    console.print(f"Verdicts in file: {report.in_file}")
+    if report.conflicts:
+        console.print(
+            f"[red]Nothing written: {report.conflicts} conflicting verdict(s). A "
+            "candidate already holds a different verdict from another source.[/red]"
+        )
+        raise typer.Exit(code=2)
+    _print_import_report(report)
+    if dry_run:
+        console.print(
+            '(dry run — nothing written; "written" is what a real run would write)'
+        )
+    elif report.candidates.written or report.pair_verdicts.written:
+        console.print("Written in one transaction.")
+    else:
+        console.print("Nothing to write (every verdict is already imported).")
+
+
+def _print_import_report(report: ImportReport) -> None:
+    console.print(f"{'':20} {'written':>8} {'unchanged':>10} {'skipped':>8}")
+    for label, counts in (
+        ("candidates", report.candidates),
+        ("pair verdicts", report.pair_verdicts),
+    ):
+        console.print(
+            f"  {label:18} {counts.written:>8} {counts.unchanged:>10} "
+            f"{counts.skipped:>8}"
+        )
+    by_verdict = ", ".join(
+        f"{verdict} {n}" for verdict, n in sorted(report.written_by_verdict.items())
+    )
+    console.print(f"  by verdict (written): {by_verdict or 'none'}")
+    console.print(f"  skipped: entity missing {report.entity_missing}")

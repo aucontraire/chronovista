@@ -219,7 +219,7 @@ describe("ProximityLayerControls", () => {
       "Hides the transcript edge to partners already linked to this entity by a relationship imported into this library, in either direction, or by your review as a real relationship. A partner that another layer draws stays on the graph. Checked against this library's data, not the outside sources.",
     );
     expect(reviewed).toHaveAccessibleDescription(
-      "Reviews exist only for pairs sharing five or more videos. Edges in other layers, such as a reviewed coincidence in the co-occurrence layer, stay.",
+      "Hides the transcript edge of any pair you've given a verdict. Edges in other layers, such as a reviewed coincidence in the co-occurrence layer, stay.",
     );
 
     await userEvent.click(related);

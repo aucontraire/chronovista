@@ -33,13 +33,30 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src"))
 
 from chronovista.config.settings import settings  # noqa: E402
 
-# The database the rest of this directory already points at by default. In a container the
-# deployment redirects this via CHRONO_GRAPH_PG_URL, which MUST point at the SAME Postgres as
-# export_graph.sh's CHRONO_PGHOST/PORT/USER/DB (the two target mechanisms have to agree —
-# Feature 113). The default keeps the local prod port for dev use.
-DEFAULT_URL = os.environ.get("CHRONO_GRAPH_PG_URL") or (
-    "postgresql+asyncpg://chronovista:chronovista@localhost:5435/chronovista"
-)
+
+def _default_url() -> str:
+    """The graph's Postgres: ``CHRONO_GRAPH_PG_URL``, else built from ``CHRONO_PG*``.
+
+    The fallback uses the same variables and defaults as ``export_graph.sh``, so the export and
+    every loader agree on one database without extra setup (Feature 113). Before Feature 124
+    the default ignored ``CHRONO_PG*``, which was harmless while only ``export_graph.sh`` (which
+    exports ``CHRONO_GRAPH_PG_URL`` for its own children) used it. ``load_reviewed.py`` runs as
+    its own step of ``reload_all.sh``, so inside the app container it reached for
+    ``localhost:5435`` instead of the ``postgres`` service. On a host with no variables set
+    this is still the local production port.
+    """
+    explicit = os.environ.get("CHRONO_GRAPH_PG_URL")
+    if explicit:
+        return explicit
+    env = os.environ.get
+    return (
+        f"postgresql+asyncpg://{env('CHRONO_PGUSER', 'chronovista')}:"
+        f"{env('CHRONO_PGPASSWORD', 'chronovista')}@{env('CHRONO_PGHOST', 'localhost')}:"
+        f"{env('CHRONO_PGPORT', '5435')}/{env('CHRONO_PGDB', 'chronovista')}"
+    )
+
+
+DEFAULT_URL = _default_url()
 
 _CREDENTIALS = re.compile(r"//[^/@]*@")
 

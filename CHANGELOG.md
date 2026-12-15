@@ -7,6 +7,47 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.138.0] - 2026-12-14
+
+Your review verdicts now have one record, the library, and every screen reads it. Before, the
+graph took its reviewed edges straight from the review file while the transcript filters read the
+library, and the two copies disagreed: 47 verdicts existed only in the graph, and a pair reviewed
+as a coincidence could keep its reviewed edge while "Hide pairs I've reviewed" was on
+([#446](https://github.com/aucontraire/chronovista/issues/446)).
+
+### Added
+
+- **`chronovista candidates relationships import-verdicts --file <file> [--dry-run]`**, a one-time
+  import of review verdicts into the library. A pair that is a relationship candidate gets its
+  verdict on the candidate; any other pair is kept in a new pair-verdict record. It validates the
+  whole file first and writes in one transaction; its dry run reports exactly what the real run
+  writes, and a second run changes nothing. It exits 1 on an invalid file and 2 when a candidate
+  already holds a different verdict from another source, writing nothing in either case. See
+  [Find novel relationships](https://aucontraire.github.io/chronovista/user-guide/relationship-candidates/).
+- **Audit check `V1-one-verdict-per-pair`** (`chronovista audit-invariants --check V1`). It
+  reports a pair whose verdict is stored in both places, and any stored verdict outside the
+  verdict set. A new register entry, V1, states the rule and how it is enforced.
+
+### Changed
+
+- **The graph's reviewed layer is derived from the library.** `scripts/graph/load_reviewed.py`
+  reads the verdicts through the same lookup as the transcript filters, replaces the whole layer
+  on every run, and then checks that the graph's reviewed edges match the library's verdicts per
+  type. A mismatch fails the reload and leaves the graph marked not servable until a reload passes.
+  Edge type names are unchanged. Edges now carry the candidate's current evidence (shared videos,
+  lift) rather than an October snapshot, and none for a pair that is not a candidate. The
+  `verdict` property holds the verdict's name instead of a one-letter code; nothing in the app reads
+  it. `--wipe-reviewed` is still accepted but no longer needed.
+- **The transcript filters see every verdict**, including those on pairs that are not candidates.
+
+### Fixed
+
+- **A pair gets the same review verdict on every screen**
+  ([#446](https://github.com/aucontraire/chronovista/issues/446)): Explore's transcript filters and
+  badges, its verified layer, and Connect now read one record.
+- **The "Hide transcript edges of pairs I've reviewed" help text** no longer says reviews exist only
+  for pairs sharing five or more videos; imported verdicts also cover pairs below that bar.
+
 ## [0.137.1] - 2026-12-12
 
 ### Fixed

@@ -493,12 +493,16 @@ class TestKeyKinds:
     def test_only_the_transcript_checks_have_library_identifier_keys(self) -> None:
         """A check whose keys are video IDs must say so, or ``--compare`` would print
         them by default. Adding a check means deciding its key kind here, in review.
+
+        V1's keys are entity-id pairs; Feature 124 chose the cautious class, so a pair's
+        identity is not printed without ``--show-keys``.
         """
         assert {c.check_id for c in REGISTRY if c.key_kind == "library_identifier"} == {
             "T1-correction-flag",
             "T1-correction-count",
             "T2-case-duplicate-codes",
             "T7-stored-full-text",
+            "V1-one-verdict-per-pair",
         }
 
 

@@ -120,12 +120,11 @@ def main() -> int:
             serving_state.enter(session)  # bracket this layer (Feature 113)
             if args.wipe_semantic:
                 print("Wiping semantic layer...")
-                # Delete every non-co-occurrence edge. Guards the WHOLE CO_OCCURS_* family (the
-                # edge-type split renamed CO_OCCURS_WITH → CO_OCCURS_TRANSCRIPT/_TITLEDESC/_MANUAL/
-                # _TAGS; a `<> 'CO_OCCURS_WITH'` test would now wipe the entire observed layer).
-                # Drift-proof (prefix, no rel-type list). DETACH DELETE of stubs clears the rest.
+                # Delete only the edges this loader stamps (load_edges sets layer='wikidata').
+                # An exclude list (every edge not CO_OCCURS_*) also deleted the reviewed and
+                # category layers, which a standalone wipe never rebuilt (#453).
                 session.run(
-                    "MATCH ()-[r]->() WHERE NOT type(r) STARTS WITH 'CO_OCCURS_' DELETE r"
+                    "MATCH ()-[r]->() WHERE r.layer = 'wikidata' DELETE r"
                 ).consume()
                 session.run("MATCH (w:WikidataItem) DETACH DELETE w").consume()
             # Constraint dedupes stubs + makes target MATCH fast; index speeds entity-target MATCH.
@@ -142,7 +141,7 @@ def main() -> int:
             n_edges = load_edges(session, edges, args.batch_size)
             counts = session.run(
                 "MATCH (w:WikidataItem) WITH count(w) AS stubs "
-                "MATCH ()-[r]->() WHERE NOT type(r) STARTS WITH 'CO_OCCURS_' "
+                "MATCH ()-[r]->() WHERE r.layer = 'wikidata' "
                 "RETURN stubs, count(r) AS semrels"
             ).single()
             serving_state.leave(session)  # close bracket only on success (Feature 113)

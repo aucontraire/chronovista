@@ -23,9 +23,8 @@ best-measured category signal in the graph.
 
 Idempotent (all MERGE). --wipe-categories clears the layer first for a clean rebuild.
 
-CAVEAT: load_semantic.py --wipe-semantic deletes EVERY non-CO_OCCURS edge (it includes :IN_CATEGORY),
-so re-run this loader after any semantic wipe. The full rebuild (reload_all.sh) runs this layer LAST
-for exactly that reason — same discipline as the reviewed layer.
+load_semantic.py --wipe-semantic deletes only edges with layer='wikidata', so it leaves this layer
+alone (#453; before, it deleted every non-CO_OCCURS edge, :IN_CATEGORY included).
 
 Env (same as the sibling loaders): NEO4J_URI, NEO4J_USER(/NAME), NEO4J_PWD(/PASSWORD), DB_NAME.
 Usage:

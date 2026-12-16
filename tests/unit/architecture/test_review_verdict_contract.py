@@ -29,6 +29,7 @@ from __future__ import annotations
 import ast
 import inspect
 import textwrap
+from pathlib import Path
 from typing import get_args
 
 from chronovista.models import relationship_candidate
@@ -41,6 +42,8 @@ from chronovista.models.relationship_candidate import (
 )
 from chronovista.repositories import neo4j_graph_repository
 from chronovista.repositories.neo4j_graph_repository import Neo4jGraphRepository
+
+_REPO = Path(__file__).resolve().parents[3]
 
 
 def test_the_verdict_set_is_the_one_the_filter_was_decided_for() -> None:
@@ -104,6 +107,18 @@ def test_connect_reads_exactly_the_known_relation_edges() -> None:
         GRAPH_EDGE_FOR_VERDICT[relation] == edge
         for edge, relation in neo4j_graph_repository._REVIEWED_RELATION.items()
     )
+
+
+def test_connect_reads_only_the_reviewed_layer() -> None:
+    """Edge types are shared, so only the layer says an edge is a verdict (#452).
+
+    Mutation: drop ``AND r.layer = 'reviewed'`` from ``get_reviewed_verdict``, or change the
+    loader's stamp; this goes red.
+    """
+    source = inspect.getsource(Neo4jGraphRepository.get_reviewed_verdict)
+    assert "r.layer = 'reviewed'" in source
+    loader = (_REPO / "scripts" / "graph" / "load_reviewed.py").read_text()
+    assert "e.layer='reviewed'" in loader
 
 
 def test_the_mapping_and_precedence_are_stated_where_the_verdicts_are_defined() -> None:

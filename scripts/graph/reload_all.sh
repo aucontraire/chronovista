@@ -76,7 +76,7 @@ python serving_state_cli.py begin --layers "$DECLARED_LAYERS" $ALLOW_REMOTE_FLAG
 echo "===> [2/5] load_neo4j.py --wipe (observed layer)";  python load_neo4j.py --wipe $ALLOW_REMOTE_FLAG
 echo "===> [3/5] load_semantic.py (Wikidata semantic layer)"; python load_semantic.py $ALLOW_REMOTE_FLAG
 echo "===> [4/5] load_reviewed.py (reviewed layer — the step that gets forgotten)"; python load_reviewed.py $ALLOW_REMOTE_FLAG
-echo "===> [5/5] load_categories.py (category layer — loaded last so a semantic wipe can't clobber it)"; python load_categories.py $ALLOW_REMOTE_FLAG
+echo "===> [5/5] load_categories.py (category layer)"; python load_categories.py $ALLOW_REMOTE_FLAG
 echo "===> serving-state: end build (close outer bracket -> graph becomes servable)"
 python serving_state_cli.py end $ALLOW_REMOTE_FLAG
 echo "===> Done. All four layers reloaded and in sync with prod (reviewed layer parity-checked)."

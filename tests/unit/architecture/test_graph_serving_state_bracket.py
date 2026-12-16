@@ -83,6 +83,19 @@ def test_wipe_protects_meta() -> None:
     ), "load_neo4j must enter the bracket BEFORE the wipe."
 
 
+def test_semantic_wipe_deletes_only_its_own_layer() -> None:
+    """The semantic wipe deletes the edges the semantic loader stamps, and nothing else (#453).
+
+    An exclude list (``NOT type(r) STARTS WITH 'CO_OCCURS_'``) also deleted the reviewed and
+    category layers, which a standalone ``--wipe-semantic`` never rebuilt. Mutation: restore the
+    exclude list, or change the stamp without the wipe; this goes red.
+    """
+    src = (_GRAPH_DIR / "load_semantic.py").read_text()
+    assert "SET e.layer = 'wikidata'" in src
+    assert "MATCH ()-[r]->() WHERE r.layer = 'wikidata' DELETE r" in src
+    assert "STARTS WITH" not in src
+
+
 def test_is_servable_predicate() -> None:
     """Executable test of the central servability rule (not just a source grep)."""
     declared = ["observed", "semantic", "categories"]

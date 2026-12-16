@@ -1,6 +1,6 @@
 # System invariants
 
-*Created 2026-11-25 · Last updated 2026-12-14*
+*Created 2026-11-25 · Last updated 2026-12-15*
 
 This page lists what must stay true in chronovista, whatever a feature changes. Each entry says what the rule is, why
 we know it matters, what enforces it, and how to check it on the data.
@@ -417,6 +417,10 @@ lookup: each verdict gives the edge `GRAPH_EDGE_FOR_VERDICT` names, artifact giv
   - `scripts/graph/load_reviewed.py` replaces the reviewed layer on every run, then compares the graph's
     edges per type with the record's verdicts per kind. On any difference it exits non-zero and leaves
     the graph unservable (Feature 113's serving state) until a reload passes.
+  - Edge types are shared between layers, so readers and wipers select the reviewed layer by
+    `layer='reviewed'`, never by type alone (#452, #453). Connect's relationship-verdict read
+    filters on it, and the semantic loader's wipe deletes only its own `layer='wikidata'` edges.
+    Both are pinned in `test_review_verdict_contract.py` and `test_graph_serving_state_bracket.py`.
   - `tests/integration/repositories/test_verdict_lookup.py` and
     `tests/integration/services/test_graph_proximity_layer.py` (`TestSecondHomeVerdict`) drive both homes
     through every reader.

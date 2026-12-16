@@ -804,7 +804,8 @@ class Neo4jGraphRepository:
     ) -> ReviewedVerdict | None:
         """The human-reviewed RELATIONSHIP verdict for a direct A↔B reviewed edge, or None.
 
-        Relationship verdicts are ``ASSOCIATED_WITH`` / ``COVERS`` / ``CO_CAST`` edges; ``None``
+        Relationship verdicts are ``ASSOCIATED_WITH`` / ``COVERS`` / ``CO_CAST`` edges with
+        ``layer='reviewed'``: the types are shared, so only the layer marks a verdict. ``None``
         here means "no relationship verdict", not "no verdict of any kind" — a coincidence is a
         separate ``REVIEWED_COINCIDENCE`` edge read by :meth:`get_coincidence_verdict`.
         ``confidence`` is computed from ``origin`` by the model. ``ORDER BY`` makes the pick
@@ -825,6 +826,7 @@ class Neo4jGraphRepository:
         query = (
             "MATCH (a:Entity {entityId: $a})-[r]-(b:Entity {entityId: $b}) "
             "WHERE type(r) IN ['ASSOCIATED_WITH', 'COVERS', 'CO_CAST'] "
+            "AND r.layer = 'reviewed' "
             "RETURN type(r) AS rel_type, r.origin AS origin, r.source AS source "
             "ORDER BY rel_type LIMIT 1"
         )

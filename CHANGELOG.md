@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.138.1] - 2026-12-15
+
+Two fixes to how the graph tells its layers apart. Edge types are shared between layers, so only an
+edge's layer says who wrote it.
+
+### Fixed
+
+- **Connect counts only your reviewed edges as verdicts**
+  ([#452](https://github.com/aucontraire/chronovista/issues/452)). It read any
+  `ASSOCIATED_WITH`, `COVERS` or `CO_CAST` edge between two entities as a reviewed relationship,
+  whichever layer wrote it. Only the reviewed loader writes those types today, so nothing showed
+  wrong yet; an edge of the same type from another source would have.
+- **`scripts/graph/load_semantic.py --wipe-semantic` deletes only the semantic layer**
+  ([#453](https://github.com/aucontraire/chronovista/issues/453)). It deleted every edge that was
+  not co-occurrence, which took the reviewed and category layers with it; run on its own, it left
+  the graph without them until the next full reload. Its closing count of semantic edges had the
+  same fault and now counts only the semantic layer. `reload_all.sh` was not affected.
+
 ## [0.138.0] - 2026-12-14
 
 Your review verdicts now have one record, the library, and every screen reads it. Before, the

@@ -52,6 +52,11 @@ docker compose -f docker-compose.dev.yml --profile graph up -d neo4j-dev
 isn't running when you query, the command tells you so and exits cleanly — it never hangs or
 prints a stack trace.
 
+Each loader reports the edges it wrote. If you run one loader on its own after adding entities,
+it can print `(N rows skipped: endpoint not in graph; a full reload adds the missing nodes)`:
+only the first step adds entities to the graph, so a later step has nowhere to attach their
+edges. That is a warning, not a failure; a full `reload_all.sh` writes them.
+
 ## Run a query
 
 Pass two entities, each an **exact name or an entity id**:

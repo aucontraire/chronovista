@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.139.1] - 2026-12-16
+
+### Fixed
+
+- **The graph loaders count the edges they wrote, not the rows they sent**
+  ([#455](https://github.com/aucontraire/chronovista/issues/455)). `load_neo4j.py` (co-occurrence),
+  `load_semantic.py` and `load_categories.py` match both endpoints of a row before writing its
+  edge, so a row whose entity is not in the graph writes nothing. That happens after a partial
+  reload, when an entity was added since the last full one. Their "Wrote" line still counted such
+  rows. Each loader now counts what each batch wrote and prints how many rows were skipped,
+  pointing to a full reload. It is a warning, not an error.
+
 ## [0.139.0] - 2026-12-16
 
 A pair you reviewed before it became a relationship candidate now keeps its verdict where the

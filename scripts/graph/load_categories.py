@@ -41,6 +41,7 @@ from neo4j import GraphDatabase
 
 from chronovista.graph import serving_state  # serving-state bracket (Feature 113)
 
+import edge_writes  # counts the edges a batch wrote (scripts/graph/, #455)
 import neo4j_target  # shared Neo4j target resolver + remote-write guard (scripts/graph/)
 
 HERE = Path(__file__).resolve().parent
@@ -80,11 +81,13 @@ def load_category_edges(session, rows, batch_size):
         "MATCH (c:Category {name: r.categoryName}) "
         "MERGE (e)-[:IN_CATEGORY]->(c)"
     )
-    total = 0
+    sent = total = 0
     for batch in chunked(rows, batch_size):
-        session.run(cypher, rows=batch).consume()
-        total += len(batch)
-        print(f"  edges :IN_CATEGORY +{len(batch):>5}  (total {total})")
+        written = edge_writes.write_edges(session, cypher, batch)
+        sent += len(batch)
+        total += written
+        print(f"  edges :IN_CATEGORY +{written:>5}  (total {total})")
+    edge_writes.report_skipped(sent, total)
     return total
 
 

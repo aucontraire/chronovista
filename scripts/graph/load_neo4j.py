@@ -37,6 +37,7 @@ from neo4j import GraphDatabase
 from chronovista.graph import serving_state  # serving-state bracket (Feature 113)
 from chronovista.models.enums import EntityType
 
+import edge_writes  # counts the edges a batch wrote (scripts/graph/, #455)
 import neo4j_target  # shared Neo4j target resolver + remote-write guard (scripts/graph/)
 
 # Co-occurrence is split into one edge TYPE per presence channel (CO_OCCURS_TRANSCRIPT /
@@ -99,7 +100,7 @@ def load_edges(session, edges, batch_size):
     if skipped:
         print(f"  (skipped {skipped} edges with unexpected reltypes)")
 
-    total = 0
+    sent = total = 0
     for rel, rows in groups.items():
         cypher = (
             f"UNWIND $rows AS r "
@@ -108,9 +109,11 @@ def load_edges(session, edges, batch_size):
             f"SET c.sharedVideos = toInteger(r.n)"
         )
         for batch in chunked(rows, batch_size):
-            session.run(cypher, rows=batch).consume()
-            total += len(batch)
-            print(f"  edges :{rel:<22} +{len(batch):>5}  (total {total})")
+            written = edge_writes.write_edges(session, cypher, batch)
+            sent += len(batch)
+            total += written
+            print(f"  edges :{rel:<22} +{written:>5}  (total {total})")
+    edge_writes.report_skipped(sent, total)
     return total
 
 

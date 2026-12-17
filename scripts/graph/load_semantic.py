@@ -28,6 +28,7 @@ from neo4j import GraphDatabase
 
 from chronovista.graph import serving_state  # serving-state bracket (Feature 113)
 
+import edge_writes  # counts the edges a batch wrote (scripts/graph/, #455)
 import neo4j_target  # shared Neo4j target resolver + remote-write guard (scripts/graph/)
 
 # Whitelist of relationship types we emit (never interpolate untrusted text as a type).
@@ -69,7 +70,7 @@ def load_edges(session, edges, batch_size):
     if skipped:
         print(f"  (skipped {skipped} edges with unexpected rel types)")
 
-    total = 0
+    sent = total = 0
     for (rel, is_entity), rows in groups.items():
         target_label = "Entity" if is_entity == "1" else "WikidataItem"
         # Stamp layer='wikidata' so the connection explorer can tell KB facts from the
@@ -83,11 +84,13 @@ def load_edges(session, edges, batch_size):
             f"SET e.layer = 'wikidata'"
         )
         for batch in chunked(rows, batch_size):
-            session.run(cypher, rows=batch).consume()
-            total += len(batch)
+            written = edge_writes.write_edges(session, cypher, batch)
+            sent += len(batch)
+            total += written
             print(
-                f"  edges :{rel:<16}->{target_label:<13} +{len(batch):>5}  (total {total})"
+                f"  edges :{rel:<16}->{target_label:<13} +{written:>5}  (total {total})"
             )
+    edge_writes.report_skipped(sent, total)
     return total
 
 

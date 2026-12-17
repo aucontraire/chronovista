@@ -519,8 +519,8 @@ class TestGenerationKeepsVerdictsInBothHomes:
     """Feature 124: a generation run never changes a verdict, in either home.
 
     The spec's assumption that the import is one-time rests on this. Includes the promotion
-    case: a pair whose verdict is in ``pair_verdicts`` becomes a candidate, unreviewed, and the
-    lookup still returns its verdict (audit V1 reports the pair; owner decision 2026-12-14).
+    case (#450): a pair whose verdict is in ``pair_verdicts`` becomes a candidate, and the
+    verdict moves onto it unchanged; every other verdict stays where it was.
     """
 
     async def test_verdicts_survive_a_run_that_touches_their_pairs(
@@ -584,7 +584,17 @@ class TestGenerationKeepsVerdictsInBothHomes:
         assert (
             summary["written"] == 1
         )  # the promoted pair became an (unreviewed) candidate
-        assert await homes() == before
+        cand_before, pair_before = before
+        cand_after, pair_after = await homes()
+        assert summary["verdicts_moved"] == 1
+        assert pair_after == [r for r in pair_before if r[0] != promoted[0]]
+        assert [r for r in cand_after if r[0] != promoted[0]] == cand_before
+        _, pv_status, pv_provenance, _ = next(
+            r for r in pair_before if r[0] == promoted[0]
+        )
+        _, status, _, provenance = next(r for r in cand_after if r[0] == promoted[0])
+        assert status == pv_status
+        assert provenance.items() >= pv_provenance.items()
         assert await repo.review_status_for(db_session, promoted[0], [promoted[1]]) == {
             promoted[1]: "associated_with"
         }

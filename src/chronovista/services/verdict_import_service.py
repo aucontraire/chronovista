@@ -15,6 +15,11 @@ transaction, so the dry run's report equals the real run's (D2). A row is unchan
 verdict, reviewer, review time and verdict provenance equal the plan, and an unchanged row is
 never rewritten, so a second run writes nothing (D3).
 
+``promote_pair_verdicts`` (#450) keeps the two homes apart afterwards: a generation run calls it
+in its own transaction, so a ``pair_verdicts`` row whose pair has become a candidate moves onto
+the candidate (when unreviewed) or is deleted as a duplicate (when the candidate already holds
+the same verdict, by ``row_matches``); any other candidate verdict is reported, not overwritten.
+
 Reports and errors give counts and line numbers only, never names or identifiers (R1).
 """
 
@@ -380,6 +385,61 @@ async def apply(session: AsyncSession, import_plan: ImportPlan) -> int:
         count += 1
     await session.flush()
     return count
+
+
+class PromotionReport(BaseModel):
+    """What moving ``pair_verdicts`` rows onto their candidates did (#450)."""
+
+    moved: int = 0
+    duplicates_removed: int = 0
+    left: list[str] = Field(
+        default_factory=list,
+        description="Pairs (``<entity_a_id>__<entity_b_id>``) left in both homes; audit V1 lists them",
+    )
+
+
+def _as_values(stored: StoredVerdict) -> VerdictValues | None:
+    """A ``pair_verdicts`` row as the verdict it would write, or None if it is not a valid one."""
+    try:
+        return VerdictValues.model_validate(stored.model_dump())
+    except ValidationError:
+        return None
+
+
+async def promote_pair_verdicts(session: AsyncSession) -> PromotionReport:
+    """Move each pair verdict whose pair is now a candidate onto that candidate (#450).
+
+    Runs in the caller's transaction, so the move commits or rolls back with it. An unreviewed
+    candidate takes the verdict with its reviewer, date and provenance, through the same
+    compare-and-set the import uses; a candidate already holding it (``row_matches``) makes the
+    ``pair_verdicts`` row a duplicate. Either way that row is deleted. Anything else, including
+    a ``pair_verdicts`` row that is not a valid verdict, is reported and left alone. Nothing
+    moved is left to move, so a second run changes nothing (D3).
+    """
+    report = PromotionReport()
+    for (a, b), second, candidate in await _repo.pair_verdicts_on_candidates(session):
+        values = _as_values(second)
+        if values is not None and candidate.review_status is None:
+            updated = await _repo.set_candidate_verdict(
+                session,
+                entity_a_id=a,
+                entity_b_id=b,
+                values=values,
+                expected_status=None,
+            )
+            if updated != 1:
+                raise VerdictImportError(
+                    "a candidate changed while moving verdicts; nothing was written, run again"
+                )
+            report.moved += 1
+        elif values is not None and row_matches(candidate, values):
+            report.duplicates_removed += 1
+        else:
+            report.left.append(f"{a}__{b}")
+            continue
+        await _repo.delete_pair_verdict(session, entity_a_id=a, entity_b_id=b)
+    await session.flush()
+    return report
 
 
 def target_database() -> str:

@@ -1,6 +1,6 @@
 # System invariants
 
-*Created 2026-11-25 · Last updated 2026-12-15*
+*Created 2026-11-25 · Last updated 2026-12-16*
 
 This page lists what must stay true in chronovista, whatever a feature changes. Each entry says what the rule is, why
 we know it matters, what enforces it, and how to check it on the data.
@@ -421,17 +421,22 @@ lookup: each verdict gives the edge `GRAPH_EDGE_FOR_VERDICT` names, artifact giv
     `layer='reviewed'`, never by type alone (#452, #453). Connect's relationship-verdict read
     filters on it, and the semantic loader's wipe deletes only its own `layer='wikidata'` edges.
     Both are pinned in `test_review_verdict_contract.py` and `test_graph_serving_state_bracket.py`.
+  - A generation run moves a pair verdict onto the pair's new candidate in its own transaction
+    (#450). `tests/integration/services/test_verdict_promotion.py` drives both generators, the
+    duplicate and conflict cases, the dry run (D2) and a second run (D3).
   - `tests/integration/repositories/test_verdict_lookup.py` and
     `tests/integration/services/test_graph_proximity_layer.py` (`TestSecondHomeVerdict`) drive both homes
     through every reader.
 - **Check:** `V1-one-verdict-per-pair`. It reports a `pair_verdicts` row whose pair has a candidate row,
   and a stored status outside the verdict set in either home. Keys are `<entity>__<entity>:<reason>`.
-- **Expected after `candidates relationships generate`:** regeneration can make a pair with a
-  `pair_verdicts` row into a candidate. Its verdict is then kept and still found, but the candidates page
-  shows the pair unreviewed, and V1 reports it as `second-home-on-candidate` (owner decision, Feature 124:
-  report, don't move). A before-and-after audit around `generate` therefore fails on these keys.
-  Nothing moves the verdict automatically yet; resolve one by hand by setting the candidate's verdict
-  and deleting the `pair_verdicts` row in one transaction.
+- **Kept by `candidates relationships generate` (#450):** regeneration can make a pair with a
+  `pair_verdicts` row into a candidate. Both generators then call `promote_pair_verdicts` in the run's
+  own transaction. An unreviewed candidate takes the verdict with its reviewer, date and provenance; a
+  candidate already holding the same verdict makes the row a duplicate. Either way the `pair_verdicts`
+  row is deleted, so V1 holds after the run, and the run's summary counts the moves. A candidate
+  holding a different verdict is left alone and counted as left; V1 still reports it as
+  `second-home-on-candidate`, and resolving it is the owner's choice. Feature 124 shipped this as
+  "report, don't move"; until #450, a before-and-after audit around `generate` failed on these keys.
 - **Known gap:** entities cannot be merged today, but a future entity merge must re-point or report
   verdicts in both homes, or a pair can end up with two.
 - **Rule version:** V1's is 1. A change to the verdict set changes what V1 reports, so bump it then.

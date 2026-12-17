@@ -849,6 +849,65 @@ class RelationshipCandidateRepository(
         )
         return {(r.entity_a_id, r.entity_b_id): _stored(r) for r in rows.all()}
 
+    async def pair_verdicts_on_candidates(
+        self, session: AsyncSession
+    ) -> list[tuple[tuple[uuid.UUID, uuid.UUID], StoredVerdict, StoredVerdict]]:
+        """``pair_verdicts`` rows whose pair has a candidate row, with both homes' columns (#450).
+
+        Each item is ``(pair, pair_verdicts row, candidate row)``, in pair order: the pairs a
+        generation run made candidates after their verdicts were recorded, which audit V1
+        reports as ``second-home-on-candidate``.
+        """
+        rc = RelationshipCandidateDB
+        pv = PairVerdictDB
+        rows = await session.execute(
+            select(
+                pv.entity_a_id,
+                pv.entity_b_id,
+                pv.review_status,
+                pv.review_taxonomy_version,
+                pv.reviewed_by,
+                pv.reviewed_at,
+                pv.provenance,
+                rc.review_status.label("c_review_status"),
+                rc.review_taxonomy_version.label("c_review_taxonomy_version"),
+                rc.reviewed_by.label("c_reviewed_by"),
+                rc.reviewed_at.label("c_reviewed_at"),
+                rc.provenance.label("c_provenance"),
+            )
+            .join(
+                rc,
+                (rc.entity_a_id == pv.entity_a_id) & (rc.entity_b_id == pv.entity_b_id),
+            )
+            .order_by(pv.entity_a_id, pv.entity_b_id)
+        )
+        return [
+            (
+                (r.entity_a_id, r.entity_b_id),
+                _stored(r),
+                StoredVerdict(
+                    review_status=r.c_review_status,
+                    review_taxonomy_version=r.c_review_taxonomy_version,
+                    reviewed_by=r.c_reviewed_by,
+                    reviewed_at=r.c_reviewed_at,
+                    provenance=r.c_provenance or {},
+                ),
+            )
+            for r in rows.all()
+        ]
+
+    async def delete_pair_verdict(
+        self, session: AsyncSession, *, entity_a_id: uuid.UUID, entity_b_id: uuid.UUID
+    ) -> int:
+        """Delete the ``pair_verdicts`` row of one canonical pair; returns the rows deleted."""
+        pv = PairVerdictDB
+        result = await session.execute(
+            delete(pv).where(
+                pv.entity_a_id == entity_a_id, pv.entity_b_id == entity_b_id
+            )
+        )
+        return result.rowcount or 0
+
     async def set_candidate_verdict(
         self,
         session: AsyncSession,

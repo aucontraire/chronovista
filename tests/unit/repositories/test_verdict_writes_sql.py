@@ -1,4 +1,4 @@
-"""The two verdict writes set exactly the verdict columns (Feature 124, constitution: SQL is checked).
+"""The verdict writes set exactly the verdict columns (Feature 124, constitution: SQL is checked).
 
 Each write is captured as a statement and compiled, and its SET clause compared with the
 verdict columns. A write that dropped ``updated_at`` (``ON CONFLICT DO UPDATE`` does not fire
@@ -15,7 +15,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from sqlalchemy.dialects import postgresql
 from sqlalchemy.dialects.postgresql.dml import OnConflictDoUpdate
-from sqlalchemy.sql.dml import Insert, Update
+from sqlalchemy.sql.dml import Delete, Insert, Update
 
 from chronovista.models.relationship_candidate import PairVerdictCreate, VerdictValues
 from chronovista.repositories.relationship_candidate_repository import (
@@ -103,3 +103,26 @@ async def test_the_pair_verdict_upsert_updates_only_the_verdict_columns() -> Non
     } == (VERDICT_COLUMNS)
     sql = str(statement.compile(dialect=postgresql.dialect()))
     assert "ON CONFLICT (entity_a_id, entity_b_id) DO UPDATE SET" in sql
+
+
+async def test_the_pair_verdict_delete_removes_only_its_pair() -> None:
+    """#450: moving a verdict deletes that pair's second-home row, chosen by both ids."""
+    session, captured = _session()
+    lo, hi = _ids()
+    deleted = await RelationshipCandidateRepository().delete_pair_verdict(
+        session, entity_a_id=lo, entity_b_id=hi
+    )
+    assert deleted == 1
+    (statement,) = captured
+    assert isinstance(statement, Delete)
+    compiled = statement.compile(dialect=postgresql.dialect())
+    sql = str(compiled)
+    assert sql.startswith("DELETE FROM pair_verdicts WHERE ")
+    where = sql.split(" WHERE ", 1)[1]
+    assert "pair_verdicts.entity_a_id = %(entity_a_id_1)s" in where
+    assert "pair_verdicts.entity_b_id = %(entity_b_id_1)s" in where
+    assert " OR " not in where
+    assert (compiled.params["entity_a_id_1"], compiled.params["entity_b_id_1"]) == (
+        lo,
+        hi,
+    )

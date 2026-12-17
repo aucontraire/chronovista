@@ -121,7 +121,8 @@ class, so it is handled carefully:
 Review verdicts have one record: the library (Feature 124, #446). A pair's verdict is on its
 relationship candidate or, for a pair that is not a candidate, in `pair_verdicts`, and one
 lookup (`RelationshipCandidateRepository._verdicts()`) reads both, the candidate's taking
-precedence. The proximity filters read it per pair; the graph loader (`load_reviewed.py`) reads
+precedence. When a generation run makes such a pair a candidate, the run moves its verdict onto
+the candidate in the same transaction (#450), so a verdict lives in one home at a time. The proximity filters read it per pair; the graph loader (`load_reviewed.py`) reads
 it whole and derives the reviewed layer through one mapping, `GRAPH_EDGE_FOR_VERDICT`:
 *associated with*, *co-cast* and *covers* become `ASSOCIATED_WITH`, `CO_CAST` and `COVERS`, a
 coincidence becomes `REVIEWED_COINCIDENCE`, and an artifact verdict has no edge.

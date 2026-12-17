@@ -22,6 +22,11 @@ Re-running is safe and idempotent: a still-qualifying pair is updated in place
 (keeping its identity), new pairs are added, and pairs that no longer qualify are
 removed. Only one generation runs at a time per channel.
 
+A pair you reviewed before it was a candidate keeps its verdict when a run makes it one: the run
+moves the verdict onto the new candidate, with its reviewer and date, and reports how many it
+moved. If the candidate somehow already holds a different verdict, the run changes neither and
+reports the pair as left; `chronovista audit-invariants --check V1` lists those pairs.
+
 ## View the queue
 
 - **Browser:** open the **Relationships** page (under the Entities group). Rows are

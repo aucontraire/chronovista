@@ -111,6 +111,42 @@ def test_default_channel_does_not_call_transcript(
     assert "removed (stale)" in result.stdout
 
 
+@pytest.mark.parametrize("channel", ["title_description", "transcript"])
+def test_both_channels_report_moved_and_left_verdicts(
+    channel: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#450: a run reports the pair verdicts it moved, and points to V1 for any it left."""
+
+    async def _fake(*, dry_run: bool) -> dict[str, int]:
+        return {
+            "written": 0,
+            "removed": 0,
+            "children": 0,
+            "merged": 0,
+            "dropped": 0,
+            "channel_video_universe": 1,
+            "verdicts_moved": 5,
+            "verdicts_duplicates_removed": 2,
+            "verdicts_left": 1,
+        }
+
+    monkeypatch.setattr(mod, "generate_relationship_candidates", _fake)
+    monkeypatch.setattr(mod, "generate_transcript_candidates", _fake)
+    result = runner.invoke(mod.relationship_app, ["generate", "--channel", channel])
+    assert result.exit_code == 0
+    out = " ".join(result.stdout.split())
+    assert "pair verdicts moved: 5" in out
+    assert "duplicate verdicts removed: 2" in out
+    assert "pair verdicts left: 1" in out
+    assert "audit-invariants --check V1" in out
+
+
+def test_no_left_line_when_every_verdict_moved(_capture: dict[str, Any]) -> None:
+    result = runner.invoke(mod.relationship_app, ["generate"])
+    assert "pair verdicts moved: 0" in " ".join(result.stdout.split())
+    assert "verdicts left" not in result.stdout
+
+
 def test_invalid_channel_rejected() -> None:
     result = runner.invoke(mod.relationship_app, ["generate", "--channel", "bogus"])
     assert result.exit_code != 0

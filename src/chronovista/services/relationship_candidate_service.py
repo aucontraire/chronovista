@@ -41,6 +41,10 @@ from chronovista.repositories.entity_pair_proximity_repository import (
 from chronovista.repositories.relationship_candidate_repository import (
     RelationshipCandidateRepository,
 )
+from chronovista.services.verdict_import_service import (
+    PromotionReport,
+    promote_pair_verdicts,
+)
 from chronovista.services.wikidata_properties import RELATIONS
 
 # Bump when the novelty filter or the lift metric changes, so a row's provenance
@@ -545,6 +549,14 @@ def _corroboration_detail(
     return sorted(detail)
 
 
+def _promotion_summary(promotion: PromotionReport) -> dict[str, int]:
+    return {
+        "verdicts_moved": promotion.moved,
+        "verdicts_duplicates_removed": promotion.duplicates_removed,
+        "verdicts_left": len(promotion.left),
+    }
+
+
 async def generate_relationship_candidates(*, dry_run: bool = False) -> dict[str, int]:
     """Run a generation: compute, upsert, reconcile stale, record the run.
 
@@ -607,6 +619,8 @@ async def generate_relationship_candidates(*, dry_run: bool = False) -> dict[str
         removed = 0
         if mention_rows and candidates:
             removed = await repo.delete_stale(session, run_started_at=run_started_at)
+        # #450: a pair this run made a candidate takes its pair verdict, in this transaction.
+        promotion = await promote_pair_verdicts(session)
         await repo.finish_run(
             session,
             run_id=run.id,
@@ -622,6 +636,7 @@ async def generate_relationship_candidates(*, dry_run: bool = False) -> dict[str
             "removed": removed,
             "channel_video_universe": universe,
             "corpus_size": len(entity_rows),
+            **_promotion_summary(promotion),
         }
         # dry_run rolls back EVERYTHING — the run row included — so a trial leaves no
         # trace and no lingering 'running' lock. (On a real exception the session's
@@ -709,6 +724,8 @@ async def generate_transcript_candidates(*, dry_run: bool = False) -> dict[str, 
                 )
             )
         children_written = await cand_repo.upsert_signals(session, signals=children)
+        # #450: a pair this run made a candidate takes its pair verdict, in this transaction.
+        promotion = await promote_pair_verdicts(session)
 
         await cand_repo.finish_run(
             session,
@@ -728,6 +745,7 @@ async def generate_transcript_candidates(*, dry_run: bool = False) -> dict[str, 
             "dropped": dropped,  # net-new pairs rejected by the novelty filter
             "channel_video_universe": universe,
             "corpus_size": len(entity_rows),
+            **_promotion_summary(promotion),
         }
         if dry_run:
             await session.rollback()

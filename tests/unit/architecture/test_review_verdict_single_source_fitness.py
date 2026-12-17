@@ -52,17 +52,20 @@ Kind = Literal["decides", "row_field", "result_field", "namesake"]
 # file -> (count of ``.review_status`` attribute references, classification, reason)
 _REVIEW_STATUS_REFS: dict[str, tuple[int, Kind, str]] = {
     _REPO: (
-        28,
+        31,
         "decides",
         "the home: _verdicts(), review_status_for, verdict_counts, list filters, "
         "regeneration's verdict guards, the import's planning reads and two writes, "
-        "and audit V1's query (verdict_record_violations)",
+        "audit V1's query (verdict_record_violations), and the read of pair verdicts "
+        "whose pair became a candidate (pair_verdicts_on_candidates, #450)",
     ),
     _IMPORT: (
-        6,
+        7,
         "decides",
         "the one-time import compares a stored verdict with the file's to write, "
-        "leave unchanged or refuse (D3, FR-005a); it writes through the repository",
+        "leave unchanged or refuse (D3, FR-005a), and promote_pair_verdicts (#450) moves "
+        "a pair verdict only onto an unreviewed candidate; both write through the "
+        "repository",
     ),
     "scripts/graph/load_reviewed.py": (
         1,

@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.139.0] - 2026-12-16
+
+A pair you reviewed before it became a relationship candidate now keeps its verdict where the
+candidates page can see it.
+
+### Changed
+
+- **`candidates relationships generate` moves a pair's verdict onto its new candidate**
+  ([#450](https://github.com/aucontraire/chronovista/issues/450)). A verdict on a pair that is not a
+  candidate is kept in the pair-verdict record. When a run, on either channel, made that pair a
+  candidate, the verdict stayed behind: it still counted everywhere else, but the candidates page
+  showed the pair unreviewed and the V1 audit reported it. The run now moves the verdict onto the
+  candidate, with its reviewer, date and provenance, in the same transaction, and removes a
+  pair-verdict row that only repeats the candidate's own verdict. A candidate holding a different
+  verdict is left unchanged and reported. The run's summary counts verdicts moved, duplicates
+  removed and pairs left; `--dry-run` reports the same counts and writes nothing.
+
 ## [0.138.1] - 2026-12-15
 
 Two fixes to how the graph tells its layers apart. Edge types are shared between layers, so only an

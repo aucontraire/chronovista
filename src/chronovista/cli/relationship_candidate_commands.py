@@ -90,6 +90,7 @@ def generate(
     console.print(f"  candidates removed (stale):  {summary['removed']}")
     console.print(f"  channel video universe (N):  {summary['channel_video_universe']}")
     console.print(f"  corpus size (entities):      {summary.get('corpus_size', 0)}")
+    _print_verdict_moves(summary)
 
 
 def _label(dry_run: bool) -> str:
@@ -110,6 +111,25 @@ def _print_transcript_summary(summary: dict[str, int], dry_run: bool) -> None:
     )
     console.print(f"  channel video universe (N):  {summary['channel_video_universe']}")
     console.print(f"  corpus size (entities):      {summary.get('corpus_size', 0)}")
+    _print_verdict_moves(summary)
+
+
+def _print_verdict_moves(summary: dict[str, int]) -> None:
+    """Pair verdicts this run moved onto new candidates (#450), and any it had to leave."""
+    console.print(
+        f"  pair verdicts moved:         {summary.get('verdicts_moved', 0)}"
+        "  [dim]onto pairs that just became candidates[/dim]"
+    )
+    console.print(
+        f"  duplicate verdicts removed:  {summary.get('verdicts_duplicates_removed', 0)}"
+    )
+    left = summary.get("verdicts_left", 0)
+    if left:
+        console.print(
+            f"  [yellow]pair verdicts left:          {left}[/yellow]"
+            "  [dim]the candidate holds another verdict; "
+            "`chronovista audit-invariants --check V1` lists them[/dim]"
+        )
 
 
 @relationship_app.command("import-verdicts")

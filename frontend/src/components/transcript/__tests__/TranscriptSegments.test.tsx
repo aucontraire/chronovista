@@ -51,6 +51,15 @@ vi.mock("../../../hooks/useCorrectSegment", () => ({
   useCorrectSegment: vi.fn(),
 }));
 
+// Feature 125: the revert preview is a query; mock it so these tests need no QueryClientProvider
+vi.mock("../../../hooks/useRevertPreview", () => ({
+  useRevertPreview: vi.fn(() => ({
+    data: { data: { target: "previous_correction", text: "alpha" } },
+    isError: false,
+    error: null,
+  })),
+}));
+
 vi.mock("../../../hooks/useRevertSegment", () => ({
   useRevertSegment: vi.fn(),
 }));
@@ -831,10 +840,11 @@ describe("TC-009: Action buttons do not propagate click to segment row (stopProp
     });
     fireEvent.click(revertBtn);
 
+    // (Changed Feature 125: scoped to span; the live region repeats the wording.)
     // RevertConfirmation renders the confirmation label text and a "Confirm"
     // button. The label text confirms handleRevert fired and state transitioned.
     expect(
-      screen.getByText(/revert to previous version\?/i)
+      screen.getByText(/revert to the previous correction\?/i, { selector: "span" })
     ).toBeInTheDocument();
     expect(
       screen.getByRole("button", { name: /^confirm$/i })

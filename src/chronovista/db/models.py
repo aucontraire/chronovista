@@ -37,7 +37,11 @@ from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 from sqlalchemy.sql import func, text
 from uuid_utils import uuid7
 
-from chronovista.models.enums import TagOperationType, entity_type_in_clause
+from chronovista.models.enums import (
+    REPAIR_NOTE,
+    TagOperationType,
+    entity_type_in_clause,
+)
 
 # `TranscriptSegment` declares a column named `text`, which shadows the imported
 # `text()` inside that class body. This alias is how its `__table_args__` reach
@@ -2230,6 +2234,12 @@ class TranscriptCorrection(Base):
     # corrections that were not part of a batch operation.
     batch_id: Mapped[UUID | None] = mapped_column(PGUUID(as_uuid=True), nullable=True)
 
+    # Feature 125: on a revert, the correction it undid. NULL on every other row, and
+    # on the repair's record that documents a reset (stack-neutral, REPAIR_NOTE).
+    reverts_correction_id: Mapped[UUID | None] = mapped_column(
+        PGUUID(as_uuid=True), nullable=True
+    )
+
     # Table constraints
     __table_args__ = (
         ForeignKeyConstraint(
@@ -2253,6 +2263,28 @@ class TranscriptCorrection(Base):
             "ix_transcript_corrections_batch_id",
             "batch_id",
             postgresql_where=text("batch_id IS NOT NULL"),
+        ),
+        ForeignKeyConstraint(
+            ["reverts_correction_id"],
+            ["transcript_corrections.id"],
+            name="fk_transcript_corrections_reverts_correction",
+            ondelete="RESTRICT",
+        ),
+        Index(
+            "uq_transcript_corrections_reverts_correction",
+            "reverts_correction_id",
+            unique=True,
+            postgresql_where=text("reverts_correction_id IS NOT NULL"),
+        ),
+        CheckConstraint(
+            "(correction_type <> 'revert' AND reverts_correction_id IS NULL) OR "
+            "(correction_type = 'revert' AND "
+            "(reverts_correction_id IS NOT NULL OR "
+            # IS NOT DISTINCT FROM: ``=`` is NULL for a NULL note, and a NULL check
+            # passes, so an unlinked revert with no note would slip through.
+            f"correction_note IS NOT DISTINCT FROM '{REPAIR_NOTE}'))",
+            name="chk_transcript_corrections_revert_link",
+            postgresql_not_valid=True,
         ),
     )
 

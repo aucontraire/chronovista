@@ -216,9 +216,36 @@ Use `--yes` to bypass the warning, or add a scope filter.
 
 ## Reverting Corrections
 
+### A revert is an undo
+
+Since 0.140.0 a revert works like a text editor's **Undo**. Every correction you make goes on top of the segment's undo
+stack; each revert takes the correction on top off again, and the segment reads what it read before that correction.
+Revert once more and it steps back again, until it reads its original text and is no longer counted as corrected. A new
+correction after reverting never brings back the ones you undid.
+
+| You did | The segment reads |
+|---------|-------------------|
+| Correct `alpha` → `beta`, then → `gamma` | `gamma` |
+| Revert | `beta` (the previous correction) |
+| Revert | `alpha` (the original; no longer corrected) |
+| Revert | nothing to revert |
+
+Each revert records which correction it undid, and undoing a correction removes the entity mentions that correction
+created. Before you confirm, the video page says where the revert lands: **"Revert to the previous correction?"** or
+**"Revert to the original?"**, with the text the segment will read. In the segment's history, a revert reads **"Undid
+v2"** (or "Undid an earlier correction" when that version is on another page), and every correction that has been undone
+carries an **Undone** label.
+
+A segment reverted all the way back reads its original text, so it no longer shows **Corrected**. It shows a grey
+**Reverted** badge instead, which opens its history, so you can tell it apart from a segment that was never touched.
+
+If a segment's history was written before 0.140.0 and needs repair, the revert is refused and the page tells you to run
+[`chronovista corrections repair-history`](data-audit.md#repair-correction-history) once.
+
 ### Basic Revert
 
-`batch-revert` finds segments whose corrected text matches the pattern and reverts them to their previous version:
+`batch-revert` finds segments whose corrected text matches the pattern and steps each of them back one correction, as a
+single revert would:
 
 ```bash
 # Preview what would be reverted
@@ -236,18 +263,35 @@ chronovista corrections batch-revert \
 
 When you revert a correction that was part of a cross-segment pair, the partner segment is automatically reverted too. This is tracked via a `[cross-segment:partner=N]` marker in the correction audit record.
 
-In dry-run mode, partner segments appear with a "(partner)" label:
+The dry run lists each segment with what it reads now, what it returns to, and what the real run will do to it;
+partner segments are marked "(partner)". It then prints the same summary the real run prints, from the same counts:
 
 ```
-┌──────────┬─────────┬────────┬───────────────────────┬──────────┐
-│ Video ID │ Segment │ Start  │ Corrected Text        │ Note     │
-├──────────┼─────────┼────────┼───────────────────────┼──────────┤
-│ JIMXfr.. │ 934     │ 39:46  │ ...Database          │          │
-│ JIMXfr.. │ 935     │ 39:49  │ base, which made..    │ (partner)│
-└──────────┴─────────┴────────┴───────────────────────┴──────────┘
-
-Dry run complete: 2 segments would be reverted (1 via cross-segment partner cascade).
+┌─────────────┬────────────┬────────────┬──────────────┬──────────────┬────────────────────┐
+│ video_id    │ segment_id │ start_time │ Now reads    │ Returns to   │ Outcome            │
+├─────────────┼────────────┼────────────┼──────────────┼──────────────┼────────────────────┤
+│ testvid0002 │ 934        │ 2386.0     │ ...Database  │ ...Data base │ revert             │
+│ testvid0002 │ 935        │ 2389.0     │ base, which  │ which made   │ revert (partner)   │
+└─────────────┴────────────┴────────────┴──────────────┴──────────────┴────────────────────┘
 ```
+
+### Reverting a Batch by ID
+
+`--batch-id` steps back the segments a batch corrected, but only where the batch's correction is still the one on top. A
+segment you corrected again after the batch is left alone and counted separately, so a batch revert never undoes later
+work:
+
+```bash
+chronovista corrections batch-revert --batch-id <batch-id> --dry-run
+```
+
+```
+  Skipped — corrected again after the batch: 1
+  Skipped — history needs repair (run `chronovista corrections repair-history`): 1
+```
+
+Each line appears only when its count is not zero. The confirmation before a real run states how many segments will
+actually be reverted. Run the same command again and it changes nothing for segments it already stepped back.
 
 ### Reverting a Specific Segment
 
@@ -440,7 +484,7 @@ Any correction, with or without an entity, also keeps the segment's existing men
 
 #### What Happens on Revert
 
-- When you revert a correction that was linked to an entity, all entity mentions with that `correction_id` are automatically deleted
+- When you revert a correction (from the video page or a batch revert), the entity mentions that correction created are deleted
 - The segment's other mentions move back with the restored text
 - Mention counters are recalculated after deletion
 - Mentions created by `entities scan` (`detection_method=rule_match`) are not affected by correction reverts
@@ -468,11 +512,12 @@ Pagination controls at the bottom let you navigate through older batches.
 
 ### Reverting a Batch
 
-Each batch entry has a **Revert** button that undoes all corrections in that batch atomically. Clicking it reverts every segment to its pre-correction text in a single operation.
+Each batch entry has a **Revert** button that steps back the segments the batch corrected, where the batch's correction
+is still the one on top (as `batch-revert --batch-id` does).
 
 | Outcome | Behavior |
 |---------|----------|
-| Success | The batch is fully reverted; a confirmation shows the reverted and skipped counts |
+| Success | A status message shows the reverted and skipped counts, plus "Corrected again after the batch" and "History needs repair" when they are not zero |
 | Already reverted (409) | An error message indicates the batch has already been fully reverted |
 | Not found (404) | An error message indicates no corrections exist for that batch ID |
 

@@ -7,7 +7,7 @@ Provides database session fixtures for migration and integration testing.
 from __future__ import annotations
 
 import os
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, AsyncIterator
 
 import pytest
 from sqlalchemy import text
@@ -66,4 +66,20 @@ async def db_session() -> AsyncGenerator[AsyncSession, None]:
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.drop_all)
 
+    await engine.dispose()
+
+
+@pytest.fixture
+async def committed_sessions(
+    db_session: AsyncSession,
+) -> AsyncIterator[async_sessionmaker[AsyncSession]]:
+    """Independent sessions on their own engine, for data that must be committed.
+
+    ``db_session`` builds (and afterwards drops) the schema; this engine is disposed
+    first, so the drop isn't blocked by its connections.
+    """
+    assert db_session.bind is not None
+    url = db_session.bind.url  # the same database db_session builds and drops
+    engine = create_async_engine(url)
+    yield async_sessionmaker(engine, expire_on_commit=False)
     await engine.dispose()

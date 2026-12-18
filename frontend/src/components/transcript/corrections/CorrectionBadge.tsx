@@ -19,6 +19,11 @@ export interface CorrectionBadgeProps {
   correctionCount: number;
   /** ISO 8601 datetime of the most recent correction, or null if uncorrected */
   correctedAt: string | null;
+  /**
+   * Opens the segment's correction history. When provided, the "Reverted" badge
+   * renders as a button that calls it; the "Corrected" badge is unaffected.
+   */
+  onViewHistory?: (() => void) | undefined;
 }
 
 /**
@@ -46,8 +51,12 @@ function formatCorrectionDate(isoString: string): string {
 /**
  * CorrectionBadge renders a compact visual indicator on corrected transcript segments.
  *
- * When `hasCorrection` is false, renders nothing.
- * When `hasCorrection` is true, renders an amber "Corrected" badge.
+ * Exactly one of three states, decided here so the two badges can never both show:
+ * - `hasCorrection` true: an amber "Corrected" badge (a correction is in effect now).
+ * - `hasCorrection` false and `correctionCount > 0`: a quiet slate "Reverted" badge
+ *   (Feature 125: every correction was undone, so the segment reads its original text
+ *   but still has history). It opens the history when `onViewHistory` is given.
+ * - otherwise nothing.
  * When `correctionCount > 1`, the badge includes a tooltip showing the count and
  * the timestamp of the most recent correction.
  *
@@ -64,9 +73,37 @@ export function CorrectionBadge({
   hasCorrection,
   correctionCount,
   correctedAt,
+  onViewHistory,
 }: CorrectionBadgeProps) {
   if (!hasCorrection) {
-    return null;
+    if (correctionCount <= 0) {
+      return null;
+    }
+    const changes = `${correctionCount} ${correctionCount === 1 ? "change" : "changes"}`;
+    const revertedClasses =
+      "inline-flex items-center bg-slate-100 text-slate-700 border border-slate-300 text-xs font-medium px-1.5 py-0.5 rounded flex-shrink-0";
+    const revertedTitle = `Back to the original text. ${changes} in history.`;
+    if (onViewHistory === undefined) {
+      return (
+        <span className={revertedClasses} title={revertedTitle}>
+          Reverted
+        </span>
+      );
+    }
+    return (
+      <button
+        type="button"
+        onClick={(e) => {
+          e.stopPropagation();
+          onViewHistory();
+        }}
+        className={`${revertedClasses} hover:bg-slate-200 focus-visible:ring-2 focus-visible:ring-blue-500`}
+        aria-label="Reverted to the original text; view correction history"
+        title={revertedTitle}
+      >
+        Reverted
+      </button>
+    );
   }
 
   // Build tooltip text when there are multiple corrections (correctionCount > 1)

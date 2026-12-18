@@ -412,12 +412,23 @@ class BatchRevertResponse(BaseModel):
         Number of corrections successfully reverted.
     skipped_count : int
         Number of corrections skipped (already reverted or missing segments).
+    skipped_corrected_again_count : int
+        Segments left unchanged because a later correction sits on top of the
+        batch's (Feature 125, FR-013). Not included in ``skipped_count``.
+    skipped_needs_repair_count : int
+        Segments left unchanged because their history needs
+        ``chronovista corrections repair-history`` (Feature 125). Not included in
+        ``skipped_count``.
+
+    The four counts add up to the batch's segments (SC-004).
     """
 
     model_config = ConfigDict(strict=True)
 
     reverted_count: int
     skipped_count: int
+    skipped_corrected_again_count: int = 0
+    skipped_needs_repair_count: int = 0
 
 
 class DiffErrorPatternResponse(BaseModel):

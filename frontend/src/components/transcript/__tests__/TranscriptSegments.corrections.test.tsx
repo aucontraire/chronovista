@@ -38,6 +38,15 @@ vi.mock("../../../hooks/useCorrectSegment", () => ({
   useCorrectSegment: vi.fn(),
 }));
 
+// Feature 125: the revert preview is a query; mock it so these tests need no QueryClientProvider
+vi.mock("../../../hooks/useRevertPreview", () => ({
+  useRevertPreview: vi.fn(() => ({
+    data: { data: { target: "previous_correction", text: "alpha" } },
+    isError: false,
+    error: null,
+  })),
+}));
+
 vi.mock("../../../hooks/useRevertSegment", () => ({
   useRevertSegment: vi.fn(),
 }));
@@ -74,11 +83,13 @@ vi.mock("../../../utils/formatTimestamp", () => ({
 import { useTranscriptSegments } from "../../../hooks/useTranscriptSegments";
 import { useCorrectSegment } from "../../../hooks/useCorrectSegment";
 import { useRevertSegment } from "../../../hooks/useRevertSegment";
+import { useRevertPreview } from "../../../hooks/useRevertPreview";
 import { useSegmentCorrectionHistory } from "../../../hooks/useSegmentCorrectionHistory";
 
 const mockUseTranscriptSegments = vi.mocked(useTranscriptSegments);
 const mockUseCorrectSegment = vi.mocked(useCorrectSegment);
 const mockUseRevertSegment = vi.mocked(useRevertSegment);
+const mockUseRevertPreview = vi.mocked(useRevertPreview);
 const mockUseSegmentCorrectionHistory = vi.mocked(useSegmentCorrectionHistory);
 
 // ---------------------------------------------------------------------------
@@ -312,8 +323,8 @@ describe("T030: Core integration tests", () => {
       });
       await user.click(revertButtonB);
 
-      // Segment B should be in confirming-revert mode — "Revert to previous version?" visible
-      expect(screen.getByText(/revert to previous version\?/i)).toBeInTheDocument();
+      // Segment B should be in confirming-revert mode — "Revert to the previous correction?" visible
+      expect(screen.getByText(/revert to the previous correction\?/i, { selector: "span" })).toBeInTheDocument();
 
       // Now click Edit on segment A — should cancel the revert on B
       const editButtonA = screen.getByRole("button", {
@@ -322,7 +333,7 @@ describe("T030: Core integration tests", () => {
       await user.click(editButtonA);
 
       // Revert confirmation for B should be gone
-      expect(screen.queryByText(/revert to previous version\?/i)).not.toBeInTheDocument();
+      expect(screen.queryByText(/revert to the previous correction\?/i)).not.toBeInTheDocument();
 
       // Segment A should now be in edit mode
       expect(screen.getByRole("textbox", { name: /edit segment text/i })).toBeInTheDocument();
@@ -597,19 +608,19 @@ describe("T030: Core integration tests", () => {
       renderTranscriptSegments();
 
       // Start in read mode: no revert confirmation
-      expect(screen.queryByText(/revert to previous version\?/i)).not.toBeInTheDocument();
+      expect(screen.queryByText(/revert to the previous correction\?/i)).not.toBeInTheDocument();
 
       // Transition to confirming-revert
       await user.click(
         screen.getByRole("button", { name: /revert correction for segment 2/i })
       );
-      expect(screen.getByText(/revert to previous version\?/i)).toBeInTheDocument();
+      expect(screen.getByText(/revert to the previous correction\?/i, { selector: "span" })).toBeInTheDocument();
 
       // Transition back to read via Cancel in RevertConfirmation
       const cancelButtons = screen.getAllByRole("button", { name: /cancel/i });
       // The RevertConfirmation Cancel button is the one visible now
       await user.click(cancelButtons[0]!);
-      expect(screen.queryByText(/revert to previous version\?/i)).not.toBeInTheDocument();
+      expect(screen.queryByText(/revert to the previous correction\?/i)).not.toBeInTheDocument();
     });
 
     it("read → history → read via clicking History button again (toggle)", async () => {
@@ -692,13 +703,13 @@ describe("T032: Keyboard workflow", () => {
     await user.click(
       screen.getByRole("button", { name: /revert correction for segment 2/i })
     );
-    expect(screen.getByText(/revert to previous version\?/i)).toBeInTheDocument();
+    expect(screen.getByText(/revert to the previous correction\?/i, { selector: "span" })).toBeInTheDocument();
 
     // Press Escape while the Confirm button is focused (auto-focused on mount)
     await user.keyboard("{Escape}");
 
     // Revert confirmation should close
-    expect(screen.queryByText(/revert to previous version\?/i)).not.toBeInTheDocument();
+    expect(screen.queryByText(/revert to the previous correction\?/i)).not.toBeInTheDocument();
   });
 
   it("textarea receives focus on edit mode entry", async () => {
@@ -768,7 +779,7 @@ describe("T033: Aria-live announcements", () => {
     expect(announcementEl).toHaveClass("sr-only");
   });
 
-  it("announces 'Revert correction? Press Escape to cancel.' when entering revert mode", async () => {
+  it("announces the revert destination when entering revert mode", async () => {
     const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
     renderTranscriptSegments();
 
@@ -776,8 +787,10 @@ describe("T033: Aria-live announcements", () => {
       screen.getByRole("button", { name: /revert correction for segment 2/i })
     );
 
+    // Changed (Feature 125): the live region now announces the destination
+    // wording once the preview resolves, instead of a generic question.
     const announcement = screen.getByText(
-      /revert correction\? press escape to cancel\./i
+      /revert to the previous correction\? press escape to cancel\./i
     );
     expect(announcement).toBeInTheDocument();
     expect(announcement).toHaveAttribute("aria-live");
@@ -940,13 +953,13 @@ describe("T034: Edge cases", () => {
     );
 
     // Revert confirmation visible
-    expect(screen.getByText(/revert to previous version\?/i)).toBeInTheDocument();
+    expect(screen.getByText(/revert to the previous correction\?/i, { selector: "span" })).toBeInTheDocument();
 
     // Click Edit on segment A — should cancel the revert confirmation on B
     await user.click(screen.getByRole("button", { name: /edit segment 1/i }));
 
     // Revert confirmation should be gone
-    expect(screen.queryByText(/revert to previous version\?/i)).not.toBeInTheDocument();
+    expect(screen.queryByText(/revert to the previous correction\?/i)).not.toBeInTheDocument();
 
     // Segment A edit form should be visible
     expect(
@@ -1001,12 +1014,12 @@ describe("T034: Edge cases", () => {
     expect(
       screen.queryByRole("textbox", { name: /edit segment text/i })
     ).not.toBeInTheDocument();
-    expect(screen.getByText(/revert to previous version\?/i)).toBeInTheDocument();
+    expect(screen.getByText(/revert to the previous correction\?/i, { selector: "span" })).toBeInTheDocument();
 
     // Click Edit on A again — cancel revert on B, open edit on A
     await user.click(screen.getByRole("button", { name: /edit segment 1/i }));
 
-    expect(screen.queryByText(/revert to previous version\?/i)).not.toBeInTheDocument();
+    expect(screen.queryByText(/revert to the previous correction\?/i)).not.toBeInTheDocument();
     expect(
       screen.getByRole("textbox", { name: /edit segment text/i })
     ).toBeInTheDocument();
@@ -1192,6 +1205,265 @@ describe("T030 Supplemental: Accessible transcript container", () => {
     ).toBeInTheDocument();
     expect(
       screen.getByRole("button", { name: /view correction history for segment 2/i })
+    ).toBeInTheDocument();
+  });
+});
+
+// ===========================================================================
+// Feature 125 — revert destination wording and live-region announcement
+// ===========================================================================
+
+describe("Feature 125: revert destination", () => {
+  function previewReturn(overrides: Record<string, unknown>) {
+    return {
+      data: undefined,
+      isError: false,
+      error: null,
+      ...overrides,
+    } as unknown as ReturnType<typeof useRevertPreview>;
+  }
+
+  async function openRevert() {
+    const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
+    renderTranscriptSegments();
+    await user.click(
+      screen.getByRole("button", { name: /revert correction for segment 2/i })
+    );
+  }
+
+  it("announces the original destination through the existing live region", async () => {
+    mockUseRevertPreview.mockReturnValue(
+      previewReturn({ data: { data: { target: "original", text: "beta" } } })
+    );
+    await openRevert();
+
+    expect(screen.getByText("Revert to the original?", { selector: "span" })).toBeInTheDocument();
+    expect(screen.getByText("beta")).toBeInTheDocument();
+    const live = document.querySelectorAll('[data-correction-announcement="true"]');
+    expect(live).toHaveLength(1);
+    expect(live[0]).toHaveTextContent("Revert to the original?");
+  });
+
+  it("falls back to the generic question when the preview fails", async () => {
+    mockUseRevertPreview.mockReturnValue(
+      previewReturn({ isError: true, error: { type: "server", message: "x", status: 500 } })
+    );
+    await openRevert();
+
+    expect(screen.getByText("Revert this correction?", { selector: "span" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /confirm/i })).toBeInTheDocument();
+  });
+
+  it("does not claim a destination while the preview is loading", async () => {
+    mockUseRevertPreview.mockReturnValue(previewReturn({}));
+    await openRevert();
+
+    expect(screen.getByText("Checking what the revert will do...")).toBeInTheDocument();
+    expect(screen.queryByText(/Revert to the/)).not.toBeInTheDocument();
+    expect(document.querySelectorAll('[data-correction-announcement="true"]')).toHaveLength(0);
+  });
+
+  it("offers no revert when the preview says the history needs repair", async () => {
+    mockUseRevertPreview.mockReturnValue(
+      previewReturn({
+        isError: true,
+        error: { type: "server", message: "x", status: 409, code: "CORRECTION_HISTORY_NEEDS_REPAIR" },
+      })
+    );
+    await openRevert();
+
+    expect(screen.getByText(/chronovista corrections repair-history/, { selector: "span" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /confirm/i })).not.toBeInTheDocument();
+  });
+
+  it("switches to the needs-repair explanation when the revert POST returns 409", async () => {
+    mockUseRevertPreview.mockReturnValue(
+      previewReturn({ data: { data: { target: "previous_correction", text: "alpha" } } })
+    );
+    const mutate = vi.fn((_vars: unknown, opts?: { onError?: (e: unknown) => void }) => {
+      opts?.onError?.({
+        type: "server",
+        message: "x",
+        status: 409,
+        code: "CORRECTION_HISTORY_NEEDS_REPAIR",
+      });
+    });
+    mockUseRevertSegment.mockReturnValue(
+      createDefaultRevertSegmentReturn({ mutate }) as ReturnType<typeof useRevertSegment>
+    );
+    const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
+    renderTranscriptSegments();
+    await user.click(screen.getByRole("button", { name: /revert correction for segment 2/i }));
+    await user.click(screen.getByRole("button", { name: /confirm/i }));
+
+    expect(screen.getByText(/chronovista corrections repair-history/, { selector: "span" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /confirm/i })).not.toBeInTheDocument();
+  });
+
+  it("calls the preview hook with the confirming segment, enabled only while confirming", async () => {
+    mockUseRevertPreview.mockReturnValue(
+      previewReturn({ data: { data: { target: "previous_correction", text: "alpha" } } })
+    );
+    await openRevert();
+
+    const calls = mockUseRevertPreview.mock.calls;
+    // Before opening: disabled
+    expect(calls[0]?.[3]).toEqual({ enabled: false });
+    // After opening on segment 2: enabled, with video, language and that segment
+    const last = calls[calls.length - 1]!;
+    expect(last[0]).toBe("test-video");
+    expect(last[1]).toBe("en");
+    expect(last[2]).toBe(2);
+    expect(last[3]).toEqual({ enabled: true });
+  });
+
+  it("shows no revert when the preview reports NO_ACTIVE_CORRECTION", async () => {
+    mockUseRevertPreview.mockReturnValue(
+      previewReturn({
+        isError: true,
+        error: { type: "server", message: "x", status: 422, code: "NO_ACTIVE_CORRECTION" },
+      })
+    );
+    await openRevert();
+
+    expect(screen.getByText("There is no correction to revert.", { selector: "span" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /confirm/i })).not.toBeInTheDocument();
+  });
+
+  it("an error from a refetch wins over stale preview data", async () => {
+    mockUseRevertPreview.mockReturnValue(
+      previewReturn({
+        data: { data: { target: "previous_correction", text: "alpha" } },
+        isError: true,
+        error: { type: "server", message: "x", status: 409, code: "CORRECTION_HISTORY_NEEDS_REPAIR" },
+      })
+    );
+    await openRevert();
+
+    expect(screen.getByText(/chronovista corrections repair-history/, { selector: "span" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /confirm/i })).not.toBeInTheDocument();
+  });
+
+  it("moves focus from Confirm to Close after a 409 from the revert POST", async () => {
+    mockUseRevertPreview.mockReturnValue(
+      previewReturn({ data: { data: { target: "previous_correction", text: "alpha" } } })
+    );
+    const mutate = vi.fn((_v: unknown, opts?: { onError?: (e: unknown) => void }) => {
+      opts?.onError?.({ type: "server", message: "x", status: 409, code: "CORRECTION_HISTORY_NEEDS_REPAIR" });
+    });
+    mockUseRevertSegment.mockReturnValue(
+      createDefaultRevertSegmentReturn({ mutate }) as ReturnType<typeof useRevertSegment>
+    );
+    const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
+    renderTranscriptSegments();
+    await user.click(screen.getByRole("button", { name: /revert correction for segment 2/i }));
+    expect(document.activeElement).toBe(screen.getByRole("button", { name: /confirm/i }));
+    await user.click(screen.getByRole("button", { name: /confirm/i }));
+
+    expect(document.activeElement).toBe(screen.getByRole("button", { name: /close/i }));
+  });
+
+  it("ignores a 409 from a POST for a segment that is no longer the confirming one", async () => {
+    mockUseRevertPreview.mockReturnValue(
+      previewReturn({ data: { data: { target: "previous_correction", text: "alpha" } } })
+    );
+    let late: ((e: unknown) => void) | undefined;
+    const mutate = vi.fn((_v: unknown, opts?: { onError?: (e: unknown) => void }) => {
+      late = opts?.onError;
+    });
+    mockUseRevertSegment.mockReturnValue(
+      createDefaultRevertSegmentReturn({ mutate }) as ReturnType<typeof useRevertSegment>
+    );
+    mockUseTranscriptSegments.mockReturnValue(
+      createDefaultTranscriptSegmentsReturn([
+        segmentA,
+        segmentB,
+        { ...segmentB, id: 3, start_time: 10.0, end_time: 15.0 },
+      ])
+    );
+    const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
+    renderTranscriptSegments();
+
+    // Segment 2: confirm (POST pending), then Escape away
+    await user.click(screen.getByRole("button", { name: /revert correction for segment 2/i }));
+    await user.click(screen.getByRole("button", { name: /confirm/i }));
+    await user.keyboard("{Escape}");
+    expect(screen.queryByRole("button", { name: /confirm/i })).not.toBeInTheDocument();
+
+    // Open a confirmation on a different segment that has a correction
+    await user.click(screen.getByRole("button", { name: /revert correction for segment 3/i }));
+
+    // The late 409 for segment 2 arrives
+    await act(async () => {
+      late?.({ type: "server", message: "x", status: 409, code: "CORRECTION_HISTORY_NEEDS_REPAIR" });
+    });
+
+    expect(screen.getByRole("button", { name: /confirm/i })).toBeInTheDocument();
+    expect(screen.queryByText(/repair-history/, { selector: "span" })).not.toBeInTheDocument();
+  });
+});
+
+// ===========================================================================
+// Feature 125 — "Reverted" badge on a segment whose corrections were all undone
+// ===========================================================================
+
+describe("Feature 125: Reverted badge", () => {
+  const revertedSegment: TranscriptSegment = {
+    id: 3,
+    start_time: 10.0,
+    end_time: 15.0,
+    duration: 5.0,
+    text: "Original words",
+    has_correction: false,
+    corrected_at: null,
+    correction_count: 2,
+  };
+
+  function useSegments(segments: TranscriptSegment[]) {
+    mockUseTranscriptSegments.mockReturnValue(
+      createDefaultTranscriptSegmentsReturn(segments)
+    );
+  }
+
+  it("shows Reverted (and not Corrected) for no active correction with history", () => {
+    useSegments([revertedSegment]);
+    renderTranscriptSegments();
+    expect(screen.getByText("Reverted")).toBeInTheDocument();
+    expect(screen.queryByText("Corrected")).not.toBeInTheDocument();
+  });
+
+  it("shows no badge for a never-touched segment, and Corrected only for a corrected one", () => {
+    renderTranscriptSegments(); // segmentA (untouched) + segmentB (corrected)
+    expect(screen.queryByText("Reverted")).not.toBeInTheDocument();
+    expect(screen.getAllByText("Corrected")).toHaveLength(1);
+  });
+
+  it("opens the history panel when the badge is clicked", async () => {
+    useSegments([revertedSegment]);
+    const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
+    renderTranscriptSegments();
+    await user.click(
+      screen.getByRole("button", {
+        name: "Reverted to the original text; view correction history",
+      })
+    );
+    expect(
+      screen.getByRole("region", { name: /correction history/i })
+    ).toBeInTheDocument();
+  });
+
+  it("opens the history panel from the keyboard", async () => {
+    useSegments([revertedSegment]);
+    const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
+    renderTranscriptSegments();
+    screen
+      .getByRole("button", {
+        name: "Reverted to the original text; view correction history",
+      })
+      .focus();
+    await user.keyboard("{Enter}");
+    expect(
+      screen.getByRole("region", { name: /correction history/i })
     ).toBeInTheDocument();
   });
 });

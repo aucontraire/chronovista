@@ -256,3 +256,54 @@ def test_finalize_false_appears_only_in_the_batch_service() -> None:
             ):
                 outside.append((module, node.lineno))
     assert not outside, outside
+
+
+CORRECTION = "services/transcript_correction_service.py"
+
+
+def _first_awaited_call(function: ast.AST) -> str:
+    for node in ast.walk(function):
+        if isinstance(node, ast.Await) and isinstance(node.value, ast.Call):
+            func = node.value.func
+            return (
+                func.attr
+                if isinstance(func, ast.Attribute)
+                else getattr(func, "id", "")
+            )
+    return ""
+
+
+def test_history_writers_lock_the_segment_before_anything_else() -> None:
+    """Feature 125 (FR-007, P1 amended): ``apply_correction`` and ``revert_correction``
+    lock the segment before any read or write, so two writers of one history run in
+    turn and segments come before scopes. Mutation: move ``lock_for_history`` below
+    the segment read (or delete it); this goes red."""
+    functions = {f.name: f for f in _functions(_tree(CORRECTION))}
+    for name in ("apply_correction", "revert_correction"):
+        assert _first_awaited_call(functions[name]) == "lock_for_history", name
+
+
+def test_every_batch_chunk_locks_its_segments_before_scopes_and_writes() -> None:
+    """Feature 125 (FR-007): every chunk loop passes ``lock_segment`` and locks before
+    its first item; every other batch function that writes a history or marks a scope
+    locks first. A chunk that took S1, then a scope, then S2 deadlocked with a single
+    correction on S2 (T019). Mutation: drop ``lock_segment=`` from a loop call, or the
+    up-front lock in ``apply_to_segments``; this goes red."""
+    tree = _tree(BATCH)
+    loop_calls = _calls(tree, "_process_in_batches")
+    assert loop_calls
+    assert all(any(k.arg == "lock_segment" for k in c.keywords) for c in loop_calls)
+
+    # Callbacks handed to the loop run inside a chunk that already locked them.
+    handed = {a.id for c in loop_calls for a in c.args if isinstance(a, ast.Name)}
+    problems = []
+    for function in _functions(tree):
+        if function.name in handed:
+            continue
+        events = [e for e in _events(function) if e[2] in ("S", "W")]
+        if not events:
+            continue
+        locks = [c.lineno for c in _calls(function, "lock_for_history")]
+        if not locks or min(locks) > events[0][0]:
+            problems.append(f"{function.name}:{events[0][0]}")
+    assert not problems, problems

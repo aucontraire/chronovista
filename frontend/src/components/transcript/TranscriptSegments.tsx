@@ -37,6 +37,8 @@ import { useVirtualizer } from "@tanstack/react-virtual";
 import { useTranscriptSegments } from "../../hooks/useTranscriptSegments";
 import { useCorrectSegment } from "../../hooks/useCorrectSegment";
 import { useRevertSegment } from "../../hooks/useRevertSegment";
+import { useRevertPreview } from "../../hooks/useRevertPreview";
+import { isApiError } from "../../api/config";
 import { useSegmentCorrectionHistory } from "../../hooks/useSegmentCorrectionHistory";
 import { usePrefersReducedMotion } from "../../hooks/usePrefersReducedMotion";
 import { formatTimestamp } from "../../utils/formatTimestamp";
@@ -58,6 +60,8 @@ import {
   CorrectionBadge,
   SegmentEditForm,
   RevertConfirmation,
+  revertQuestion,
+  type RevertConfirmationView,
   CorrectionHistoryPanel,
 } from "./corrections";
 
@@ -154,6 +158,8 @@ interface EditModeProps {
   editButtonRef: React.RefObject<HTMLButtonElement | null>;
   // Revert workflow props (T026)
   revertIsPending: boolean;
+  /** Where the revert lands, for the open confirmation (Feature 125) */
+  revertView: RevertConfirmationView;
   onRevert: (segmentId: number) => void;
   onRevertConfirm: () => void;
   onRevertCancel: () => void;
@@ -190,6 +196,7 @@ function SegmentItem({
   onCancel,
   editButtonRef,
   revertIsPending,
+  revertView,
   onRevert,
   onRevertConfirm,
   onRevertCancel,
@@ -325,6 +332,7 @@ function SegmentItem({
           ) : isConfirmingRevert ? (
             /* Inline revert confirmation row — shown instead of text when confirming revert */
             <RevertConfirmation
+              view={revertView}
               isPending={revertIsPending}
               onConfirm={onRevertConfirm}
               onCancel={onRevertCancel}
@@ -348,11 +356,12 @@ function SegmentItem({
                 )}
               </p>
 
-              {/* Correction badge — renders only when segment has an active correction (Feature 035) */}
+              {/* Correction badge — Corrected when a correction is in effect, Reverted when all were undone (Features 035, 125) */}
               <CorrectionBadge
                 hasCorrection={segment.has_correction}
                 correctionCount={segment.correction_count}
                 correctedAt={segment.corrected_at}
+                onViewHistory={() => onHistory(segment.id)}
               />
             </div>
           )}
@@ -911,6 +920,53 @@ export function TranscriptSegments({
   /** Mutation hook for reverting corrections (T026) */
   const revertSegment = useRevertSegment(videoId, languageCode);
 
+  /** True once the revert POST reported that the history must be repaired first (Feature 125) */
+  const [revertRepairSegmentId, setRevertRepairSegmentId] = useState<number | null>(null);
+
+  /** Where the revert lands — fetched only while the confirmation is open (Feature 125, FR-008) */
+  const confirmingSegmentId =
+    editState.mode === "confirming-revert" ? editState.segmentId : 0;
+  const revertPreview = useRevertPreview(videoId, languageCode, confirmingSegmentId, {
+    enabled: editState.mode === "confirming-revert",
+  });
+
+  const revertView: RevertConfirmationView = (() => {
+    // The 409 applies only to the segment whose POST returned it
+    if (revertRepairSegmentId !== null && revertRepairSegmentId === confirmingSegmentId) {
+      return { kind: "needs-repair" };
+    }
+    // Error before data: TanStack v5 keeps stale data after a failed refetch,
+    // which would otherwise hide a 409 behind the old destination.
+    if (revertPreview.isError) {
+      const err: unknown = revertPreview.error;
+      if (isApiError(err) && err.code === "CORRECTION_HISTORY_NEEDS_REPAIR") {
+        return { kind: "needs-repair" };
+      }
+      if (isApiError(err) && err.code === "NO_ACTIVE_CORRECTION") {
+        return { kind: "nothing-to-revert" };
+      }
+      return { kind: "unknown" };
+    }
+    if (revertPreview.data) {
+      return { kind: revertPreview.data.data.target, text: revertPreview.data.data.text };
+    }
+    return { kind: "loading" };
+  })();
+
+  // Announce where the revert lands through the existing live region (US-8)
+  const revertAnnouncement =
+    editState.mode === "confirming-revert" &&
+    revertView.kind !== "loading" &&
+    !revertSegment.isPending
+      ? revertQuestion(revertView)
+      : "";
+  useEffect(() => {
+    if (!revertAnnouncement) return;
+    setCorrectionAnnouncement(`${revertAnnouncement} Press Escape to cancel.`);
+    const timer = setTimeout(() => setCorrectionAnnouncement(""), 3000);
+    return () => clearTimeout(timer);
+  }, [revertAnnouncement]);
+
   /** Query hook for correction history panel (T029) */
   const historySegmentId =
     editState.mode === "history" ? editState.segmentId : 0;
@@ -1364,9 +1420,9 @@ export function TranscriptSegments({
   const handleRevert = useCallback((segmentId: number) => {
     setEditState({ mode: "confirming-revert", segmentId });
     setCorrectionError(null);
-    // US-8: Announce revert confirmation request to screen readers
-    setCorrectionAnnouncement("Revert correction? Press Escape to cancel.");
-    setTimeout(() => setCorrectionAnnouncement(""), 3000);
+    setRevertRepairSegmentId(null);
+    // US-8: The destination wording is announced by the effect on revertView
+    // once the preview resolves (neutral until then).
   }, []);
 
   /**
@@ -1391,6 +1447,12 @@ export function TranscriptSegments({
           setTimeout(() => editButtonRef.current?.focus(), 0);
         },
         onError: (error) => {
+          // Feature 125: the history must be repaired first — keep the
+          // confirmation open and explain, instead of the auto-dismissed error.
+          if (isApiError(error) && error.code === "CORRECTION_HISTORY_NEEDS_REPAIR") {
+            setRevertRepairSegmentId(segmentId);
+            return;
+          }
           const message =
             error instanceof Error
               ? error.message
@@ -1473,6 +1535,7 @@ export function TranscriptSegments({
     onCancel: handleCancel,
     editButtonRef,
     revertIsPending: revertSegment.isPending,
+    revertView,
     onRevert: handleRevert,
     onRevertConfirm: handleRevertConfirm,
     onRevertCancel: handleRevertCancel,

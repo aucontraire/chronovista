@@ -78,6 +78,8 @@ def _service_with_mocks(
     )
     svc._create_entity_mentions_for_segment = AsyncMock()  # type: ignore[method-assign]
     # Feature 120: the single-segment commit point finalizes the transcripts.
+    # Feature 125: apply_to_segments locks its segments before its first write.
+    svc._segment_repo.lock_for_history = AsyncMock()  # type: ignore[attr-defined]
     svc._segment_repo.finalize_transcripts = AsyncMock(  # type: ignore[attr-defined]
         return_value=FinalizeResult(changed={})
     )

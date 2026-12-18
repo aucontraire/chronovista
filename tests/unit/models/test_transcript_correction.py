@@ -18,7 +18,7 @@ from hypothesis import strategies as st
 from pydantic import ValidationError
 from uuid_utils import uuid7
 
-from chronovista.models.enums import CorrectionType
+from chronovista.models.enums import REPAIR_NOTE, CorrectionType
 from chronovista.models.transcript_correction import (
     TranscriptCorrectionCreate,
     TranscriptCorrectionRead,
@@ -65,6 +65,12 @@ def _make_correction_create(**overrides: Any) -> TranscriptCorrectionCreate:
         "version_number": 1,
     }
     defaults.update(overrides)
+    # Feature 125: a well-formed revert links to the correction it undid.
+    if (
+        defaults["correction_type"] == CorrectionType.REVERT
+        and "reverts_correction_id" not in overrides
+    ):
+        defaults["reverts_correction_id"] = _make_uuid7()
     return TranscriptCorrectionCreate(**defaults)
 
 
@@ -743,3 +749,89 @@ class TestTranscriptCorrectionHypothesis:
         )
         assert correction.version_number == version_number
         assert correction.corrected_by_user_id == user_id
+
+
+# ---------------------------------------------------------------------------
+# Feature 125: the revert link and repair records
+# ---------------------------------------------------------------------------
+
+
+class TestRevertLink:
+    """The create model mirrors ``chk_transcript_corrections_revert_link``."""
+
+    def test_a_revert_with_a_link_is_valid(self) -> None:
+        """A revert carries the id of the correction it undid."""
+        target = _make_uuid7()
+        model = _make_correction_create(
+            correction_type=CorrectionType.REVERT, reverts_correction_id=target
+        )
+        assert model.reverts_correction_id == target
+
+    def test_a_revert_without_a_link_is_refused(self) -> None:
+        """Every new revert must say what it undid (FR-005)."""
+        with pytest.raises(ValidationError, match="must link"):
+            _make_correction_create(
+                correction_type=CorrectionType.REVERT, reverts_correction_id=None
+            )
+
+    @pytest.mark.parametrize(
+        "correction_type",
+        [t for t in CorrectionType if t is not CorrectionType.REVERT],
+    )
+    def test_a_link_on_a_non_revert_is_refused(
+        self, correction_type: CorrectionType
+    ) -> None:
+        """Only a revert undoes something."""
+        with pytest.raises(ValidationError, match="only a revert"):
+            _make_correction_create(
+                correction_type=correction_type, reverts_correction_id=_make_uuid7()
+            )
+
+    def test_an_unlinked_repair_record_is_valid(self) -> None:
+        """The repair's record documenting a reset carries the marker, no link."""
+        model = _make_correction_create(
+            correction_type=CorrectionType.REVERT,
+            reverts_correction_id=None,
+            correction_note=REPAIR_NOTE,
+        )
+        assert model.reverts_correction_id is None
+
+    def test_a_repair_record_may_leave_the_text_unchanged(self) -> None:
+        """A linked repair revert of a duplicate copy changes no text."""
+        model = _make_correction_create(
+            correction_type=CorrectionType.REVERT,
+            original_text="beta",
+            corrected_text="beta",
+            correction_note=REPAIR_NOTE,
+        )
+        assert model.original_text == model.corrected_text
+
+    def test_a_revert_may_leave_the_text_unchanged(self) -> None:
+        """A revert to a raw text that was rewritten to equal the correction (#293)
+        changes whether the segment is corrected, not its text."""
+        model = _make_correction_create(
+            correction_type=CorrectionType.REVERT,
+            original_text="beta",
+            corrected_text="beta",
+        )
+        assert model.original_text == model.corrected_text
+
+    def test_a_non_repair_record_may_not_leave_the_text_unchanged(self) -> None:
+        """The no-op rule still holds for every correction that is not a revert."""
+        with pytest.raises(ValidationError, match="no-op corrections"):
+            _make_correction_create(original_text="beta", corrected_text="beta")
+
+    def test_the_read_model_accepts_an_unlinked_legacy_revert(self) -> None:
+        """Reverts written before Feature 125 have no link until the repair runs."""
+        model = TranscriptCorrectionRead(
+            id=_make_uuid7(),
+            corrected_at=datetime.now(UTC),
+            video_id=_VALID_VIDEO_ID,
+            language_code=_VALID_LANGUAGE_CODE,
+            segment_id=1,
+            correction_type=CorrectionType.REVERT,
+            original_text="beta",
+            corrected_text="alpha",
+            version_number=2,
+        )
+        assert model.reverts_correction_id is None

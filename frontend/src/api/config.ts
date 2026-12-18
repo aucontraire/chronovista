@@ -150,16 +150,28 @@ export async function apiFetch<T>(
       // client-correctable rejection can say WHICH value was rejected.
       // Best-effort: a non-JSON or empty body simply leaves `detail` unset.
       let detail: string | undefined;
+      let code: string | undefined;
       try {
-        const body = (await response.clone().json()) as { detail?: unknown };
+        const body = (await response.clone().json()) as {
+          detail?: unknown;
+          code?: unknown;
+        };
         if (typeof body.detail === "string") {
           detail = body.detail;
         }
+        if (typeof body.code === "string") {
+          code = body.code;
+        }
       } catch {
         detail = undefined;
+        code = undefined;
       }
       const apiError = createApiError(null, response);
-      throw detail === undefined ? apiError : { ...apiError, detail };
+      throw {
+        ...apiError,
+        ...(detail === undefined ? {} : { detail }),
+        ...(code === undefined ? {} : { code }),
+      };
     }
 
     // HTTP 204 No Content (and 205 Reset Content) have no body.

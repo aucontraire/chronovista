@@ -37,8 +37,10 @@ import pytest
 from chronovista.db.models import TranscriptCorrection as TranscriptCorrectionDB
 from chronovista.db.models import TranscriptSegment as TranscriptSegmentDB
 from chronovista.db.models import VideoTranscript as VideoTranscriptDB
+from chronovista.db.transcript_rules import UndoRecord
 from chronovista.models.enums import CorrectionType
 from chronovista.models.transcript_correction import TranscriptCorrectionCreate
+from chronovista.repositories.transcript_correction_repository import undo_record
 
 # ---------------------------------------------------------------------------
 # CRITICAL: Module-level asyncio marker ensures async tests run properly
@@ -107,8 +109,33 @@ def _make_correction_record(
     rec.corrected_text = corrected_text
     rec.corrected_by_user_id = corrected_by_user_id
     rec.correction_type = correction_type
+    rec.correction_note = None
+    rec.reverts_correction_id = None
     rec.corrected_at = datetime.now(UTC)
     return rec
+
+
+def _history_under(v_n: MagicMock, segment: MagicMock) -> list[UndoRecord]:
+    """The segment's whole history with ``v_n`` on top, as the revert reads it
+    (Feature 125: the revert reads the whole history, not only the newest record).
+
+    The records below ``v_n`` chain from the segment's original text to ``v_n``'s
+    before text, so the undo rule sees a consistent stack."""
+    below: list[MagicMock] = []
+    before = segment.text
+    for version in range(1, v_n.version_number):
+        after = (
+            v_n.original_text
+            if version == v_n.version_number - 1
+            else f"step {version}"
+        )
+        below.append(
+            _make_correction_record(
+                version_number=version, original_text=before, corrected_text=after
+            )
+        )
+        before = after
+    return [undo_record(r) for r in [*below, v_n]]
 
 
 def _assert_finalized(segment_repo: AsyncMock, key: tuple[str, str]) -> datetime:
@@ -951,13 +978,14 @@ class TestRevertCorrection:
     """
     Tests for TranscriptCorrectionService.revert_correction.
 
-    Contract (service-contracts.md):
-    - Fetch V_N (latest audit record for segment by version_number)
-    - If V_N.version_number == 1: set corrected_text=None, has_correction=False
-    - If V_N.version_number > 1: set corrected_text=V_N.original_text, has_correction=True
-    - Create revert audit record: correction_type='revert',
-        original_text=V_N.corrected_text, corrected_text=V_N.original_text,
-        version_number=V_N.version_number+1
+    Contract (Feature 125, #431 — a revert is an editor's undo). V_N below is the
+    correction on top of the undo stack, read from the segment's whole history
+    (``get_undo_history``), not the newest record of any kind:
+    - Nothing else in effect below V_N: set corrected_text=None, has_correction=False
+    - Another correction below V_N: set corrected_text=V_N.original_text, has_correction=True
+    - Create revert audit record: correction_type='revert', linked to V_N,
+        original_text=the segment's text now, corrected_text=V_N.original_text,
+        version_number=highest version + 1
     - If revert-to-original: decrement correction_count, recompute has_corrections
     - If revert-to-prior: correction_count unchanged, has_corrections=True
     - Always: update last_corrected_at=now() (FR-014c)
@@ -1012,7 +1040,9 @@ class TestRevertCorrection:
 
         mock_segment_repo.get.return_value = segment
         mock_transcript_repo.get.return_value = transcript
-        mock_correction_repo.get_by_segment.return_value = [v_n]
+        mock_correction_repo.get_undo_history.return_value = _history_under(
+            v_n, segment
+        )
         mock_correction_repo.create.return_value = revert_record
         # Simulate EXISTS scan returning False (no other corrected segments)
         _exists_result_mock = MagicMock()
@@ -1066,7 +1096,9 @@ class TestRevertCorrection:
 
         mock_segment_repo.get.return_value = segment
         mock_transcript_repo.get.return_value = transcript
-        mock_correction_repo.get_by_segment.return_value = [v_n]
+        mock_correction_repo.get_undo_history.return_value = _history_under(
+            v_n, segment
+        )
         mock_correction_repo.create.return_value = revert_record
         _exists_result_mock = MagicMock()
         _exists_result_mock.scalar_one.return_value = False
@@ -1117,7 +1149,9 @@ class TestRevertCorrection:
 
         mock_segment_repo.get.return_value = segment
         mock_transcript_repo.get.return_value = transcript
-        mock_correction_repo.get_by_segment.return_value = [v_n]
+        mock_correction_repo.get_undo_history.return_value = _history_under(
+            v_n, segment
+        )
         mock_correction_repo.create.return_value = revert_record
         # EXISTS scan returns False — no other corrected segments remain
         _exists_result_mock = MagicMock()
@@ -1163,7 +1197,9 @@ class TestRevertCorrection:
 
         mock_segment_repo.get.return_value = segment
         mock_transcript_repo.get.return_value = transcript
-        mock_correction_repo.get_by_segment.return_value = [v_n]
+        mock_correction_repo.get_undo_history.return_value = _history_under(
+            v_n, segment
+        )
         mock_correction_repo.create.return_value = revert_record
         # EXISTS scan returns True — another segment still has a correction
         _exists_result_mock = MagicMock()
@@ -1218,7 +1254,9 @@ class TestRevertCorrection:
 
         mock_segment_repo.get.return_value = segment
         mock_transcript_repo.get.return_value = transcript
-        mock_correction_repo.get_by_segment.return_value = [v_n]
+        mock_correction_repo.get_undo_history.return_value = _history_under(
+            v_n, segment
+        )
         mock_correction_repo.create.return_value = revert_record
 
         await service.revert_correction(mock_session, segment_id=1)
@@ -1268,7 +1306,9 @@ class TestRevertCorrection:
 
         mock_segment_repo.get.return_value = segment
         mock_transcript_repo.get.return_value = transcript
-        mock_correction_repo.get_by_segment.return_value = [v_n]
+        mock_correction_repo.get_undo_history.return_value = _history_under(
+            v_n, segment
+        )
         mock_correction_repo.create.return_value = revert_record
 
         await service.revert_correction(mock_session, segment_id=1)
@@ -1316,7 +1356,9 @@ class TestRevertCorrection:
 
         mock_segment_repo.get.return_value = segment
         mock_transcript_repo.get.return_value = transcript
-        mock_correction_repo.get_by_segment.return_value = [v_n]
+        mock_correction_repo.get_undo_history.return_value = _history_under(
+            v_n, segment
+        )
         mock_correction_repo.create.return_value = revert_record
         _exists_result_mock = MagicMock()
         _exists_result_mock.scalar_one.return_value = False
@@ -1458,7 +1500,9 @@ class TestRevertCorrection:
 
         mock_segment_repo.get.return_value = segment
         mock_transcript_repo.get.return_value = transcript
-        mock_correction_repo.get_by_segment.return_value = [v_n]
+        mock_correction_repo.get_undo_history.return_value = _history_under(
+            v_n, segment
+        )
         mock_correction_repo.create.return_value = revert_record
         _exists_result_mock = MagicMock()
         _exists_result_mock.scalar_one.return_value = False
@@ -1506,7 +1550,9 @@ class TestRevertCorrection:
 
         mock_segment_repo.get.return_value = segment
         mock_transcript_repo.get.return_value = transcript
-        mock_correction_repo.get_by_segment.return_value = [v_n]
+        mock_correction_repo.get_undo_history.return_value = _history_under(
+            v_n, segment
+        )
         mock_correction_repo.create.return_value = revert_record
         _exists_result_mock = MagicMock()
         _exists_result_mock.scalar_one.return_value = False
@@ -1556,7 +1602,9 @@ class TestRevertCorrection:
 
         mock_segment_repo.get.return_value = segment
         mock_transcript_repo.get.return_value = transcript
-        mock_correction_repo.get_by_segment.return_value = [v_n]
+        mock_correction_repo.get_undo_history.return_value = _history_under(
+            v_n, segment
+        )
         mock_correction_repo.create.return_value = expected_revert_record
         _exists_result_mock = MagicMock()
         _exists_result_mock.scalar_one.return_value = False
@@ -1725,15 +1773,129 @@ class TestFinalizeFlag:
         mock_transcript_repo: AsyncMock,
         mock_correction_repo: AsyncMock,
     ) -> None:
-        mock_segment_repo.get.return_value = _make_segment(
-            corrected_text="fixed", has_correction=True
-        )
+        segment = _make_segment(corrected_text="fixed", has_correction=True)
+        mock_segment_repo.get.return_value = segment
         mock_transcript_repo.get.return_value = _make_transcript()
-        mock_correction_repo.get_by_segment.return_value = [
-            _make_correction_record(version_number=1)
-        ]
+        mock_correction_repo.get_undo_history.return_value = _history_under(
+            _make_correction_record(
+                version_number=1, original_text=segment.text, corrected_text="fixed"
+            ),
+            segment,
+        )
         mock_correction_repo.create.return_value = _make_correction_record()
 
         await service.revert_correction(mock_session, segment_id=1, finalize=False)
 
         mock_segment_repo.finalize_transcripts.assert_not_awaited()
+
+
+class TestWriteSegmentState:
+    """``_write_segment_state`` writes both columns a segment's state lives in, in both
+    directions (Cross-Feature Data Contract: every reader of a segment's text reads
+    ``has_correction`` and ``corrected_text`` together, through the M4 home)."""
+
+    @pytest.mark.parametrize(
+        ("corrected_text", "has_correction"),
+        [(None, False), ("beta", True)],
+        ids=["to-original", "to-previous-correction"],
+    )
+    async def test_both_columns_are_written(
+        self,
+        service: Any,
+        mock_session: AsyncMock,
+        mock_segment_repo: AsyncMock,
+        corrected_text: str | None,
+        has_correction: bool,
+    ) -> None:
+        segment = _make_segment(
+            text="alpha", corrected_text="gamma", has_correction=True
+        )
+
+        await service._write_segment_state(
+            mock_session,
+            segment,
+            corrected_text=corrected_text,
+            has_correction=has_correction,
+            old_text="gamma",
+            undone_correction_ids=[],
+            finalize=True,
+        )
+
+        assert segment.corrected_text == corrected_text
+        assert segment.has_correction is has_correction
+        mock_session.flush.assert_awaited()
+        _assert_finalized(mock_segment_repo, (segment.video_id, segment.language_code))
+
+
+class TestPlanHistoryRepair:
+    """The repair's pure planner, on production's shapes (Feature 125, hashed shapes
+    measured 2026-12-18; placeholder texts here). Kept pure so the dry run and the
+    real run plan identically (D2)."""
+
+    @staticmethod
+    def _r(
+        n: int,
+        version: int,
+        before: str,
+        after: str,
+        *,
+        revert: bool = False,
+        link: int | None = None,
+        repair: bool = False,
+    ) -> UndoRecord:
+        return UndoRecord(
+            id=uuid.UUID(int=n),
+            segment_id=1,
+            version_number=version,
+            is_revert=revert,
+            is_repair=repair,
+            reverts_correction_id=uuid.UUID(int=link) if link else None,
+            original_text=before,
+            corrected_text=after,
+        )
+
+    def _plan(self, history: list[UndoRecord], current: str) -> Any:
+        from chronovista.services.transcript_correction_service import (
+            _plan_history_repair,
+        )
+
+        return _plan_history_repair(
+            history, original_text="alpha", current_text=current, owners=set()
+        )
+
+    def test_the_toggled_segment_keeps_its_final_text(self) -> None:
+        r = self._r
+        plan = self._plan(
+            [
+                r(1, 1, "alpha", "beta"),
+                r(2, 2, "beta", "gamma"),
+                r(3, 3, "gamma", "beta", revert=True),
+                r(4, 4, "beta", "gamma", revert=True),
+                r(5, 5, "gamma", "alpha", revert=True),
+            ],
+            "alpha",
+        )
+        assert [(a.int, b.int) for a, b in plan.links] == [(3, 2), (5, 1)]
+        assert [m.int for m in plan.marks] == [4]
+        assert plan.state is not None and plan.state.expected_corrected is False
+
+    def test_a_lost_update_is_superseded(self) -> None:
+        r = self._r
+        plan = self._plan(
+            [r(1, 1, "alpha", "beta"), r(2, 2, "alpha", "gamma")], "gamma"
+        )
+        assert {k.int: v.int for k, v in plan.keep_for.items()} == {1: 2}
+        assert plan.state is not None and plan.state.expected_text == "gamma"
+
+    def test_a_repaired_duplicate_is_not_planned_again(self) -> None:
+        """D3: the copy a repair revert already undid is not a duplicate any more."""
+        r = self._r
+        plan = self._plan(
+            [
+                r(1, 1, "alpha", "beta"),
+                r(2, 1, "alpha", "beta"),
+                r(3, 2, "beta", "beta", revert=True, link=2, repair=True),
+            ],
+            "beta",
+        )
+        assert (plan.keep_for, plan.links, plan.unlinkable) == ({}, (), 0)

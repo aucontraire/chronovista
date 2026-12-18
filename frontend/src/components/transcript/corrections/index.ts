@@ -10,7 +10,8 @@ export { CorrectionBadge } from "./CorrectionBadge";
 export { SegmentEditForm } from "./SegmentEditForm";
 
 // Phase 6: Revert confirmation
-export { RevertConfirmation } from "./RevertConfirmation";
+export { RevertConfirmation, revertQuestion } from "./RevertConfirmation";
+export type { RevertConfirmationView } from "./RevertConfirmation";
 
 // Phase 7: History panel
 export { CorrectionHistoryPanel } from "./CorrectionHistoryPanel";

@@ -12,25 +12,37 @@ FR-018, NFR-005).
 from __future__ import annotations
 
 import datetime
+from collections.abc import Collection
 from typing import Any
 from uuid import UUID
 
-from sqlalchemy import and_, case, distinct, func, or_, select
+from sqlalchemy import and_, case, distinct, func, or_, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from chronovista.db.models import TranscriptCorrection as TranscriptCorrectionDB
 from chronovista.db.models import TranscriptSegment as TranscriptSegmentDB
 from chronovista.db.models import Video as VideoDB
-from chronovista.db.transcript_rules import effective_text_sql, language_code_matches
+from chronovista.db.transcript_rules import (
+    UndoRecord,
+    correction_undo_state,
+    effective_text_sql,
+    language_code_matches,
+    segment_agrees_with_history,
+)
 from chronovista.models.batch_correction_models import (
     BatchListItem,
     CorrectionPattern,
     TypeCount,
     VideoCount,
 )
-from chronovista.models.enums import CorrectionType
+from chronovista.models.enums import REPAIR_NOTE, CorrectionType
 from chronovista.models.transcript_correction import TranscriptCorrectionCreate
 from chronovista.repositories.base import BaseSQLAlchemyRepository
+from chronovista.utils.text import normalize_segment_text
+
+#: Ids per statement for Feature 125's bulk reads (asyncpg caps a statement at 32,767
+#: parameters). Shared by the history reads here and the repair's mention lookups.
+ID_CHUNK = 5_000
 
 
 class TranscriptCorrectionRepository(
@@ -853,6 +865,49 @@ class TranscriptCorrectionRepository(
         versions = result.scalars().all()
         return max(versions) if versions else 0
 
+    async def get_undo_history(
+        self,
+        session: AsyncSession,
+        video_id: str,
+        language_code: str,
+        segment_id: int,
+    ) -> list[UndoRecord]:
+        """Return every correction record of one segment, as the undo rule reads them.
+
+        Ordered by version, then id (UUIDv7, creation order). Takes no lock: a writer
+        holds the segment's lock (``TranscriptSegmentRepository.lock_for_history``)
+        before calling this, and readers (the history API, the revert preview, dry
+        runs) must never block a writer (Feature 125).
+
+        Parameters
+        ----------
+        session : AsyncSession
+            Database session.
+        video_id : str
+            YouTube video ID, as stored.
+        language_code : str
+            The transcript's stored language code, compared exactly (T2: this is a
+            row's own key, not a code from outside).
+        segment_id : int
+            FK to transcript_segments.id.
+
+        Returns
+        -------
+        list[UndoRecord]
+            The segment's records, oldest first.
+        """
+        stmt = (
+            select(TranscriptCorrectionDB)
+            .where(
+                TranscriptCorrectionDB.video_id == video_id,
+                TranscriptCorrectionDB.language_code == language_code,
+                TranscriptCorrectionDB.segment_id == segment_id,
+            )
+            .order_by(TranscriptCorrectionDB.version_number, TranscriptCorrectionDB.id)
+        )
+        rows = (await session.execute(stmt)).scalars().all()
+        return [undo_record(row) for row in rows]
+
     async def get_correction_metadata(
         self, session: AsyncSession, segment_ids: list[int]
     ) -> dict[int, tuple[datetime.datetime | None, int]]:
@@ -895,5 +950,275 @@ class TranscriptCorrectionRepository(
             for row in result.all()
         }
 
+    async def history_state_violations(self, session: AsyncSession) -> set[str]:
+        """Segments whose stored state is not what their history derives (T8).
 
-__all__ = ["TranscriptCorrectionRepository"]
+        For every segment with a correction history, the undo rule
+        (``correction_undo_state``) derives whether it should be corrected and with
+        which text. A segment is reported when its stored ``has_correction`` or
+        ``corrected_text`` differs, or when its history needs
+        ``corrections repair-history`` (Feature 125, #431).
+
+        Parameters
+        ----------
+        session : AsyncSession
+            Database session (the audit's read-only snapshot).
+
+        Returns
+        -------
+        set[str]
+            The violating segments' ids.
+        """
+        violations: set[str] = set()
+        for segment_id, (raw_text, has_correction, corrected_text, history) in (
+            await self.segment_histories(session, None)
+        ).items():
+            state = correction_undo_state(history, original_text=raw_text)
+            if not segment_agrees_with_history(
+                state,
+                has_correction=has_correction,
+                corrected_text=corrected_text,
+                fold=normalize_segment_text,
+            ):
+                violations.add(str(segment_id))
+        return violations
+
+    async def undone_correction_ids(
+        self, session: AsyncSession, segment_ids: Collection[int]
+    ) -> set[UUID]:
+        """The corrections of these segments that a revert has undone (Feature 125).
+
+        Judged by the undo rule over each segment's whole history, so a filtered
+        export marks a correction undone even when the revert that undid it is
+        outside the filter (FR-022).
+
+        Parameters
+        ----------
+        session : AsyncSession
+            Database session.
+        segment_ids : Collection[int]
+            The segments whose corrections are asked about.
+
+        Returns
+        -------
+        set[UUID]
+            Ids of their undone corrections.
+        """
+        undone: set[UUID] = set()
+        for raw_text, _flag, _corrected, history in (
+            await self.segment_histories(session, segment_ids)
+        ).values():
+            undone |= correction_undo_state(history, original_text=raw_text).undone
+        return undone
+
+    async def revert_link_constraint_is_valid(self, session: AsyncSession) -> bool:
+        """Whether ``chk_transcript_corrections_revert_link`` has been validated.
+
+        Parameters
+        ----------
+        session : AsyncSession
+            Database session.
+
+        Returns
+        -------
+        bool
+            True once validated; False while ``NOT VALID`` or when absent.
+        """
+        result = await session.execute(
+            text(
+                "SELECT convalidated FROM pg_constraint "
+                "WHERE conname = 'chk_transcript_corrections_revert_link'"
+            )
+        )
+        return bool(result.scalar_one_or_none())
+
+    async def unlinked_revert_count(self, session: AsyncSession) -> int:
+        """Reverts the revert-link check would refuse: no link and no repair note.
+
+        Parameters
+        ----------
+        session : AsyncSession
+            Database session.
+
+        Returns
+        -------
+        int
+            How many such rows remain; validation succeeds only at zero.
+        """
+        result = await session.execute(
+            select(func.count())
+            .select_from(TranscriptCorrectionDB)
+            .where(
+                TranscriptCorrectionDB.correction_type == CorrectionType.REVERT.value,
+                TranscriptCorrectionDB.reverts_correction_id.is_(None),
+                TranscriptCorrectionDB.correction_note.is_distinct_from(REPAIR_NOTE),
+            )
+        )
+        return int(result.scalar_one())
+
+    async def validate_revert_link_constraint(self, session: AsyncSession) -> None:
+        """Validate the check the migration added NOT VALID (Feature 125, R4).
+
+        Parameters
+        ----------
+        session : AsyncSession
+            Database session; the caller commits. Fails if any row still breaks
+            the check.
+        """
+        await session.execute(
+            text(
+                "ALTER TABLE transcript_corrections "
+                "VALIDATE CONSTRAINT chk_transcript_corrections_revert_link"
+            )
+        )
+
+    async def mark_revert_as_repair(
+        self, session: AsyncSession, *, revert_id: UUID
+    ) -> bool:
+        """Keep a pre-125 revert that undid a revert as a repair record (Feature 125).
+
+        Such a revert (the old toggle, #431) has nothing the undo model can link it
+        to; given the repair note, the undo rule leaves it out of the stack and the
+        check constraint accepts it. Only a revert with no note and no link is
+        marked, so no note is ever overwritten.
+
+        Returns
+        -------
+        bool
+            Whether the revert was marked.
+        """
+        result = await session.execute(
+            update(TranscriptCorrectionDB)
+            .where(
+                TranscriptCorrectionDB.id == revert_id,
+                TranscriptCorrectionDB.correction_type == CorrectionType.REVERT.value,
+                TranscriptCorrectionDB.reverts_correction_id.is_(None),
+                TranscriptCorrectionDB.correction_note.is_(None),
+            )
+            .values(correction_note=REPAIR_NOTE)
+        )
+        return bool(result.rowcount)
+
+    async def link_revert(
+        self, session: AsyncSession, *, revert_id: UUID, correction_id: UUID
+    ) -> bool:
+        """Record on a revert written before Feature 125 which correction it undid.
+
+        The one update the append-only history allows, made only by
+        ``corrections repair-history`` (Feature 125, FR-015). The partial unique
+        index refuses a second link to one correction.
+
+        Parameters
+        ----------
+        session : AsyncSession
+            Database session (the caller holds the segment's lock and commits).
+        revert_id : UUID
+            The revert, which must have no link yet.
+        correction_id : UUID
+            The correction it undid.
+
+        Returns
+        -------
+        bool
+            Whether the revert was linked (False when it already had a link).
+        """
+        result = await session.execute(
+            update(TranscriptCorrectionDB)
+            .where(
+                TranscriptCorrectionDB.id == revert_id,
+                TranscriptCorrectionDB.correction_type == CorrectionType.REVERT.value,
+                TranscriptCorrectionDB.reverts_correction_id.is_(None),
+            )
+            .values(reverts_correction_id=correction_id)
+        )
+        return bool(result.rowcount)
+
+    async def segment_histories(
+        self, session: AsyncSession, segment_ids: Collection[int] | None
+    ) -> dict[int, tuple[str, bool, str | None, list[UndoRecord]]]:
+        """Each segment's raw text, stored state and history (oldest first).
+
+        Parameters
+        ----------
+        session : AsyncSession
+            Database session.
+        segment_ids : Collection[int] | None
+            The segments to read, in chunks of ``ID_CHUNK``; None reads every
+            segment with a history.
+
+        Returns
+        -------
+        dict[int, tuple[str, bool, str | None, list[UndoRecord]]]
+            Per segment: raw text, ``has_correction``, ``corrected_text``, history.
+        """
+        stmt = (
+            select(
+                TranscriptCorrectionDB,
+                TranscriptSegmentDB.text,
+                TranscriptSegmentDB.has_correction,
+                TranscriptSegmentDB.corrected_text,
+            )
+            .join(
+                TranscriptSegmentDB,
+                TranscriptSegmentDB.id == TranscriptCorrectionDB.segment_id,
+            )
+            .order_by(
+                TranscriptCorrectionDB.segment_id,
+                TranscriptCorrectionDB.version_number,
+                TranscriptCorrectionDB.id,
+            )
+        )
+        if segment_ids is None:
+            statements = [stmt]
+        else:
+            ids = sorted(set(segment_ids))
+            statements = [
+                stmt.where(TranscriptCorrectionDB.segment_id.in_(ids[i : i + ID_CHUNK]))
+                for i in range(0, len(ids), ID_CHUNK)
+            ]
+        found: dict[int, tuple[str, bool, str | None, list[UndoRecord]]] = {}
+        for statement in statements:
+            for row, raw_text, has_correction, corrected_text in (
+                await session.execute(statement)
+            ).all():
+                segment_id = int(row.segment_id)
+                if segment_id not in found:
+                    found[segment_id] = (
+                        raw_text,
+                        bool(has_correction),
+                        corrected_text,
+                        [],
+                    )
+                found[segment_id][3].append(undo_record(row))
+        return found
+
+
+def undo_record(row: TranscriptCorrectionDB) -> UndoRecord:
+    """Convert a correction row into the undo rule's input (Feature 125).
+
+    The one place that decides what a revert and a repair record are, so the rule in
+    ``db/transcript_rules.py`` can stay free of application imports.
+
+    Parameters
+    ----------
+    row : TranscriptCorrectionDB
+        A ``transcript_corrections`` row.
+
+    Returns
+    -------
+    UndoRecord
+        The record as ``correction_undo_state`` reads it.
+    """
+    return UndoRecord(
+        id=row.id,
+        segment_id=row.segment_id,
+        version_number=row.version_number,
+        is_revert=row.correction_type == CorrectionType.REVERT.value,
+        is_repair=row.correction_note == REPAIR_NOTE,
+        reverts_correction_id=row.reverts_correction_id,
+        original_text=row.original_text,
+        corrected_text=row.corrected_text,
+    )
+
+
+__all__ = ["TranscriptCorrectionRepository", "undo_record"]

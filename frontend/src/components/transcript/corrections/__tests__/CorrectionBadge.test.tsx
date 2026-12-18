@@ -15,7 +15,8 @@
  */
 
 import { render, screen } from "@testing-library/react";
-import { describe, it, expect } from "vitest";
+import userEvent from "@testing-library/user-event";
+import { describe, it, expect, vi } from "vitest";
 import { CorrectionBadge } from "../CorrectionBadge";
 
 describe("CorrectionBadge", () => {
@@ -32,8 +33,8 @@ describe("CorrectionBadge", () => {
       expect(container.firstChild).toBeNull();
     });
 
-    it("renders nothing when hasCorrection is false even with correction data", () => {
-      const { container } = render(
+    it("never shows Corrected when hasCorrection is false, even with history", () => {
+      render(
         <CorrectionBadge
           hasCorrection={false}
           correctionCount={3}
@@ -41,7 +42,78 @@ describe("CorrectionBadge", () => {
         />
       );
 
+      expect(screen.queryByText("Corrected")).not.toBeInTheDocument();
+    });
+  });
+
+  describe("Reverted state (Feature 125)", () => {
+    it("shows Reverted when no correction is in effect but history exists", () => {
+      render(
+        <CorrectionBadge hasCorrection={false} correctionCount={2} correctedAt={null} />
+      );
+      expect(screen.getByText("Reverted")).toBeInTheDocument();
+      expect(screen.queryByText("Corrected")).not.toBeInTheDocument();
+    });
+
+    it("shows nothing for a never-touched segment", () => {
+      const { container } = render(
+        <CorrectionBadge hasCorrection={false} correctionCount={0} correctedAt={null} />
+      );
       expect(container.firstChild).toBeNull();
+    });
+
+    it("shows Corrected, not Reverted, while a correction is in effect", () => {
+      render(
+        <CorrectionBadge hasCorrection={true} correctionCount={3} correctedAt={null} />
+      );
+      expect(screen.getByText("Corrected")).toBeInTheDocument();
+      expect(screen.queryByText("Reverted")).not.toBeInTheDocument();
+    });
+
+    it("tooltip pluralises the change count", () => {
+      const { rerender } = render(
+        <CorrectionBadge hasCorrection={false} correctionCount={1} correctedAt={null} />
+      );
+      expect(screen.getByText("Reverted")).toHaveAttribute(
+        "title",
+        "Back to the original text. 1 change in history."
+      );
+      rerender(
+        <CorrectionBadge hasCorrection={false} correctionCount={4} correctedAt={null} />
+      );
+      expect(screen.getByText("Reverted")).toHaveAttribute(
+        "title",
+        "Back to the original text. 4 changes in history."
+      );
+    });
+
+    it("is a button with an accessible name that calls onViewHistory", async () => {
+      const onViewHistory = vi.fn();
+      render(
+        <CorrectionBadge
+          hasCorrection={false}
+          correctionCount={2}
+          correctedAt={null}
+          onViewHistory={onViewHistory}
+        />
+      );
+      const button = screen.getByRole("button", {
+        name: "Reverted to the original text; view correction history",
+      });
+      await userEvent.click(button);
+      expect(onViewHistory).toHaveBeenCalledTimes(1);
+    });
+
+    it("the Corrected badge is not a button", () => {
+      render(
+        <CorrectionBadge
+          hasCorrection={true}
+          correctionCount={2}
+          correctedAt={null}
+          onViewHistory={vi.fn()}
+        />
+      );
+      expect(screen.queryByRole("button")).not.toBeInTheDocument();
     });
   });
 

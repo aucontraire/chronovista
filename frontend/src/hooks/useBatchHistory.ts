@@ -40,6 +40,8 @@ interface BatchRevertApiResponse {
   data: {
     reverted_count: number;
     skipped_count: number;
+    skipped_corrected_again_count?: number;
+    skipped_needs_repair_count?: number;
   };
 }
 
@@ -93,6 +95,10 @@ export function useBatchHistory(limit = 20) {
 export interface BatchRevertResult {
   reverted_count: number;
   skipped_count: number;
+  /** Left unchanged because a later correction sits on top of the batch's (Feature 125). Not in skipped_count. */
+  skipped_corrected_again_count: number;
+  /** Left unchanged because the segment's history needs `corrections repair-history` (Feature 125). Not in skipped_count. */
+  skipped_needs_repair_count: number;
 }
 
 /**
@@ -129,7 +135,11 @@ export function useRevertBatch() {
         `/corrections/batch/${batchId}`,
         { method: "DELETE" }
       );
-      return envelope.data;
+      return {
+        ...envelope.data,
+        skipped_corrected_again_count: envelope.data.skipped_corrected_again_count ?? 0,
+        skipped_needs_repair_count: envelope.data.skipped_needs_repair_count ?? 0,
+      };
     },
 
     onSuccess: () => {

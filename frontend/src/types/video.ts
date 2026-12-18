@@ -205,4 +205,6 @@ export interface ApiError {
    * rather than a dead end (Feature 062, FR-016a).
    */
   detail?: string | undefined;
+  /** Machine-readable `code` from the RFC 7807 body, when the API supplies one. */
+  code?: string | undefined;
 }

@@ -12,6 +12,7 @@ isolation from other integration test files.
 
 from __future__ import annotations
 
+import uuid
 from collections.abc import AsyncGenerator
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
@@ -21,6 +22,7 @@ import pytest
 from httpx import AsyncClient
 from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
+from uuid_utils import uuid7
 
 from chronovista.db.models import (
     Channel as ChannelDB,
@@ -57,6 +59,14 @@ _LANGUAGE_CODE = "en"
 def _corrections_url(video_id: str, segment_id: int | str) -> str:
     """Return the corrections submit/list URL for a given video and segment."""
     return f"/api/v1/videos/{video_id}/transcript/segments/{segment_id}/corrections"
+
+
+def _preview_url(video_id: str, segment_id: int | str) -> str:
+    """Return the revert-preview URL (Feature 125) for a given video and segment."""
+    return (
+        f"/api/v1/videos/{video_id}/transcript/segments/{segment_id}"
+        "/corrections/revert-preview"
+    )
 
 
 def _revert_url(video_id: str, segment_id: int | str) -> str:
@@ -624,6 +634,115 @@ class TestRevertCorrection:
         # Segment should now reflect correction A's text
         assert segment_state["has_correction"] is True
         assert segment_state["effective_text"] == text_a
+
+    async def test_reverts_step_back_to_the_original_431(
+        self,
+        async_client: AsyncClient,
+        seed_test_data: dict[str, Any],
+    ) -> None:
+        """#431 through the API: two corrections, two reverts reach the original;
+        each revert response links the correction it undid; a third is refused."""
+        video_id = seed_test_data["video_id"]
+        segment_id = seed_test_data["segment_id"]
+        params = {"language_code": seed_test_data["language_code"]}
+
+        with patch("chronovista.api.deps.youtube_oauth") as mock_oauth:
+            mock_oauth.is_authenticated.return_value = True
+            ids = []
+            for text in ("the quick brown fox", "the quick brown fox!"):
+                resp = await async_client.post(
+                    _corrections_url(video_id, segment_id),
+                    params=params,
+                    json={"corrected_text": text, "correction_type": "spelling"},
+                )
+                assert resp.status_code == 201, resp.text
+                ids.append(resp.json()["data"]["correction"]["id"])
+
+            first = await async_client.post(
+                _revert_url(video_id, segment_id), params=params
+            )
+            second = await async_client.post(
+                _revert_url(video_id, segment_id), params=params
+            )
+            third = await async_client.post(
+                _revert_url(video_id, segment_id), params=params
+            )
+
+        assert first.status_code == 200, first.text
+        assert first.json()["data"]["correction"]["reverts_correction_id"] == ids[1]
+        assert first.json()["data"]["segment_state"] == {
+            "has_correction": True,
+            "effective_text": "the quick brown fox",
+        }
+        assert second.status_code == 200, second.text
+        assert second.json()["data"]["correction"]["reverts_correction_id"] == ids[0]
+        assert second.json()["data"]["segment_state"] == {
+            "has_correction": False,
+            "effective_text": seed_test_data["original_text"],
+        }
+        assert third.status_code == 422, third.text
+        assert third.json()["code"] == "NO_ACTIVE_CORRECTION"
+
+    async def test_revert_409_when_history_needs_repair(
+        self,
+        async_client: AsyncClient,
+        seed_test_data: dict[str, Any],
+        integration_session_factory: async_sessionmaker[AsyncSession],
+    ) -> None:
+        """FR-015a/FR-020: duplicate first records — 409 naming the repair command,
+        with no segment text or identifiers in the body, and nothing written."""
+        video_id = seed_test_data["video_id"]
+        segment_id = seed_test_data["segment_id"]
+        original = seed_test_data["original_text"]
+        async with integration_session_factory() as session:
+            for _ in range(2):
+                session.add(
+                    TranscriptCorrectionDB(
+                        id=uuid.UUID(bytes=uuid7().bytes),
+                        video_id=video_id,
+                        language_code="en",
+                        segment_id=segment_id,
+                        correction_type="spelling",
+                        original_text=original,
+                        corrected_text="the quick brown fox",
+                        version_number=1,
+                    )
+                )
+            segment = await session.get(TranscriptSegmentDB, segment_id)
+            assert segment is not None
+            segment.corrected_text = "the quick brown fox"
+            segment.has_correction = True
+            await session.commit()
+
+        with patch("chronovista.api.deps.youtube_oauth") as mock_oauth:
+            mock_oauth.is_authenticated.return_value = True
+            response = await async_client.post(
+                _revert_url(video_id, segment_id),
+                params={"language_code": "en"},
+            )
+
+        assert response.status_code == 409, response.text
+        body = response.json()
+        assert body["code"] == "CORRECTION_HISTORY_NEEDS_REPAIR"
+        assert "chronovista corrections repair-history" in body["detail"]
+        # ``instance`` echoes the request's own path (RFC 7807); the message does not
+        # repeat the video or the segment's text.
+        for private in (video_id, "quick brown fox"):
+            assert private not in body["detail"]
+            assert private not in body["title"]
+        async with integration_session_factory() as session:
+            records = (
+                (
+                    await session.execute(
+                        select(TranscriptCorrectionDB).where(
+                            TranscriptCorrectionDB.segment_id == segment_id
+                        )
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            assert len(records) == 2
 
     async def test_revert_404_nonexistent_video(
         self,
@@ -1316,6 +1435,134 @@ async def _corrections_for(
         return list(result.scalars().all())
 
 
+class TestRevertPreviewAndUndone:
+    """Feature 125 (US2): where a revert lands, and which corrections are undone.
+
+    Mutation: compute ``undone`` from the returned page only; the second page then
+    loses the flag and the paging test goes red. Mutation: make the preview's kind
+    ``original`` whenever the top is version 1 (the pre-125 reading); after
+    correct, correct, revert, correct the preview says "original" and goes red.
+    """
+
+    async def _post(
+        self, client: AsyncClient, url: str, data: dict[str, Any] | None = None
+    ) -> Any:
+        response = await client.post(url, params={"language_code": "en"}, json=data)
+        assert response.status_code in (200, 201), response.text
+        return response.json()["data"]
+
+    async def test_history_marks_undone_corrections_on_every_page(
+        self, async_client: AsyncClient, seed_test_data: dict[str, Any]
+    ) -> None:
+        video_id, segment_id = seed_test_data["video_id"], seed_test_data["segment_id"]
+        with patch("chronovista.api.deps.youtube_oauth") as mock_oauth:
+            mock_oauth.is_authenticated.return_value = True
+            first = await self._post(
+                async_client,
+                _corrections_url(video_id, segment_id),
+                {
+                    "corrected_text": "the quick brown fox",
+                    "correction_type": "spelling",
+                },
+            )
+            revert = await self._post(async_client, _revert_url(video_id, segment_id))
+            pages = [
+                await async_client.get(
+                    _corrections_url(video_id, segment_id),
+                    params={"language_code": "en", "limit": 1, "offset": offset},
+                )
+                for offset in (0, 1)
+            ]
+
+        items = [page.json()["data"][0] for page in pages]
+        by_id = {item["id"]: item for item in items}
+        assert by_id[first["correction"]["id"]]["undone"] is True
+        reverted = by_id[revert["correction"]["id"]]
+        assert reverted["undone"] is False
+        assert reverted["reverts_correction_id"] == first["correction"]["id"]
+
+    async def test_the_preview_says_where_the_revert_lands(
+        self, async_client: AsyncClient, seed_test_data: dict[str, Any]
+    ) -> None:
+        video_id, segment_id = seed_test_data["video_id"], seed_test_data["segment_id"]
+        original = seed_test_data["original_text"]
+        params = {"language_code": "en"}
+        with patch("chronovista.api.deps.youtube_oauth") as mock_oauth:
+            mock_oauth.is_authenticated.return_value = True
+            nothing = await async_client.get(
+                _preview_url(video_id, segment_id), params=params
+            )
+            for text in ("the quick brown fox", "the quick brown fox!"):
+                await self._post(
+                    async_client,
+                    _corrections_url(video_id, segment_id),
+                    {"corrected_text": text, "correction_type": "spelling"},
+                )
+            to_previous = await async_client.get(
+                _preview_url(video_id, segment_id), params=params
+            )
+            await self._post(async_client, _revert_url(video_id, segment_id))
+            to_original = await async_client.get(
+                _preview_url(video_id, segment_id), params=params
+            )
+            await self._post(async_client, _revert_url(video_id, segment_id))
+            await self._post(
+                async_client,
+                _corrections_url(video_id, segment_id),
+                {"corrected_text": "the quick red fox", "correction_type": "spelling"},
+            )
+            after_undo = await async_client.get(
+                _preview_url(video_id, segment_id), params=params
+            )
+
+        assert nothing.status_code == 422, nothing.text
+        assert nothing.json()["code"] == "NO_ACTIVE_CORRECTION"
+        assert to_previous.json()["data"] == {
+            "target": "previous_correction",
+            "text": "the quick brown fox",
+        }
+        assert to_original.json()["data"] == {"target": "original", "text": original}
+        # A new correction after undoing everything: the revert returns to the
+        # original, not to an undone correction.
+        assert after_undo.json()["data"] == {"target": "original", "text": original}
+
+    async def test_the_preview_refuses_a_history_needing_repair_and_writes_nothing(
+        self,
+        async_client: AsyncClient,
+        seed_test_data: dict[str, Any],
+        integration_session_factory: async_sessionmaker[AsyncSession],
+    ) -> None:
+        video_id, segment_id = seed_test_data["video_id"], seed_test_data["segment_id"]
+        async with integration_session_factory() as session:
+            for _ in range(2):
+                session.add(
+                    TranscriptCorrectionDB(
+                        id=uuid.UUID(bytes=uuid7().bytes),
+                        video_id=video_id,
+                        language_code="en",
+                        segment_id=segment_id,
+                        correction_type="spelling",
+                        original_text=seed_test_data["original_text"],
+                        corrected_text="the quick brown fox",
+                        version_number=1,
+                    )
+                )
+            segment = await session.get(TranscriptSegmentDB, segment_id)
+            assert segment is not None
+            segment.corrected_text = "the quick brown fox"
+            segment.has_correction = True
+            await session.commit()
+
+        with patch("chronovista.api.deps.youtube_oauth") as mock_oauth:
+            mock_oauth.is_authenticated.return_value = True
+            response = await async_client.get(
+                _preview_url(video_id, segment_id), params={"language_code": "en"}
+            )
+
+        assert response.status_code == 409, response.text
+        assert response.json()["code"] == "CORRECTION_HISTORY_NEEDS_REPAIR"
+
+
 class TestCorrectionEndpointsLanguage:
     """Feature 120 FR-001 / FR-003a, US1 scenarios 4 and 5.
 
@@ -1377,6 +1624,39 @@ class TestCorrectionEndpointsLanguage:
         assert (
             await _corrections_for(integration_session_factory, _REGION_VIDEO_ID) == []
         )
+
+    async def test_a_revert_preview_takes_the_language_ignoring_case(
+        self,
+        async_client: AsyncClient,
+        seed_region_data: dict[str, Any],
+    ) -> None:
+        """T2: the preview of a region-coded transcript's segment, asked as
+        ``es-mx``, answers for the stored ``es-MX`` (Feature 125)."""
+        segment_id = seed_region_data["region_segment_id"]
+        with patch("chronovista.api.deps.youtube_oauth") as mock_oauth:
+            mock_oauth.is_authenticated.return_value = True
+            applied = await async_client.post(
+                _corrections_url(_REGION_VIDEO_ID, segment_id),
+                params={"language_code": _REGION_LANGUAGE},
+                json={
+                    "corrected_text": "la palabra bien",
+                    "correction_type": "spelling",
+                },
+            )
+            assert applied.status_code == 201, applied.text
+            preview = await async_client.get(
+                _preview_url(_REGION_VIDEO_ID, segment_id),
+                params={"language_code": "es-mx"},
+            )
+            other = await async_client.get(
+                _preview_url(_REGION_VIDEO_ID, segment_id),
+                params={"language_code": "fr"},
+            )
+
+        assert preview.status_code == 200, preview.text
+        assert preview.json()["data"]["target"] == "original"
+        assert other.status_code == 422, other.text
+        assert other.json()["code"] == "SEGMENT_TRANSCRIPT_MISMATCH"
 
     async def test_a_revert_naming_another_language_is_refused(
         self,

@@ -15,6 +15,7 @@ import re
 import sys
 import uuid
 from datetime import datetime
+from typing import Any
 
 import typer
 from rich.console import Console
@@ -32,8 +33,12 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from chronovista.config.database import db_manager
 from chronovista.db.models import NamedEntity as NamedEntityDB
-from chronovista.models.batch_correction_models import BatchCorrectionResult
+from chronovista.models.batch_correction_models import (
+    BatchCorrectionResult,
+    BatchRevertPlan,
+)
 from chronovista.models.enums import CorrectionType
+from chronovista.models.transcript_correction import HistoryRepairReport
 from chronovista.models.video_transcript import MetadataRepairReport
 from chronovista.repositories.entity_mention_repository import (
     EntityMentionRepository,
@@ -729,6 +734,80 @@ def repair_metadata(
         )
 
 
+@correction_app.command("repair-history")
+def repair_history(
+    dry_run: bool = typer.Option(
+        False, "--dry-run", help="Report what would be repaired; write nothing"
+    ),
+) -> None:
+    """Put correction history written before Feature 125 in line with the undo rule.
+
+    Links older reverts to the correction each undid, resolves duplicate records,
+    resets any segment whose state differs from what its history derives, then
+    validates the revert-link constraint. One transaction per segment; counts only.
+    Run it once after upgrading (bracket it with `audit-invariants --save/--compare`).
+    """
+    from chronovista.services.verdict_import_service import target_database
+
+    console.print(f"[bold]Target database:[/bold] {target_database()}")
+    service = TranscriptCorrectionService(
+        correction_repo=TranscriptCorrectionRepository(),
+        segment_repo=TranscriptSegmentRepository(),
+        transcript_repo=VideoTranscriptRepository(),
+    )
+
+    async def _run() -> HistoryRepairReport:
+        return await service.repair_history(
+            lambda: db_manager.session(echo=False, read_only=dry_run),
+            dry_run=dry_run,
+        )
+
+    try:
+        report = asyncio.run(_run())
+    except SQLAlchemyError as exc:
+        # No traceback: a statement error carries its bound keys (R1).
+        console.print(
+            f"[red]The repair could not start ({type(exc).__name__}).[/red] "
+            "Nothing was written."
+        )
+        raise typer.Exit(code=1) from None
+
+    title = "Correction history repair"
+    if dry_run:
+        title += " (dry run — nothing written)"
+    constraint = {
+        "validated": "validated",
+        "would validate": "would validate",
+        "already valid": "already valid",
+        "not validated": "not validated (failed or unlinkable segments remain)",
+    }[report.constraint]
+    console.print(
+        Panel(
+            f"Segments needing repair: {report.segments_needing_repair:,}\n"
+            f"  reverts linked: {report.reverts_linked:,}\n"
+            f"  reverts kept as history repair: {report.reverts_marked:,}\n"
+            f"  duplicate or superseded segments resolved: "
+            f"{report.duplicate_segments_resolved:,}\n"
+            f"  segments reset to their history: {report.segments_reset:,}\n"
+            f"  mentions removed: {report.mentions_removed:,}\n"
+            f"  unlinkable reverts: {report.unlinkable_reverts:,}\n"
+            f"  failed segments: {report.failed_segments:,}\n"
+            f"Constraint chk_transcript_corrections_revert_link: {constraint}",
+            title=title,
+        )
+    )
+    if report.failed_segments:
+        console.print(
+            "[red]Some segments failed and were rolled back.[/red] Run the command "
+            "again to retry them."
+        )
+        raise typer.Exit(code=1)
+    if not dry_run:
+        console.print(
+            "Run `chronovista audit-invariants --compare <baseline>` to confirm."
+        )
+
+
 # ---------------------------------------------------------------------------
 # export command  (T020)
 # ---------------------------------------------------------------------------
@@ -1071,130 +1150,63 @@ def batch_revert(
 
     service = _create_batch_correction_service()
 
+    async def _plan(session: Any) -> BatchRevertPlan:
+        plan = await service.batch_revert(
+            session,
+            pattern=effective_pattern,
+            regex=regex,
+            case_insensitive=case_insensitive,
+            language=language,
+            video_ids=video_id,
+            batch_size=batch_size,
+            dry_run=True,
+            batch_id=batch_id,
+        )
+        assert isinstance(plan, BatchRevertPlan)
+        if not plan.items:
+            if batch_id is not None:
+                console.print(
+                    f"[yellow]No corrections found for batch {batch_id}[/yellow]"
+                )
+            else:
+                console.print(
+                    "[yellow]No corrected segments matched the pattern[/yellow]"
+                )
+            raise typer.Exit(code=0)
+        return plan
+
+    title = (
+        f"Batch Revert Results (batch {batch_id})"
+        if batch_id is not None
+        else "Batch Revert Results"
+    )
+
     async def _run() -> None:
-        async with db_manager.session(echo=False) as session:
+        # Feature 125: a dry run reads without locks on a read-only session.
+        async with db_manager.session(echo=False, read_only=dry_run) as session:
+            plan = await _plan(session)
             if dry_run:
-                previews = await service.batch_revert(
-                    session,
-                    pattern=effective_pattern,
-                    regex=regex,
-                    case_insensitive=case_insensitive,
-                    language=language,
-                    video_ids=video_id,
-                    batch_size=batch_size,
-                    dry_run=True,
-                    batch_id=batch_id,
-                )
-                assert isinstance(previews, list)
-
-                if not previews:
-                    if batch_id is not None:
-                        console.print(
-                            f"[yellow]No corrections found for batch {batch_id}[/yellow]"
-                        )
-                    else:
-                        console.print(
-                            "[yellow]No corrected segments matched the pattern[/yellow]"
-                        )
-                    raise typer.Exit(code=0)
-
-                preview_table = Table(
-                    title="Batch Revert Preview",
-                    show_header=True,
-                    header_style="bold blue",
-                )
-                preview_table.add_column("video_id", style="dim", width=14)
-                preview_table.add_column("segment_id", style="dim", width=12)
-                preview_table.add_column("start_time", style="dim", width=10)
-                preview_table.add_column("Corrected Text", style="cyan", width=40)
-                preview_table.add_column("Note", style="dim", width=12)
-
-                # T041: Count partner cascade segments
-                partner_cascade_count = 0
-                for row in previews:
-                    # Previews are 5-tuples: (vid, seg_id, start, text, is_partner)
-                    vid, seg_id, start, corrected = row[0], row[1], row[2], row[3]
-                    is_partner = row[4] if len(row) > 4 else False
-                    note_label = "(partner)" if is_partner else ""
-                    if is_partner:
-                        partner_cascade_count += 1
-                    preview_table.add_row(
-                        vid,
-                        str(seg_id),
-                        f"{start:.1f}",
-                        _truncate_end(corrected, 80),
-                        note_label,
-                    )
-
-                console.print(preview_table)
-
-                unique_videos = len({r[0] for r in previews})
-                if batch_id is not None:
-                    console.print(
-                        f"\nDry run complete: [bold]{len(previews)}[/bold] corrections "
-                        f"from batch [bold]{batch_id}[/bold] would be reverted "
-                        f"across [bold]{unique_videos}[/bold] videos."
-                    )
-                elif partner_cascade_count > 0:
-                    console.print(
-                        f"\nDry run complete: [bold]{len(previews)}[/bold] segments "
-                        f"would be reverted across [bold]{unique_videos}[/bold] videos "
-                        f"([bold]{partner_cascade_count}[/bold] via cross-segment "
-                        f"partner cascade)."
-                    )
-                else:
-                    console.print(
-                        f"\nDry run complete: [bold]{len(previews)}[/bold] segments "
-                        f"would be reverted across [bold]{unique_videos}[/bold] videos."
-                    )
+                _print_batch_revert_plan(plan)
+                _print_batch_revert_summary(plan.result, f"{title} (dry run)")
                 return
 
-            # ---- Live mode: scan first for confirmation ----
-            previews_for_count = await service.batch_revert(
-                session,
-                pattern=effective_pattern,
-                regex=regex,
-                case_insensitive=case_insensitive,
-                language=language,
-                video_ids=video_id,
-                batch_size=batch_size,
-                dry_run=True,
-                batch_id=batch_id,
-            )
-            assert isinstance(previews_for_count, list)
-
-            total_matches = len(previews_for_count)
-
-            if total_matches == 0:
-                if batch_id is not None:
-                    console.print(
-                        f"[yellow]No corrections found for batch {batch_id}[/yellow]"
-                    )
-                else:
-                    console.print(
-                        "[yellow]No corrected segments matched the pattern[/yellow]"
-                    )
+            # ---- Live mode: the plan states what will actually happen ----
+            to_revert = plan.result.total_applied
+            unique_videos = plan.result.unique_videos
+            if to_revert == 0:
+                _print_batch_revert_summary(plan.result, f"{title} (nothing to revert)")
                 raise typer.Exit(code=0)
-
-            unique_videos = len({r[0] for r in previews_for_count})
-
             if not yes:
-                if batch_id is not None:
-                    prompt = (
-                        f"This will revert {total_matches} corrections "
-                        f"from batch {batch_id} across {unique_videos} videos. Proceed?"
-                    )
-                else:
-                    prompt = (
-                        f"This will revert {total_matches} corrections "
-                        f"across {unique_videos} videos. Proceed?"
-                    )
-                confirmed = typer.confirm(prompt, default=False)
+                source = f" from batch {batch_id}" if batch_id is not None else ""
+                confirmed = typer.confirm(
+                    f"This will revert {to_revert} segments{source} across "
+                    f"{unique_videos} videos. Proceed?",
+                    default=False,
+                )
                 if not confirmed:
                     console.print("[yellow]Cancelled.[/yellow]")
                     raise typer.Exit(code=0)
 
-            # ---- Apply reverts with progress bar ----
             with Progress(
                 SpinnerColumn(),
                 TextColumn("[progress.description]{task.description}"),
@@ -1203,7 +1215,7 @@ def batch_revert(
                 console=console,
             ) as progress:
                 task = progress.add_task(
-                    "Reverting corrections...", total=total_matches
+                    "Reverting corrections...", total=len(plan.items)
                 )
 
                 def _advance(n: int, _task: TaskID = task) -> None:
@@ -1221,36 +1233,63 @@ def batch_revert(
                     progress_callback=_advance,
                     batch_id=batch_id,
                 )
-
             assert isinstance(result, BatchCorrectionResult)
-
-            # ---- Summary table ----
-            title = (
-                f"Batch Revert Results (batch {batch_id})"
-                if batch_id is not None
-                else "Batch Revert Results"
-            )
-            summary_table = Table(
-                title=title,
-                show_header=True,
-                header_style="bold blue",
-            )
-            summary_table.add_column("Metric", style="cyan")
-            summary_table.add_column("Count", style="green")
-
-            summary_table.add_row("Segments scanned", f"{result.total_scanned:,}")
-            summary_table.add_row("Matches found", f"{result.total_matched:,}")
-            summary_table.add_row("Reverted", f"{result.total_applied:,}")
-            summary_table.add_row("Skipped", f"{result.total_skipped:,}")
-            summary_table.add_row("Failed", f"{result.total_failed:,}")
-            summary_table.add_row("Unique videos", f"{result.unique_videos:,}")
-
-            if result.failed_batches > 0:
-                summary_table.add_row("Failed batches", f"{result.failed_batches:,}")
-
-            console.print(summary_table)
+            _print_batch_revert_summary(result, title)
 
     asyncio.run(_run())
+
+
+def _print_batch_revert_plan(plan: BatchRevertPlan) -> None:
+    """The dry run's listing: each segment, what it reads now, what it returns to,
+    and what the real run does to it (Feature 125)."""
+    table = Table(
+        title="Batch Revert Preview", show_header=True, header_style="bold blue"
+    )
+    table.add_column("video_id", style="dim", width=14)
+    table.add_column("segment_id", style="dim", width=12)
+    table.add_column("start_time", style="dim", width=10)
+    table.add_column("Now reads", style="cyan", width=36)
+    table.add_column("Returns to", style="green", width=36)
+    table.add_column("Outcome", style="dim", width=16)
+    for item in plan.items:
+        outcome = item.outcome.value.replace("_", " ")
+        table.add_row(
+            item.video_id,
+            str(item.segment_id),
+            f"{item.start_time:.1f}",
+            _truncate_end(item.current_text, 80),
+            _truncate_end(item.target_text, 80) if item.target_text is not None else "",
+            f"{outcome} (partner)" if item.is_partner else outcome,
+        )
+    console.print(table)
+
+
+def _print_batch_revert_summary(result: BatchCorrectionResult, title: str) -> None:
+    """The summary both the dry run and the real run print, from the same counts
+    (D2). The two Feature 125 lines appear only when non-zero."""
+    table = Table(title=title, show_header=True, header_style="bold blue")
+    table.add_column("Metric", style="cyan")
+    table.add_column("Count", style="green")
+    table.add_row("Segments scanned", f"{result.total_scanned:,}")
+    table.add_row("Matches found", f"{result.total_matched:,}")
+    table.add_row("Reverted", f"{result.total_applied:,}")
+    table.add_row("Skipped", f"{result.total_skipped:,}")
+    if result.skipped_corrected_again_count:
+        table.add_row(
+            "Skipped — corrected again after the batch",
+            f"{result.skipped_corrected_again_count:,}",
+        )
+    if result.skipped_needs_repair_count:
+        table.add_row(
+            "Skipped — history needs repair "
+            "(run `chronovista corrections repair-history`)",
+            f"{result.skipped_needs_repair_count:,}",
+        )
+    table.add_row("Failed", f"{result.total_failed:,}")
+    table.add_row("Unique videos", f"{result.unique_videos:,}")
+    if result.failed_batches > 0:
+        table.add_row("Failed batches", f"{result.failed_batches:,}")
+    console.print(table)
 
 
 # ---------------------------------------------------------------------------

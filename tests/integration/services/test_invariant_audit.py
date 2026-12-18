@@ -18,6 +18,7 @@ from pydantic import ValidationError
 from sqlalchemy import select, text, update
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession
+from uuid_utils import uuid7
 
 from chronovista.config import database as database_module
 from chronovista.db.models import CanonicalTag as CanonicalTagDB
@@ -25,10 +26,12 @@ from chronovista.db.models import EntityAlias as EntityAliasDB
 from chronovista.db.models import EntityMention as EntityMentionDB
 from chronovista.db.models import NamedEntity as NamedEntityDB
 from chronovista.db.models import TagAlias as TagAliasDB
+from chronovista.db.models import TranscriptCorrection as TranscriptCorrectionDB
 from chronovista.db.models import TranscriptSegment as TranscriptSegmentDB
 from chronovista.db.models import VideoTag as VideoTagDB
 from chronovista.db.models import VideoTranscript as VideoTranscriptDB
 from chronovista.models.entity_mention import EntityMentionCreate
+from chronovista.models.enums import CorrectionType
 from chronovista.services.invariant_audit_service import (
     REGISTRY,
     CheckRun,
@@ -46,6 +49,7 @@ from tests.factories.mention_world import (
     A_NAME,
     B_NAME,
     batch_service,
+    correction_service,
     make_entity,
     mark_corrected,
     new_video_id,
@@ -984,3 +988,87 @@ class TestVerdictCheck:
             prefix + "candidate-status-outside-set",
             prefix + "pair-status-outside-set",
         }
+
+
+class TestHistoryCheck:
+    """T8 (Feature 125, #431): a segment's correction state is what its history derives,
+    by the one undo rule. Placeholder text only."""
+
+    async def _segment(self, session: AsyncSession) -> tuple[str, int]:
+        video_id = new_video_id()
+        await seed_video(session, video_id, ("en",))
+        return video_id, await seed_segment(
+            session, video_id, "en", 0.0, 0, text="alpha"
+        )
+
+    async def _apply(
+        self, session: AsyncSession, video_id: str, segment_id: int, text: str
+    ) -> None:
+        await correction_service().apply_correction(
+            session,
+            video_id=video_id,
+            language_code="en",
+            segment_id=segment_id,
+            corrected_text=text,
+            correction_type=CorrectionType.SPELLING,
+        )
+
+    async def test_t8_holds_through_corrections_and_reverts(
+        self, db_session: AsyncSession
+    ) -> None:
+        before = await _keys(db_session, "T8-history-derives-text")
+        video_id, seg = await self._segment(db_session)
+        await self._apply(db_session, video_id, seg, "beta")
+        await self._apply(db_session, video_id, seg, "gamma")
+        await correction_service().revert_correction(db_session, segment_id=seg)
+
+        assert await _keys(db_session, "T8-history-derives-text") - before == set()
+
+    async def test_t8_reports_a_segment_whose_state_differs_from_its_history(
+        self, db_session: AsyncSession
+    ) -> None:
+        """Mutation: compare only the flag (not the text) and this goes red."""
+        before = await _keys(db_session, "T8-history-derives-text")
+        video_id, seg = await self._segment(db_session)
+        await self._apply(db_session, video_id, seg, "beta")
+        await db_session.execute(
+            update(TranscriptSegmentDB)
+            .where(TranscriptSegmentDB.id == seg)
+            .values(corrected_text="gamma")
+        )
+
+        assert await _keys(db_session, "T8-history-derives-text") - before == {str(seg)}
+
+    async def test_t8_reports_a_history_that_needs_repair(
+        self, db_session: AsyncSession
+    ) -> None:
+        """Two first corrections that raced (the shape the repair resolves)."""
+        before = await _keys(db_session, "T8-history-derives-text")
+        video_id, seg = await self._segment(db_session)
+        for _ in range(2):
+            db_session.add(
+                TranscriptCorrectionDB(
+                    id=uuid.UUID(bytes=uuid7().bytes),
+                    video_id=video_id,
+                    language_code="en",
+                    segment_id=seg,
+                    correction_type=CorrectionType.SPELLING.value,
+                    original_text="alpha",
+                    corrected_text="beta",
+                    version_number=1,
+                )
+            )
+        await db_session.execute(
+            update(TranscriptSegmentDB)
+            .where(TranscriptSegmentDB.id == seg)
+            .values(corrected_text="beta", has_correction=True)
+        )
+        await db_session.flush()
+
+        assert await _keys(db_session, "T8-history-derives-text") - before == {str(seg)}
+
+    def test_t8_is_selected_by_its_entry(self) -> None:
+        """``audit-invariants --check T8`` runs it, and ``--list`` shows it."""
+        assert [c.check_id for c in select_checks(REGISTRY, ["T8"])] == [
+            "T8-history-derives-text"
+        ]

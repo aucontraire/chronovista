@@ -75,6 +75,8 @@ def _make_revert_result(
     total_skipped: int = 0,
     total_failed: int = 0,
     total_matched: int = 3,
+    skipped_corrected_again_count: int = 0,
+    skipped_needs_repair_count: int = 0,
 ) -> BatchCorrectionResult:
     """Build a BatchCorrectionResult for mocking batch_revert returns."""
     return BatchCorrectionResult(
@@ -85,6 +87,8 @@ def _make_revert_result(
         total_failed=total_failed,
         failed_batches=0,
         unique_videos=1,
+        skipped_corrected_again_count=skipped_corrected_again_count,
+        skipped_needs_repair_count=skipped_needs_repair_count,
     )
 
 
@@ -560,6 +564,139 @@ class TestRevertBatch:
         assert response.status_code == 409
         body = response.text
         assert str(self.VALID_BATCH_ID) in body
+
+    # ------------------------------------------------------------------
+    # Feature 125 (T036): the two new counts, and when 409 fires
+    # ------------------------------------------------------------------
+
+    async def test_response_carries_the_new_counts(
+        self,
+        mock_batch_service: MagicMock,
+        mock_correction_repo: MagicMock,
+        client: AsyncClient,
+    ) -> None:
+        """Feature 125: the response reports how many segments were left because a
+        later correction sits on top, and how many need repair-history. They are
+        separate from skipped_count."""
+        from chronovista.db.models import TranscriptCorrection as TranscriptCorrectionDB
+
+        mock_correction_repo.get_by_batch_id = AsyncMock(
+            return_value=[MagicMock(spec=TranscriptCorrectionDB)]
+        )
+        mock_batch_service.batch_revert = AsyncMock(
+            return_value=_make_revert_result(
+                total_applied=3,
+                total_skipped=1,
+                total_matched=7,
+                skipped_corrected_again_count=2,
+                skipped_needs_repair_count=1,
+            )
+        )
+
+        response = await client.delete(
+            f"/api/v1/corrections/batch/{self.VALID_BATCH_ID}"
+        )
+
+        assert response.status_code == 200
+        assert response.json()["data"] == {
+            "reverted_count": 3,
+            "skipped_count": 1,
+            "skipped_corrected_again_count": 2,
+            "skipped_needs_repair_count": 1,
+        }
+
+    async def test_new_counts_default_to_zero(
+        self,
+        mock_batch_service: MagicMock,
+        mock_correction_repo: MagicMock,
+        client: AsyncClient,
+    ) -> None:
+        """Feature 125: the new fields are present (as 0) on an ordinary revert, so
+        clients can read them unconditionally."""
+        from chronovista.db.models import TranscriptCorrection as TranscriptCorrectionDB
+
+        mock_correction_repo.get_by_batch_id = AsyncMock(
+            return_value=[MagicMock(spec=TranscriptCorrectionDB)]
+        )
+        mock_batch_service.batch_revert = AsyncMock(
+            return_value=_make_revert_result(total_applied=2, total_matched=2)
+        )
+
+        response = await client.delete(
+            f"/api/v1/corrections/batch/{self.VALID_BATCH_ID}"
+        )
+
+        data = response.json()["data"]
+        assert data["skipped_corrected_again_count"] == 0
+        assert data["skipped_needs_repair_count"] == 0
+
+    @pytest.mark.parametrize(
+        "left",
+        [
+            {"skipped_corrected_again_count": 2},
+            {"skipped_needs_repair_count": 2},
+            {"total_failed": 2},
+        ],
+        ids=["corrected_again", "needs_repair", "failed"],
+    )
+    async def test_nothing_reverted_but_something_left_is_200_not_409(
+        self,
+        mock_batch_service: MagicMock,
+        mock_correction_repo: MagicMock,
+        client: AsyncClient,
+        left: dict[str, int],
+    ) -> None:
+        """Feature 125: 409 "already fully reverted" is only true when every
+        segment was a plain skip. Reverted 0 with segments corrected again, needing
+        repair, or failed is not "already reverted": the caller must see those
+        counts, so it is a 200."""
+        from chronovista.db.models import TranscriptCorrection as TranscriptCorrectionDB
+
+        mock_correction_repo.get_by_batch_id = AsyncMock(
+            return_value=[MagicMock(spec=TranscriptCorrectionDB)]
+        )
+        mock_batch_service.batch_revert = AsyncMock(
+            return_value=_make_revert_result(
+                total_applied=0, total_matched=2, **left  # type: ignore[arg-type]
+            )
+        )
+
+        response = await client.delete(
+            f"/api/v1/corrections/batch/{self.VALID_BATCH_ID}"
+        )
+
+        assert response.status_code == 200
+        data = response.json()["data"]
+        assert data["reverted_count"] == 0
+        for key, value in left.items():
+            if key.startswith("skipped_"):
+                assert data[key] == value
+
+    async def test_409_when_only_plain_skips(
+        self,
+        mock_batch_service: MagicMock,
+        mock_correction_repo: MagicMock,
+        client: AsyncClient,
+    ) -> None:
+        """Feature 125: reverted 0 with only plain skips (every segment already
+        undone) is still 409, even though total_matched is non-zero now that
+        batch-ID mode no longer pre-filters segments."""
+        from chronovista.db.models import TranscriptCorrection as TranscriptCorrectionDB
+
+        mock_correction_repo.get_by_batch_id = AsyncMock(
+            return_value=[MagicMock(spec=TranscriptCorrectionDB)]
+        )
+        mock_batch_service.batch_revert = AsyncMock(
+            return_value=_make_revert_result(
+                total_applied=0, total_skipped=3, total_matched=3
+            )
+        )
+
+        response = await client.delete(
+            f"/api/v1/corrections/batch/{self.VALID_BATCH_ID}"
+        )
+
+        assert response.status_code == 409
 
     # ------------------------------------------------------------------
     # 422 — malformed UUID

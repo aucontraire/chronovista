@@ -747,6 +747,37 @@ class SegmentTranscriptMismatchError(ChronovistaError):
         )
 
 
+class CorrectionHistoryNeedsRepairError(ChronovistaError):
+    """
+    Exception raised when a segment's correction history cannot be read as undo steps.
+
+    The history holds a revert written before Feature 125 (no link to the correction
+    it undid) or duplicate records, so the undo rule will not guess what a revert would
+    undo. Nothing is written; ``chronovista corrections repair-history`` puts the
+    history right (#431, FR-015a). The message carries no text or identifiers (FR-020).
+
+    Attributes
+    ----------
+    segment_id : int
+        The segment whose history needs repair (for logs, never the message).
+    """
+
+    def __init__(self, segment_id: int) -> None:
+        """
+        Initialize CorrectionHistoryNeedsRepairError.
+
+        Parameters
+        ----------
+        segment_id : int
+            The segment whose history needs repair.
+        """
+        self.segment_id: int = segment_id
+        super().__init__(
+            "This segment's correction history needs repair before it can be "
+            "reverted; run `chronovista corrections repair-history`"
+        )
+
+
 class RepositoryError(ChronovistaError):
     """
     Exception raised for repository/database operation failures.

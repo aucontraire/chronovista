@@ -17,6 +17,7 @@ import {
 } from "@tanstack/react-query";
 
 import { apiFetch } from "../api/config";
+import { revertPreviewQueryKey } from "./useRevertPreview";
 import { segmentsQueryKey } from "./useTranscriptSegments";
 import type { SegmentListResponse } from "../types/transcript";
 import type { CorrectionRevertResponse } from "../types/corrections";
@@ -74,6 +75,11 @@ export function useRevertSegment(
 
     onSuccess: (response, variables) => {
       // Patch cache with server-authoritative segment state
+      // Where the next revert lands has changed (Feature 125, FR-008)
+      queryClient.invalidateQueries({
+        queryKey: revertPreviewQueryKey(videoId, languageCode, variables.segmentId),
+      });
+
       const { segment_state, correction } = response.data;
 
       queryClient.setQueryData<InfiniteData<SegmentListResponse>>(
@@ -88,13 +94,14 @@ export function useRevertSegment(
                 if (segment.id !== variables.segmentId) return segment;
 
                 if (!segment_state.has_correction) {
-                  // Fully reverted — no active correction remains
+                  // Fully reverted — no active correction remains. A revert still
+                  // appends an audit record, so the history stays reachable.
                   return {
                     ...segment,
                     has_correction: false,
                     text: segment_state.effective_text,
                     corrected_at: null,
-                    correction_count: 0,
+                    correction_count: segment.correction_count + 1,
                   };
                 } else {
                   // Partial revert — a prior correction still exists
@@ -103,7 +110,7 @@ export function useRevertSegment(
                     has_correction: true,
                     text: segment_state.effective_text,
                     corrected_at: correction.corrected_at,
-                    correction_count: Math.max(0, segment.correction_count - 1),
+                    correction_count: segment.correction_count + 1,
                   };
                 }
               }),

@@ -7,6 +7,7 @@ be added incrementally as Feature 034 tasks are implemented.
 """
 
 from fastapi import APIRouter, Body, Depends, Path, Query
+from pydantic import ValidationError as PydanticValidationError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from chronovista.api.deps import (
@@ -23,11 +24,14 @@ from chronovista.api.schemas.transcript_corrections import (
     CorrectionRevertResponse,
     CorrectionSubmitRequest,
     CorrectionSubmitResponse,
+    RevertPreview,
     SegmentCorrectionState,
 )
 from chronovista.db.transcript_rules import segment_effective_text
 from chronovista.exceptions import (
     APIValidationError,
+    ConflictError,
+    CorrectionHistoryNeedsRepairError,
     NotFoundError,
     SegmentTranscriptMismatchError,
     SegmentTranscriptMissingError,
@@ -60,6 +64,9 @@ def _map_correction_error(error: ValueError) -> APIValidationError:
     APIValidationError
         An API validation error with the appropriate error code.
     """
+    if isinstance(error, PydanticValidationError):
+        # Its text repeats the input values (video, segment text): never send it.
+        return APIValidationError(message="The correction could not be recorded")
     msg = str(error)
     exc = APIValidationError(message=msg)
     if "not found" in msg.lower() or "does not exist" in msg.lower():
@@ -75,6 +82,16 @@ def _mismatch_error(error: SegmentTranscriptMismatchError) -> APIValidationError
     """A request named a video or language the segment isn't in (Feature 120 FR-003a)."""
     exc = APIValidationError(message=str(error))
     exc._error_code_value = "SEGMENT_TRANSCRIPT_MISMATCH"
+    return exc
+
+
+def _needs_repair(error: CorrectionHistoryNeedsRepairError) -> ConflictError:
+    """The segment's history predates Feature 125 and needs repair (409, FR-015a).
+
+    The message names the repair command and carries no text or identifiers (FR-020).
+    """
+    exc = ConflictError(message=str(error))
+    exc._error_code_value = "CORRECTION_HISTORY_NEEDS_REPAIR"
     return exc
 
 
@@ -216,10 +233,11 @@ async def revert_correction(
     ),
     session: AsyncSession = Depends(get_db),
 ) -> ApiResponse[CorrectionRevertResponse]:
-    """Revert the most recent correction for a transcript segment.
+    """Undo the newest correction still in effect on a transcript segment.
 
-    Creates an append-only revert audit record and restores the segment's
-    text to its previous state.
+    A revert is an editor's undo (Feature 125): it records which correction it
+    undid, and the segment reads the previous correction still in effect or, when
+    none is left, its original text. Mentions the undone correction created go.
 
     Parameters
     ----------
@@ -251,6 +269,9 @@ async def revert_correction(
         If no active correction exists to revert (422).
         If the segment doesn't belong to ``video_id`` / ``language_code``, with the
         code ``SEGMENT_TRANSCRIPT_MISMATCH`` (422); nothing is written.
+    ConflictError
+        If the segment's history needs ``chronovista corrections repair-history``,
+        with the code ``CORRECTION_HISTORY_NEEDS_REPAIR`` (409); nothing is written.
     """
     if not await video_repo.exists(session, video_id):
         raise NotFoundError(resource_type="Video", identifier=video_id)
@@ -266,6 +287,8 @@ async def revert_correction(
         raise _mismatch_error(e) from e
     except SegmentTranscriptMissingError as e:
         raise _transcript_not_found(e) from e
+    except CorrectionHistoryNeedsRepairError as e:
+        raise _needs_repair(e) from e
     except ValueError as e:
         raise _map_correction_error(e) from e
 
@@ -294,6 +317,7 @@ async def get_correction_history(
     correction_repo: TranscriptCorrectionRepository = Depends(
         get_transcript_correction_repository
     ),
+    service: TranscriptCorrectionService = Depends(get_transcript_correction_service),
     video_repo: VideoRepository = Depends(get_video_repository),
     session: AsyncSession = Depends(get_db),
 ) -> ApiResponse[list[CorrectionAuditRecord]]:
@@ -317,6 +341,8 @@ async def get_correction_history(
         Number of items to skip (default 0).
     correction_repo : TranscriptCorrectionRepository
         Transcript correction repository injected via the DI container.
+    service : TranscriptCorrectionService
+        Correction service, for the ``undone`` flags (Feature 125).
     video_repo : VideoRepository
         Video repository injected via the DI container.
     session : AsyncSession
@@ -350,7 +376,19 @@ async def get_correction_history(
         segment_id=segment_id,
     )
 
-    records = [CorrectionAuditRecord.model_validate(r) for r in corrections]
+    # Feature 125 (FR-009): "undone" is judged over the segment's whole history, so
+    # an item reads the same on every page.
+    undone = (
+        await service.undone_corrections(session, segment_id=segment_id)
+        if corrections
+        else frozenset()
+    )
+    records = [
+        CorrectionAuditRecord.model_validate(r).model_copy(
+            update={"undone": r.id in undone}
+        )
+        for r in corrections
+    ]
 
     return ApiResponse[list[CorrectionAuditRecord]](
         data=records,
@@ -360,4 +398,80 @@ async def get_correction_history(
             offset=offset,
             has_more=offset + limit < total,
         ),
+    )
+
+
+@router.get(
+    "/videos/{video_id}/transcript/segments/{segment_id}/corrections/revert-preview",
+    response_model=ApiResponse[RevertPreview],
+    status_code=200,
+    summary="Say where a revert of this segment would land",
+)
+async def preview_revert(
+    video_id: str = Path(..., description="YouTube video ID"),
+    segment_id: int = Path(..., description="Transcript segment primary key"),
+    language_code: str = Query(
+        ...,
+        description="BCP-47 language code, matched against the segment's ignoring case",
+    ),
+    service: TranscriptCorrectionService = Depends(get_transcript_correction_service),
+    video_repo: VideoRepository = Depends(get_video_repository),
+    session: AsyncSession = Depends(get_db),
+) -> ApiResponse[RevertPreview]:
+    """Say where a revert would land: the previous correction, or the original.
+
+    The same decision the revert makes (Feature 125, FR-008), read-only and without a
+    lock, so the UI can say "Revert to the previous correction?" or "Revert to the
+    original?" with the text the segment will read.
+
+    Parameters
+    ----------
+    video_id : str
+        YouTube video ID.
+    segment_id : int
+        Primary key of the transcript segment.
+    language_code : str
+        BCP-47 language code (required query parameter).
+    service : TranscriptCorrectionService
+        Correction service injected via the DI container.
+    video_repo : VideoRepository
+        Video repository injected via the DI container.
+    session : AsyncSession
+        Database session (injected).
+
+    Returns
+    -------
+    ApiResponse[RevertPreview]
+        The revert's target and the text the segment will read.
+
+    Raises
+    ------
+    NotFoundError
+        If the video does not exist, or the segment's transcript can't be found (404).
+    APIValidationError
+        With nothing in effect, ``NO_ACTIVE_CORRECTION`` (422); for a segment outside
+        ``video_id`` / ``language_code``, ``SEGMENT_TRANSCRIPT_MISMATCH`` (422).
+    ConflictError
+        If the segment's history needs ``chronovista corrections repair-history``,
+        ``CORRECTION_HISTORY_NEEDS_REPAIR`` (409).
+    """
+    if not await video_repo.exists(session, video_id):
+        raise NotFoundError(resource_type="Video", identifier=video_id)
+    try:
+        target = await service.preview_revert(
+            session,
+            segment_id=segment_id,
+            video_id=video_id,
+            language_code=language_code,
+        )
+    except SegmentTranscriptMismatchError as e:
+        raise _mismatch_error(e) from e
+    except SegmentTranscriptMissingError as e:
+        raise _transcript_not_found(e) from e
+    except CorrectionHistoryNeedsRepairError as e:
+        raise _needs_repair(e) from e
+    except ValueError as e:
+        raise _map_correction_error(e) from e
+    return ApiResponse[RevertPreview](
+        data=RevertPreview(target=target.kind, text=target.text)
     )

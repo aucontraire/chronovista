@@ -86,6 +86,8 @@ function makeSubmitApiResponse(
         corrected_by_user_id: null,
         corrected_at: "2024-01-01T12:00:00Z",
         version_number: 1,
+        reverts_correction_id: null,
+        undone: false,
       },
       segment_state: {
         has_correction: true,
@@ -293,8 +295,12 @@ describe("useCorrectSegment", () => {
 
     await waitFor(() => expect(result.current.isSuccess).toBe(true));
 
-    // invalidateQueries should NOT have been called on success
-    expect(invalidateSpy).not.toHaveBeenCalled();
+    // Changed (Feature 125): success now invalidates the segment's revert preview
+    // (where the next revert lands changed), but must NOT invalidate the segments list.
+    expect(invalidateSpy).toHaveBeenCalledTimes(1);
+    expect(invalidateSpy).toHaveBeenCalledWith({
+      queryKey: ["revertPreview", VIDEO_ID, LANGUAGE_CODE, 1],
+    });
 
     invalidateSpy.mockRestore();
   });

@@ -21,6 +21,7 @@ import logging
 import re
 import time
 import uuid
+from collections import Counter
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -38,7 +39,6 @@ from chronovista.api.schemas.batch_corrections import (
 )
 from chronovista.db.models import Channel as ChannelDB
 from chronovista.db.models import NamedEntity as NamedEntityDB
-from chronovista.db.models import TranscriptCorrection as TranscriptCorrectionDB
 from chronovista.db.models import TranscriptSegment as TranscriptSegmentDB
 from chronovista.db.models import Video as VideoDB
 from chronovista.db.transcript_rules import (
@@ -47,6 +47,8 @@ from chronovista.db.transcript_rules import (
 from chronovista.exceptions import RepositoryError
 from chronovista.models.batch_correction_models import (
     BatchCorrectionResult,
+    BatchRevertPlan,
+    BatchRevertPlanItem,
     CorrectionExportRecord,
     CorrectionPattern,
     CorrectionStats,
@@ -55,7 +57,7 @@ from chronovista.models.batch_correction_models import (
 )
 from chronovista.models.correction_actors import ACTOR_CLI_BATCH
 from chronovista.models.entity_mention import EntityMentionCreate
-from chronovista.models.enums import CorrectionType, DetectionMethod
+from chronovista.models.enums import BatchRevertOutcome, CorrectionType, DetectionMethod
 from chronovista.models.video_transcript import (
     ALL_METADATA_FIELDS,
     MetadataField,
@@ -94,6 +96,24 @@ REPAIR_CHUNK_SIZE = 500
 def _segment_key(segment: TranscriptSegmentDB) -> tuple[str, str]:
     """A segment's transcript key, as stored (the chunk loop finalizes it)."""
     return (segment.video_id, segment.language_code)
+
+
+def _segment_id(segment: TranscriptSegmentDB) -> int:
+    """A segment's id (the chunk loop locks it before writing its history)."""
+    return int(segment.id)
+
+
+#: A batch revert's selected segment: the segment, whether it is a cross-segment
+#: partner, and the corrections it is decided against (None: by pattern).
+_Selected = tuple[Any, bool, "frozenset[UUID] | None"]
+
+
+def _selected_key(item: _Selected) -> tuple[str, str]:
+    return _segment_key(item[0])
+
+
+def _selected_id(item: _Selected) -> int:
+    return _segment_id(item[0])
 
 
 def _normalize_literal_pattern(pattern: str, *, regex: bool) -> str:
@@ -692,7 +712,8 @@ class BatchCorrectionService:
 
         re_flags = re.IGNORECASE if case_insensitive else 0
 
-        # Step 2: Fetch segments by IDs
+        # Step 2: Lock, then fetch, the segments (FR-007: segments before scopes)
+        await self._segment_repo.lock_for_history(session, segment_ids)
         segments_result = await session.execute(
             select(TranscriptSegmentDB).where(TranscriptSegmentDB.id.in_(segment_ids))
         )
@@ -1251,6 +1272,7 @@ class BatchCorrectionService:
                 list(matched_segments),
                 _apply_one,
                 transcript_key=_segment_key,
+                lock_segment=_segment_id,
                 batch_size=batch_size,
                 progress_callback=progress_callback,
             )
@@ -1578,6 +1600,10 @@ class BatchCorrectionService:
             until=until,
         )
 
+        # Feature 125 (FR-022): "undone" is judged over each segment's whole history.
+        undone = await self._correction_repo.undone_correction_ids(
+            session, {c.segment_id for c in corrections if c.segment_id is not None}
+        )
         records: list[CorrectionExportRecord] = []
         for c in corrections:
             record = CorrectionExportRecord(
@@ -1593,6 +1619,8 @@ class BatchCorrectionService:
                 corrected_at=c.corrected_at.isoformat() if c.corrected_at else "",
                 version_number=c.version_number,
                 batch_id=c.batch_id,
+                reverts_correction_id=c.reverts_correction_id,
+                undone=c.id in undone,
             )
             records.append(record)
             if progress_callback is not None:
@@ -1626,6 +1654,8 @@ class BatchCorrectionService:
                 "corrected_at",
                 "version_number",
                 "batch_id",
+                "reverts_correction_id",
+                "undone",
             ]
             writer = csv.DictWriter(output, fieldnames=fieldnames)
             writer.writeheader()
@@ -1762,25 +1792,32 @@ class BatchCorrectionService:
         dry_run: bool = False,
         progress_callback: Callable[[int], None] | None = None,
         batch_id: uuid.UUID | None = None,
-    ) -> BatchCorrectionResult | list[tuple[str, int, float, str, bool]]:
+    ) -> BatchCorrectionResult | BatchRevertPlan:
         """
-        Revert corrections on segments whose corrected_text matches *pattern*.
+        Step back one correction on many segments: by pattern, or a batch by its ID.
 
-        When *batch_id* is provided, reverts all corrections from that batch
-        instead of pattern matching.  Segments that no longer exist are
-        silently skipped.
+        Each segment is decided by ``TranscriptCorrectionService.revert_outcome``
+        (Feature 125), the same rule a single revert follows: it steps back the
+        correction on top of its undo stack, once per run. By batch ID a segment is
+        reverted only when the batch's correction is on top; one with a later
+        correction on top is left and counted ``skipped_corrected_again_count``
+        (FR-013). A segment whose history needs ``corrections repair-history`` is
+        left and counted ``skipped_needs_repair_count``. Neither is in
+        ``total_skipped``. Each revert removes the mentions its undone correction
+        created (FR-023); segments left unchanged keep theirs.
 
-        In **live mode**, each matched segment is reverted via
-        ``TranscriptCorrectionService.revert_correction`` in transaction-safe
-        batches.  In **dry-run mode**, a list of preview tuples is returned.
+        In **live mode** the segments are reverted in transaction-safe chunks, each
+        locking its segments first. In **dry-run mode** nothing is locked or
+        written, and the plan's ``result`` equals what the live run returns on the
+        same data, field by field (D2, SC-004).
 
         Parameters
         ----------
         session : AsyncSession
             Database session.
         pattern : str
-            The search pattern (substring or regex). Ignored when
-            *batch_id* is provided.
+            The search pattern (substring or regex). Ignored when *batch_id* is
+            provided.
         regex : bool, optional
             If True, treat *pattern* as a regular expression (default False).
         case_insensitive : bool, optional
@@ -1792,20 +1829,20 @@ class BatchCorrectionService:
         batch_size : int, optional
             Number of items per transaction chunk (default 100).
         dry_run : bool, optional
-            If True, return preview tuples (default False).
+            If True, return a :class:`BatchRevertPlan` and write nothing.
         progress_callback : Callable[[int], None] or None, optional
             Called with the chunk length after each batch.
         batch_id : uuid.UUID or None, optional
-            If provided, revert all corrections from this batch instead of
-            pattern matching.
+            If provided, revert this batch's corrections instead of matching a
+            pattern.
 
         Returns
         -------
         BatchCorrectionResult
             When ``dry_run=False``.
-        list[tuple[str, int, float, str]]
-            When ``dry_run=True``: list of
-            ``(video_id, segment_id, start_time, corrected_text)`` tuples.
+        BatchRevertPlan
+            When ``dry_run=True``: the counts the real run returns, and what happens
+            to each segment.
 
         Raises
         ------
@@ -1826,413 +1863,178 @@ class BatchCorrectionService:
             batch_id,
         )
 
-        # ------ batch_id mode: revert by batch provenance ------
+        batch_correction_ids: frozenset[UUID] | None = None
+        skipped_missing = 0
         if batch_id is not None:
             corrections = await self._correction_repo.get_by_batch_id(session, batch_id)
-            if not corrections:
-                _elapsed = time.monotonic() - _start_time
-                logger.info(
-                    "batch_revert completed (batch_id, no corrections found): "
-                    "batch_id=%s, duration=%.2fs",
-                    batch_id,
-                    _elapsed,
-                )
-                return BatchCorrectionResult(
-                    total_scanned=0,
-                    total_matched=0,
-                    total_applied=0,
-                    total_skipped=0,
-                    total_failed=0,
-                    failed_batches=0,
-                    unique_videos=0,
-                )
-
-            # Collect unique segment IDs from the batch corrections
-            batch_segment_ids = list(
+            batch_correction_ids = frozenset(c.id for c in corrections)
+            batch_segment_ids = sorted(
                 {c.segment_id for c in corrections if c.segment_id is not None}
             )
-
-            # Fetch segments — skip deleted ones
             segments_result = await session.execute(
                 select(TranscriptSegmentDB).where(
                     TranscriptSegmentDB.id.in_(batch_segment_ids)
                 )
             )
             segment_map = {seg.id: seg for seg in segments_result.scalars().all()}
-
-            total_skipped_deleted = len(batch_segment_ids) - len(segment_map)
-            if total_skipped_deleted > 0:
+            skipped_missing = len(batch_segment_ids) - len(segment_map)
+            if skipped_missing:
                 logger.warning(
-                    "batch_revert (batch_id=%s): skipping %d corrections "
-                    "for deleted/missing segments",
+                    "batch_revert (batch_id=%s): %d segments no longer exist",
                     batch_id,
-                    total_skipped_deleted,
+                    skipped_missing,
                 )
-
-            # Filter to segments that exist and have active corrections
-            corrected_matches = [
-                segment_map[sid]
+            selected: list[_Selected] = [
+                (segment_map[sid], False, batch_correction_ids)
                 for sid in batch_segment_ids
-                if sid in segment_map and segment_map[sid].has_correction
+                if sid in segment_map
             ]
             total_scanned = len(batch_segment_ids)
-            total_matched = len(corrected_matches)
-
-            # Dry-run mode for batch_id
-            if dry_run:
-                previews_batch: list[tuple[str, int, float, str, bool]] = []
-                for seg in corrected_matches:
-                    previews_batch.append(
-                        (
-                            seg.video_id,
-                            seg.id,
-                            seg.start_time,
-                            seg.corrected_text or "",
-                            False,
-                        )
-                    )
-                return previews_batch
-
-            # Skip further partner/cross-segment logic — go straight to revert
-            unique_video_ids = {seg.video_id for seg in corrected_matches}
-            unique_videos = len(unique_video_ids)
-
-            # Entity mention cascade
-            correction_ids_for_cascade = [c.id for c in corrections]
-            mention_repo = EntityMentionRepository()
-            affected_entity_ids_batch: list[UUID] = []
-            mentions_deleted_batch = 0
-
-            if correction_ids_for_cascade:
-                affected_entity_ids_batch = (
-                    await mention_repo.get_entity_ids_by_correction_ids(
-                        session, correction_ids_for_cascade
-                    )
-                )
-                # Feature 117: the deleted mentions may be proximity evidence;
-                # invalidate their scopes BEFORE the delete (lock order).
-                for (
-                    scope_video_id,
-                    scope_language,
-                ) in await mention_repo.positioned_scopes_by_correction_ids(
-                    session, correction_ids_for_cascade
-                ):
-                    await EntityPairProximityRepository().invalidate_proximity_scopes(
-                        session,
-                        video_id=scope_video_id,
-                        language_code=scope_language,
-                        reason="correction",
-                    )
-                mentions_deleted_batch = await mention_repo.delete_by_correction_ids(
-                    session, correction_ids_for_cascade
-                )
-                # Feature 121 FR-008: recount in the delete's transaction, which the
-                # first chunk commits; after the scopes, before the transcripts.
-                if affected_entity_ids_batch:
-                    await mention_repo.update_entity_counters(
-                        session, affected_entity_ids_batch
-                    )
-                    await mention_repo.update_alias_counters(
-                        session, affected_entity_ids_batch
-                    )
-                if mentions_deleted_batch > 0:
-                    await session.flush()
-
-            reverted_ids_batch: set[int] = set()
-
-            async def _revert_one_batch(session: AsyncSession, segment: Any) -> str:
-                if segment.id in reverted_ids_batch:
-                    return "skipped"
-                try:
-                    await self._correction_service.revert_correction(
-                        session,
-                        segment_id=segment.id,
-                        finalize=False,
-                    )
-                    reverted_ids_batch.add(segment.id)
-                except ValueError:
-                    return "skipped"
-                return "applied"
-
-            total_applied, total_skipped_revert, total_failed, failed_batches = (
-                await self._process_in_batches(
-                    session,
-                    corrected_matches,
-                    _revert_one_batch,
-                    transcript_key=_segment_key,
-                    batch_size=batch_size,
-                    progress_callback=progress_callback,
-                )
+        else:
+            self._validate_pattern(pattern, regex=regex)
+            total_scanned = await self._segment_repo.count_filtered(
+                session, language=language, video_ids=video_ids
             )
-
-            _elapsed = time.monotonic() - _start_time
-            logger.info(
-                "batch_revert completed (batch_id): batch_id=%s, matched=%d, "
-                "applied=%d, skipped=%d (+ %d deleted segments), failed=%d, "
-                "unique_videos=%d, mentions_deleted=%d, duration=%.2fs",
-                batch_id,
-                total_matched,
-                total_applied,
-                total_skipped_revert + total_skipped_deleted,
-                total_skipped_deleted,
-                total_failed,
-                unique_videos,
-                mentions_deleted_batch,
-                _elapsed,
+            matched_segments = await self._segment_repo.find_by_text_pattern(
+                session,
+                pattern=pattern,
+                regex=regex,
+                case_insensitive=case_insensitive,
+                language=language,
+                video_ids=video_ids,
             )
-
-            return BatchCorrectionResult(
-                total_scanned=total_scanned,
-                total_matched=total_matched,
-                total_applied=total_applied,
-                total_skipped=total_skipped_revert + total_skipped_deleted,
-                total_failed=total_failed,
-                failed_batches=failed_batches,
-                unique_videos=unique_videos,
-            )
-
-        # ------ Pattern-based revert (original behavior) ------
-
-        # Step 1: Validate pattern
-        self._validate_pattern(pattern, regex=regex)
-
-        # Step 2: Count total segments in filter scope
-        total_scanned = await self._segment_repo.count_filtered(
-            session,
-            language=language,
-            video_ids=video_ids,
-        )
-
-        # Step 3: Find matching segments (searches effective text)
-        matched_segments = await self._segment_repo.find_by_text_pattern(
-            session,
-            pattern=pattern,
-            regex=regex,
-            case_insensitive=case_insensitive,
-            language=language,
-            video_ids=video_ids,
-        )
-
-        # Step 4: Filter to only segments with active corrections
-        corrected_matches = [seg for seg in matched_segments if seg.has_correction]
-
-        # Step 5: Discover cross-segment partners (T038)
-        # For each matched segment, check if its latest correction has a
-        # [cross-segment:partner=N] marker.  If so, include the partner
-        # in the revert set even if it didn't match the search pattern.
-        seen_segment_ids = {seg.id for seg in corrected_matches}
-        partner_segments: list[Any] = []
-        # Maps segment_id → partner_segment_id for display purposes
-        partner_map: dict[int, int] = {}
-
-        for seg in corrected_matches:
-            partner_id = await self._get_cross_segment_partner_id(session, seg)
-            if partner_id is not None and partner_id not in seen_segment_ids:
+            corrected_matches = [seg for seg in matched_segments if seg.has_correction]
+            # A cross-segment correction's partner steps back with it (T038), even
+            # when the pattern does not match it, right after its pair so both halves
+            # usually share a chunk; no segment twice per run. The partner is found
+            # from the correction on top (not the newest record, which after an undo
+            # may be a revert) and decided against its own half of the pair, so a
+            # partner corrected again since is left and counted (Feature 125).
+            seen_segment_ids = {seg.id for seg in corrected_matches}
+            selected = []
+            for seg in corrected_matches:
+                selected.append((seg, False, None))
+                partner = await self._cross_segment_partner(session, seg)
+                if partner is None or partner[0] in seen_segment_ids:
+                    continue
+                partner_id, pair_ids = partner
                 partner_seg = await session.get(TranscriptSegmentDB, partner_id)
-                if partner_seg is not None and partner_seg.has_correction:
-                    partner_segments.append(partner_seg)
-                    seen_segment_ids.add(partner_id)
-                    partner_map[seg.id] = partner_id
-                elif partner_seg is None:
-                    # T039: Missing partner — log warning, continue
+                if partner_seg is None:
                     logger.warning(
-                        "Cross-segment partner segment %d not found "
-                        "(may have been re-downloaded). Reverting only "
-                        "the surviving segment %d.",
+                        "Cross-segment partner segment %d not found (may have been "
+                        "re-downloaded). Reverting only the surviving segment %d.",
                         partner_id,
                         seg.id,
                     )
+                    continue
+                selected.append((partner_seg, True, pair_ids))
+                seen_segment_ids.add(partner_id)
 
-        all_to_revert = list(corrected_matches) + partner_segments
-        total_matched = len(all_to_revert)
-        partner_cascade_count = len(partner_segments)
-
-        # ------ Dry-run mode ------
+        unique_videos = len({item[0].video_id for item in selected})
         if dry_run:
-            # Return tuples with 5 elements: the 5th is a bool indicating
-            # whether the segment was added via partner cascade.
-            previews: list[tuple[str, int, float, str, bool]] = []
-            for seg in corrected_matches:
-                previews.append(
-                    (
-                        seg.video_id,
-                        seg.id,
-                        seg.start_time,
-                        seg.corrected_text or "",
-                        False,
-                    )
-                )
-            for seg in partner_segments:
-                previews.append(
-                    (
-                        seg.video_id,
-                        seg.id,
-                        seg.start_time,
-                        seg.corrected_text or "",
-                        True,
-                    )
-                )
-            _elapsed = time.monotonic() - _start_time
-            logger.info(
-                "batch_revert completed (dry_run): matched=%d, "
-                "partner_cascade=%d, duration=%.2fs",
-                len(previews),
-                partner_cascade_count,
-                _elapsed,
-            )
-            return previews
-
-        # ------ Live mode ------
-        unique_video_ids = {seg.video_id for seg in all_to_revert}
-        unique_videos = len(unique_video_ids)
-
-        if total_matched == 0:
-            _elapsed = time.monotonic() - _start_time
-            logger.info(
-                "batch_revert completed (zero matches): scanned=%d, duration=%.2fs",
-                total_scanned,
-                _elapsed,
-            )
-            return BatchCorrectionResult(
+            return await self._plan_batch_revert(
+                session,
+                selected,
                 total_scanned=total_scanned,
-                total_matched=0,
-                total_applied=0,
-                total_skipped=0,
-                total_failed=0,
-                failed_batches=0,
-                unique_videos=0,
+                skipped_missing=skipped_missing,
+                unique_videos=unique_videos,
             )
 
-        # ---- T033/T034: Entity mention cascade (FR-016) ----
-        # Before reverting corrections, collect the correction IDs for the
-        # segments being reverted, delete linked entity mentions, and record
-        # which entities need counter recalculation afterward.
-        #
-        # We collect the *latest non-revert* correction ID per segment.
-        # Using a lateral subquery avoids N+1 individual queries.
-        segment_ids_to_revert = [seg.id for seg in all_to_revert]
-
-        # Query: for each segment being reverted, find the latest correction
-        # record's ID (the one that will be reverted).
-        latest_correction_subq = (
-            select(
-                TranscriptCorrectionDB.id,
-                TranscriptCorrectionDB.segment_id,
+        async def _revert_one(session: AsyncSession, item: _Selected) -> str:
+            segment, _partner, decide_ids = item
+            outcome, _target = await self._correction_service.revert_outcome(
+                session, segment, batch_correction_ids=decide_ids
             )
-            .where(
-                TranscriptCorrectionDB.segment_id.in_(segment_ids_to_revert),
-                TranscriptCorrectionDB.correction_type != "revert",
+            if outcome is not BatchRevertOutcome.REVERT:
+                return str(outcome.value)
+            await self._correction_service.revert_correction(
+                session,
+                segment_id=segment.id,
+                finalize=False,
             )
-            .distinct(TranscriptCorrectionDB.segment_id)
-            .order_by(
-                TranscriptCorrectionDB.segment_id,
-                TranscriptCorrectionDB.version_number.desc(),
-            )
-            .subquery()
-        )
-        correction_id_result = await session.execute(
-            select(latest_correction_subq.c.id)
-        )
-        correction_ids_to_cascade: list[UUID] = list(
-            correction_id_result.scalars().all()
-        )
-
-        # Collect affected entity IDs and delete linked mentions BEFORE revert
-        mention_repo = EntityMentionRepository()
-        affected_entity_ids: list[UUID] = []
-        mentions_deleted = 0
-
-        if correction_ids_to_cascade:
-            affected_entity_ids = await mention_repo.get_entity_ids_by_correction_ids(
-                session, correction_ids_to_cascade
-            )
-            # Feature 117: invalidate the deleted mentions' scopes BEFORE the delete.
-            for (
-                scope_video_id,
-                scope_language,
-            ) in await mention_repo.positioned_scopes_by_correction_ids(
-                session, correction_ids_to_cascade
-            ):
-                await EntityPairProximityRepository().invalidate_proximity_scopes(
-                    session,
-                    video_id=scope_video_id,
-                    language_code=scope_language,
-                    reason="correction",
-                )
-            mentions_deleted = await mention_repo.delete_by_correction_ids(
-                session, correction_ids_to_cascade
-            )
-            # Feature 121 FR-008: recount in the delete's transaction, which the first
-            # chunk commits; after the scopes, before the transcripts.
-            if affected_entity_ids:
-                await mention_repo.update_entity_counters(session, affected_entity_ids)
-                await mention_repo.update_alias_counters(session, affected_entity_ids)
-            if mentions_deleted > 0:
-                logger.info(
-                    "batch_revert mention cascade: deleted %d mentions "
-                    "linked to %d corrections, %d entities affected",
-                    mentions_deleted,
-                    len(correction_ids_to_cascade),
-                    len(affected_entity_ids),
-                )
-                await session.flush()
-
-        # ---- End entity mention cascade ----
-
-        # Track which segments have already been reverted (to avoid
-        # double-reverting when both segments in a pair match the pattern).
-        reverted_ids: set[int] = set()
-
-        async def _revert_one(session: AsyncSession, segment: Any) -> str:
-            if segment.id in reverted_ids:
-                return "skipped"
-            try:
-                await self._correction_service.revert_correction(
-                    session,
-                    segment_id=segment.id,
-                    finalize=False,
-                )
-                reverted_ids.add(segment.id)
-            except ValueError:
-                return "skipped"
             return "applied"
 
+        left_unchanged: Counter[str] = Counter()
         total_applied, total_skipped, total_failed, failed_batches = (
             await self._process_in_batches(
                 session,
-                all_to_revert,
+                selected,
                 _revert_one,
-                transcript_key=_segment_key,
+                transcript_key=_selected_key,
+                lock_segment=_selected_id,
+                other_statuses=left_unchanged,
                 batch_size=batch_size,
                 progress_callback=progress_callback,
             )
         )
-
-        _elapsed = time.monotonic() - _start_time
-        logger.info(
-            "batch_revert completed: scanned=%d, matched=%d, applied=%d, "
-            "skipped=%d, failed=%d, failed_batches=%d, unique_videos=%d, "
-            "partner_cascade=%d, mentions_deleted=%d, duration=%.2fs",
-            total_scanned,
-            total_matched,
-            total_applied,
-            total_skipped,
-            total_failed,
-            failed_batches,
-            unique_videos,
-            partner_cascade_count,
-            mentions_deleted,
-            _elapsed,
-        )
-
-        return BatchCorrectionResult(
+        result = BatchCorrectionResult(
             total_scanned=total_scanned,
-            total_matched=total_matched,
+            total_matched=len(selected),
             total_applied=total_applied,
-            total_skipped=total_skipped,
+            total_skipped=total_skipped + skipped_missing,
             total_failed=total_failed,
             failed_batches=failed_batches,
             unique_videos=unique_videos,
+            skipped_corrected_again_count=left_unchanged[
+                BatchRevertOutcome.CORRECTED_AGAIN.value
+            ],
+            skipped_needs_repair_count=left_unchanged[
+                BatchRevertOutcome.NEEDS_REPAIR.value
+            ],
+        )
+        logger.info(
+            "batch_revert completed: batch_id=%s, %s, duration=%.2fs",
+            batch_id,
+            result.model_dump(),
+            time.monotonic() - _start_time,
+        )
+        return result
+
+    async def _plan_batch_revert(
+        self,
+        session: AsyncSession,
+        selected: Sequence[_Selected],
+        *,
+        total_scanned: int,
+        skipped_missing: int,
+        unique_videos: int,
+    ) -> BatchRevertPlan:
+        """The dry run of :meth:`batch_revert`: each segment decided by the same
+        ``revert_outcome`` the real run uses, read without locks, nothing written."""
+        items: list[BatchRevertPlanItem] = []
+        for segment, is_partner, decide_ids in selected:
+            outcome, target_text = await self._correction_service.revert_outcome(
+                session, segment, batch_correction_ids=decide_ids
+            )
+            items.append(
+                BatchRevertPlanItem(
+                    video_id=segment.video_id,
+                    segment_id=segment.id,
+                    start_time=segment.start_time,
+                    current_text=segment_effective_text(
+                        segment.text, segment.corrected_text, segment.has_correction
+                    ),
+                    target_text=target_text,
+                    is_partner=is_partner,
+                    outcome=outcome,
+                )
+            )
+        counts = Counter(item.outcome for item in items)
+        return BatchRevertPlan(
+            result=BatchCorrectionResult(
+                total_scanned=total_scanned,
+                total_matched=len(items),
+                total_applied=counts[BatchRevertOutcome.REVERT],
+                total_skipped=counts[BatchRevertOutcome.SKIPPED] + skipped_missing,
+                total_failed=0,
+                failed_batches=0,
+                unique_videos=unique_videos,
+                skipped_corrected_again_count=counts[
+                    BatchRevertOutcome.CORRECTED_AGAIN
+                ],
+                skipped_needs_repair_count=counts[BatchRevertOutcome.NEEDS_REPAIR],
+            ),
+            items=items,
         )
 
     # ------------------------------------------------------------------
@@ -2448,46 +2250,45 @@ class BatchCorrectionService:
 
     _CROSS_SEGMENT_PARTNER_RE = re.compile(r"\[cross-segment:partner=(\d+)\]")
 
-    async def _get_cross_segment_partner_id(
-        self,
-        session: AsyncSession,
-        segment: Any,
-    ) -> int | None:
-        """
-        Check whether a segment's latest correction has a cross-segment
-        partner marker and return the partner segment ID if found.
+    async def _cross_segment_partner(
+        self, session: AsyncSession, segment: Any
+    ) -> tuple[int, frozenset[UUID]] | None:
+        """The cross-segment partner of the correction on top of ``segment``, and the
+        partner's own half of that pair (Feature 125).
 
-        Parameters
-        ----------
-        session : AsyncSession
-            Database session.
-        segment : TranscriptSegmentDB
-            The segment to inspect.
+        The marker ``[cross-segment:partner=N]`` is read from the correction a revert
+        would undo, not the newest record. The partner's half is its corrections whose
+        marker names ``segment`` (from the same batch when the top has one): batch
+        revert reverts the partner only while one of them is on top of it.
 
         Returns
         -------
-        int or None
-            The partner segment ID, or ``None`` if no marker is present.
+        tuple[int, frozenset[UUID]] or None
+            ``(partner segment id, its pair correction ids)``, or None.
         """
-        # Query the latest correction record for this segment
-        latest_records = await self._correction_repo.get_by_segment(
+        top = await self._correction_service.top_correction(session, segment)
+        if top is None or not top.correction_note:
+            return None
+        match = self._CROSS_SEGMENT_PARTNER_RE.search(top.correction_note)
+        if match is None:
+            return None
+        partner_id = int(match.group(1))
+        records = await self._correction_repo.get_by_segment(
             session,
             segment.video_id,
             segment.language_code,
-            segment.id,
-            limit=1,
+            partner_id,
+            limit=10_000,
         )
-        if not latest_records:
-            return None
-
-        latest = latest_records[0]
-        if not latest.correction_note:
-            return None
-
-        match = self._CROSS_SEGMENT_PARTNER_RE.search(latest.correction_note)
-        if match:
-            return int(match.group(1))
-        return None
+        pair_ids = frozenset(
+            r.id
+            for r in records
+            if r.correction_note
+            and (m := self._CROSS_SEGMENT_PARTNER_RE.search(r.correction_note))
+            and int(m.group(1)) == segment.id
+            and (top.batch_id is None or r.batch_id == top.batch_id)
+        )
+        return partner_id, pair_ids
 
     @staticmethod
     def _extract_pattern_tokens(pattern: str, regex: bool) -> list[str]:
@@ -2896,6 +2697,18 @@ class BatchCorrectionService:
         for offset in range(0, len(matches), batch_size):
             chunk = matches[offset : offset + batch_size]
             try:
+                # Segments before scopes (FR-007). The lock refreshes the pairs'
+                # segments, but each match's new texts were computed before it; a
+                # correction committed in between is not detected (pre-existing,
+                # recorded as a Feature 125 follow-up).
+                await self._segment_repo.lock_for_history(
+                    session,
+                    [
+                        seg.id
+                        for csm in chunk
+                        for seg in (csm.pair.segment_a, csm.pair.segment_b)
+                    ],
+                )
                 chunk_applied = 0
                 chunk_skipped = 0
                 chunk_scopes: set[tuple[str, str]] = set()
@@ -3106,6 +2919,8 @@ class BatchCorrectionService:
         process_fn: Callable[[AsyncSession, T], Awaitable[str]],
         *,
         transcript_key: Callable[[T], tuple[str, str]],
+        lock_segment: Callable[[T], int] | None = None,
+        other_statuses: Counter[str] | None = None,
         batch_size: int = 100,
         progress_callback: Callable[[int], None] | None = None,
     ) -> tuple[int, int, int, int]:
@@ -3138,6 +2953,15 @@ class BatchCorrectionService:
             applied item's transcript is finalized just before the chunk commits
             (Feature 120 FR-006, FR-006b), so no commit leaves a transcript's
             derived metadata behind its segments.
+        other_statuses : Counter[str] or None, optional
+            When given, a status other than ``"applied"`` and ``"skipped"`` is not
+            applied: it is counted here, for chunks that commit only (batch revert's
+            reasons for leaving a segment unchanged, Feature 125).
+        lock_segment : Callable[[T], int] or None, optional
+            The segment an item writes the history of. Each chunk locks all of its
+            items' segments in one statement, in id order, before its first item
+            (Feature 125, FR-007), so the chunk takes segments before any scope and
+            cannot deadlock with a single correction on one of them.
         batch_size : int, optional
             Number of items per transaction chunk (default 100).
         progress_callback : Callable[[int], None] or None, optional
@@ -3157,13 +2981,20 @@ class BatchCorrectionService:
         for offset in range(0, len(items), batch_size):
             chunk = items[offset : offset + batch_size]
             try:
+                if lock_segment is not None:
+                    await self._segment_repo.lock_for_history(
+                        session, [lock_segment(item) for item in chunk]
+                    )
                 chunk_applied = 0
                 chunk_skipped = 0
+                chunk_other: Counter[str] = Counter()
                 chunk_keys: set[tuple[str, str]] = set()
                 for item in chunk:
                     status = await process_fn(session, item)
                     if status == "skipped":
                         chunk_skipped += 1
+                    elif other_statuses is not None and status != "applied":
+                        chunk_other[status] += 1
                     else:
                         chunk_applied += 1
                         chunk_keys.add(transcript_key(item))
@@ -3184,6 +3015,8 @@ class BatchCorrectionService:
                 await session.commit()
                 total_applied += chunk_applied
                 total_skipped += chunk_skipped
+                if other_statuses is not None:
+                    other_statuses.update(chunk_other)
 
                 logger.debug(
                     "Batch committed: offset=%d, applied=%d, skipped=%d",

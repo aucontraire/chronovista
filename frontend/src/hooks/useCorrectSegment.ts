@@ -18,6 +18,7 @@ import {
 } from "@tanstack/react-query";
 
 import { apiFetch } from "../api/config";
+import { revertPreviewQueryKey } from "./useRevertPreview";
 import { segmentsQueryKey } from "./useTranscriptSegments";
 import type { SegmentListResponse } from "../types/transcript";
 import type {
@@ -159,6 +160,11 @@ export function useCorrectSegment(
 
     onSuccess: (response, variables) => {
       // Overwrite optimistic values with server-authoritative data
+      // Where the next revert lands has changed (Feature 125, FR-008)
+      queryClient.invalidateQueries({
+        queryKey: revertPreviewQueryKey(videoId, languageCode, variables.segmentId),
+      });
+
       const { segment_state, correction } = response.data;
 
       queryClient.setQueryData<InfiniteData<SegmentListResponse>>(

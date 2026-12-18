@@ -96,16 +96,18 @@ _EXPECTED_PRODUCER_CALL_SITES = {
     "api/routers/entity_mentions.py": 4,  # alias create + rename; exclude + restore
     "cli/entity_commands.py": 3,  # add-alias, remove-alias, edit-alias rename
     "repositories/video_transcript_repository.py": 1,  # segment (re)creation
-    # apply_to_segments; the cross-segment chunk commit; 2 revert branches
-    "services/batch_correction_service.py": 4,
+    # apply_to_segments; the cross-segment chunk commit. (Feature 125: the two
+    # batch_revert cascade branches are gone; each revert marks its scopes itself.)
+    "services/batch_correction_service.py": 2,
     "services/entity_curation_service.py": 5,  # rename + undo; alias delete + undo; undo exclusion
     "services/entity_mention_scan_service.py": 2,  # per-segment + cross-segment scan
     # link a tag to an existing entity's name; delete the replaced entity
     # (classify --force); undo a classify (Feature 121)
     "services/tag_management.py": 3,
     "services/transcript_whitespace_service.py": 1,  # whitespace normalization
-    # #426: a correction (or revert) whose edit removes a mention's own words
-    "services/transcript_correction_service.py": 1,
+    # #426: a correction (or revert) whose edit removes a mention's own words; and
+    # (Feature 125, FR-023) a revert removing the mentions its undone correction made
+    "services/transcript_correction_service.py": 2,
     # #426: `entities repair-mentions` removing or moving stale/duplicate mentions
     # (behavioural test: tests/integration/services/test_mention_repair.py)
     "services/mention_repair_service.py": 1,
@@ -134,7 +136,7 @@ def test_the_proximity_producers_are_exactly_the_audited_call_sites() -> None:
         "invalidate (and get a behavioral test in test_proximity_producers.py); if you "
         "removed one, proximity can silently go stale. Update the map deliberately."
     )
-    assert sum(_EXPECTED_PRODUCER_CALL_SITES.values()) == 27
+    assert sum(_EXPECTED_PRODUCER_CALL_SITES.values()) == 26
 
 
 def test_the_current_predicate_has_one_home() -> None:

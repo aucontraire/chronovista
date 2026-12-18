@@ -48,18 +48,35 @@ RAW_SQL = re.compile(r"(?is)\b(case|coalesce)\b.*corrected_text")
 
 #: ``(module, qualified function)``: the exact source of each allowed shape, and why.
 ALLOWED: dict[tuple[str, str], list[str]] = {
-    # The dry-run previews show the correction about to be reverted, on segments
-    # selected because they are corrected: not a decision about what a segment reads as.
-    ("services/batch_correction_service.py", "batch_revert"): [
-        "seg.corrected_text or ''",
-        "seg.corrected_text or ''",
-        "seg.corrected_text or ''",
-    ],
     # Filters correction *records* whose two sides differ, not a segment's text.
     ("cli/correction_commands.py", "analyze_diffs._run"): [
         "c.correction_type != 'revert' and c.correction_type != 'revert_to_original' "
         "and (c.correction_type != 'revert_to_prior') "
         "and (c.original_text != c.corrected_text)",
+    ],
+    # Feature 125: the history repair links a legacy revert by where it landed, a
+    # comparison of correction *records'* texts, not of what a segment reads as.
+    ("services/transcript_correction_service.py", "_plan_history_repair"): [
+        "if stack and by_id[stack[-1]].original_text == r.corrected_text:\n"
+        "    links.append((r.id, stack.pop()))\n"
+        "else:\n"
+        "    marks.append(r.id)",
+    ],
+    # Feature 125: the revert (and its preview) hand the segment's stored columns to the T8 comparison
+    # in the home (stored state against what the history derives); it does not
+    # decide what the segment reads as.
+    ("services/transcript_correction_service.py", "_agreeing_state"): [
+        "if not segment_agrees_with_history(state, "
+        "has_correction=segment.has_correction, "
+        "corrected_text=segment.corrected_text, fold=normalize_segment_text):\n"
+        "    return (history, None)",
+    ],
+    # Feature 125: the no-op rule compares a correction *record's* two sides (a revert
+    # may leave them equal); it does not decide what a segment reads as.
+    ("models/transcript_correction.py", "validate_corrected_text_differs"): [
+        "if self.corrected_text == self.original_text and (not is_revert):\n"
+        "    raise ValueError('corrected_text must differ from original_text; no-op "
+        "corrections are not permitted')",
     ],
     # Compares a correction *pattern's* two sides (correction records), not a segment.
     ("services/cross_segment_discovery.py", "_discover_from_patterns"): [
@@ -117,12 +134,15 @@ CALLS: dict[tuple[str, str], int] = {
     ("repositories/transcript_correction_repository.py", "effective_text_sql"): 1,
     ("repositories/transcript_segment_repository.py", "effective_text_sql"): 6,
     ("repositories/transcript_segment_repository.py", "effective_text_ilike_sql"): 1,
-    ("services/batch_correction_service.py", "segment_effective_text"): 11,
+    # +1 (Feature 125): the batch revert's dry run shows each segment's current text
+    ("services/batch_correction_service.py", "segment_effective_text"): 12,
     ("services/cross_segment_discovery.py", "effective_text_sql"): 2,
     ("services/cross_segment_discovery.py", "segment_effective_text"): 1,
     ("services/entity_mention_scan_service.py", "effective_text_sql"): 1,
     ("services/phonetic_matcher.py", "segment_effective_text"): 1,
-    ("services/transcript_correction_service.py", "segment_effective_text"): 3,
+    # +3 (Feature 125): the history repair reads the segment's text now (the planner's
+    # no-op repair records), and its reset reads the text before and after
+    ("services/transcript_correction_service.py", "segment_effective_text"): 6,
     ("services/transcript_text_index.py", "segment_effective_text"): 1,
 }
 

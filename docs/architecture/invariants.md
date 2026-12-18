@@ -1,6 +1,6 @@
 # System invariants
 
-*Created 2026-11-25 · Last updated 2026-12-16*
+*Created 2026-11-25 · Last updated 2026-12-18*
 
 This page lists what must stay true in chronovista, whatever a feature changes. Each entry says what the rule is, why
 we know it matters, what enforces it, and how to check it on the data.
@@ -129,6 +129,8 @@ and bulk inserts bypass it, and the database has no matching constraints.
 - A transcript's "has corrections" flag is true exactly when one of its segments is corrected.
 - Its correction count is the number of segments currently corrected ("active corrections", Feature 033 FR-014a).
   Correcting an already corrected segment adds a version, not a count.
+- Since Feature 125 a revert is an undo (T8): it lowers the count only when it steps the segment back to its
+  original, and a revert that lands on an earlier correction leaves it.
 
 - **Home:** `TranscriptSegmentRepository.finalize_transcripts`, the only writer of the flag and the count. It
   recomputes both from the segments, by the check's own count.
@@ -201,6 +203,29 @@ space in segment order, by the rule the full-text rebuild uses.
 - **Receipt:** the 2026-11-26 invariant sweep. The rebuild ran only after batch corrections, and selected
   transcripts by the stored flag, so the 80 transcripts behind T1's flag mismatch were never rebuilt.
 
+### T8: A segment's correction state is what its history derives
+
+A revert is an editor's undo (Feature 125): corrections push onto an undo stack and each revert removes the newest
+correction still in effect, never a revert, recording which one it undid. For every segment with a correction history,
+the segment is corrected exactly when a correction is in effect, and then its correction is the top one's text.
+
+- **Home:** `correction_undo_state` in `db/transcript_rules.py`, and `segment_agrees_with_history` for the comparison.
+  Every reader goes through them: the revert, the revert preview, the history's "undone" flags, batch revert, the
+  history repair and this check.
+- **Status:** Enforced (Feature 125).
+  - `tests/unit/architecture/test_correction_undo_single_source_fitness.py` pins the rule's readers, keeps the stored
+    link out of other code, and forbids deciding a revert by version number.
+  - `tests/unit/db/test_transcript_rules.py` holds the rule's property test against a reference undo stack.
+  - `tests/integration/services/test_revert_undo.py` drives every revert path, the mention removal and concurrent
+    writers.
+  - The revert refuses a segment whose stored state disagrees with its history, or whose history needs repair, with
+    `CORRECTION_HISTORY_NEEDS_REPAIR` (409); `chronovista corrections repair-history` puts older history right.
+- **Check:** `T8-history-derives-text`. It reports a segment whose stored state differs from what its history derives,
+  and a segment whose history needs repair. Keys are segment ids.
+- **Receipt:** #431. Before Feature 125 a revert undid the newest record whatever it was, so repeated reverts toggled
+  between the last two texts and a segment could never return to its original. Production held 23 unlinked reverts
+  and 4 segments with duplicate first corrections (measured 2026-12-17).
+
 ## Counting
 
 "Counts" means one of two related rules. The association rule decides whether an entity is linked to a video. The
@@ -267,6 +292,9 @@ counted row.
 ### C3: Stored entity counters equal a recount
 
 Each entity's `mention_count` and `video_count` equal a recount of its mentions under the stored-counter rule.
+
+Since Feature 125 a revert removes the mentions its undone correction created and recounts in the same block
+(`_rebase_segment_mentions`); `batch_revert` is no longer a producer of its own.
 
 - **Home:** `_entity_counter_recount`, shared by `update_entity_counters` (the writer) and the audit.
 - **Status:** Enforced (Feature 121).
@@ -338,11 +366,19 @@ same transaction. Every correction path takes locks in this order, so a writer t
   wrong: the scan, re-download, the entity rename and its undo, and the undo of an alias delete; undo-classify now
   marks its scopes too.
 - **Check:** none on data; that guard.
-- **The global order** (Feature 120): scopes, then entity counters, then transcripts (the finalizer locks them in key
-  order), then commit. The finalizer guard checks that every batch commit point marks its scopes before it
-  finalizes.
+- **The global order** (Feature 120, amended by Feature 125): segment locks (key order), then scopes, then entity
+  counters, then transcripts (the finalizer locks them in key order), then commit. Every writer of a segment's
+  correction history locks its segments first (`lock_for_history`, FOR NO KEY UPDATE, in id order), and a transaction
+  touching several (a batch chunk, a cross-segment pair) locks them all before its first write. The finalizer guard
+  checks that every batch commit point marks its scopes before it finalizes, that apply and revert lock before
+  anything else, and that every batch chunk locks its segments before its first write or scope.
+- **Reverts remove what they undo** (Feature 125, FR-023): a revert, single or batch, removes the mentions its undone
+  correction created, inside its own P1-ordered block (scopes, delete, recount). The two batch-revert cascades that
+  did this before the revert are gone.
 - **Receipt:** Feature 117 (proximity kept current). A review of the #426 repair found it writing in the opposite
-  order.
+  order. Feature 125: 4 production segments held duplicate first corrections, because the history lock was taken on
+  history rows and an empty history locks nothing; and a batch chunk that took S1, a scope, then S2 deadlocked with a
+  single correction on S2 (reproduced by `TestBatchChunkLocksItsSegmentsFirst`).
 
 ### P2: One rule for which mentions are evidence
 

@@ -17,6 +17,7 @@
 import { useEffect, useRef, useState } from "react";
 
 import { useBatchHistory, useRevertBatch } from "../hooks/useBatchHistory";
+import type { BatchRevertResult } from "../hooks/useBatchHistory";
 import { isApiError } from "../api/config";
 import type { BatchSummary } from "../types/corrections";
 
@@ -37,6 +38,33 @@ function formatTimestamp(iso: string): string {
   } catch {
     return iso;
   }
+}
+
+/**
+ * Outcome of a batch revert. Reverted and skipped are always shown; the two
+ * Feature 125 counts only when non-zero. Plain text inside a status region, so
+ * it is announced without relying on colour.
+ */
+function RevertResultSummary({ result }: { result: BatchRevertResult }) {
+  return (
+    <div
+      role="status"
+      aria-live="polite"
+      className="mb-4 rounded-lg border border-slate-200 bg-white px-4 py-3 text-sm text-slate-700"
+    >
+      <p>Reverted: {result.reverted_count}</p>
+      <p>Skipped: {result.skipped_count}</p>
+      {result.skipped_corrected_again_count > 0 && (
+        <p>Corrected again after the batch: {result.skipped_corrected_again_count}</p>
+      )}
+      {result.skipped_needs_repair_count > 0 && (
+        <p>
+          History needs repair: {result.skipped_needs_repair_count} (run{" "}
+          <code>chronovista corrections repair-history</code>)
+        </p>
+      )}
+    </div>
+  );
 }
 
 /** Derive a human-readable error message from a revert failure. */
@@ -306,6 +334,8 @@ export function BatchHistoryPage() {
   } = useBatchHistory();
 
   const revertMutation = useRevertBatch();
+  /** Outcome of the most recent successful revert, shown above the list. */
+  const [revertResult, setRevertResult] = useState<BatchRevertResult | null>(null);
 
   // -------------------------------------------------------------------------
   // Dialog state
@@ -340,6 +370,7 @@ export function BatchHistoryPage() {
   function handleOpenDialog(batch: BatchSummary, triggerEl: HTMLElement) {
     triggerRef.current = triggerEl;
     revertMutation.reset(); // clear any previous error
+    setRevertResult(null);
     setConfirmingBatch(batch);
   }
 
@@ -353,7 +384,8 @@ export function BatchHistoryPage() {
   function handleConfirmRevert() {
     if (!confirmingBatch) return;
     revertMutation.mutate(confirmingBatch.batch_id, {
-      onSuccess: () => {
+      onSuccess: (result) => {
+        setRevertResult(result);
         setConfirmingBatch(null);
         // Return focus to the Revert button that opened the dialog so it is
         // not silently lost after a successful revert (FR-027).
@@ -376,6 +408,8 @@ export function BatchHistoryPage() {
           its corrections.
         </p>
       </div>
+
+      {revertResult && <RevertResultSummary result={revertResult} />}
 
       {/* Loading state */}
       {isLoading && <BatchHistorySkeleton />}

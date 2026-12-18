@@ -528,6 +528,29 @@ class CorrectionType(str, Enum):
     """System-only: marks a revert of a previous correction."""
 
 
+class BatchRevertOutcome(str, Enum):
+    """What reverting a batch does to one segment (Feature 125, data-model.md)."""
+
+    REVERT = "revert"
+    """The segment steps back one correction."""
+
+    CORRECTED_AGAIN = "corrected_again"
+    """A later correction sits on top of the batch's; the segment is left unchanged."""
+
+    NEEDS_REPAIR = "needs_repair"
+    """The segment's history needs ``corrections repair-history``; left unchanged."""
+
+    SKIPPED = "skipped"
+    """Nothing to revert (no correction in effect, or already undone)."""
+
+
+#: ``correction_note`` of a record written by ``corrections repair-history`` (Feature 125).
+#: Only such a revert may lack ``reverts_correction_id``, and only such a record may leave
+#: the text unchanged. ``chk_transcript_corrections_revert_link`` repeats the literal,
+#: because migrations do not import application code.
+REPAIR_NOTE = "history-repair (#431)"
+
+
 class DetectionMethod(str, Enum):
     """Methods by which an entity mention was detected in transcript text."""
 

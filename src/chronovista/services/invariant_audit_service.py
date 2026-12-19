@@ -35,6 +35,9 @@ from chronovista.repositories.entity_mention_repository import EntityMentionRepo
 from chronovista.repositories.relationship_candidate_repository import (
     RelationshipCandidateRepository,
 )
+from chronovista.repositories.transcript_correction_repository import (
+    TranscriptCorrectionRepository,
+)
 from chronovista.repositories.transcript_segment_repository import (
     TranscriptSegmentRepository,
 )
@@ -398,6 +401,7 @@ _tags = CanonicalTagRepository()
 _mentions = EntityMentionRepository()
 _transcripts = VideoTranscriptRepository()
 _candidates = RelationshipCandidateRepository()
+_corrections = TranscriptCorrectionRepository()
 
 
 async def _t1_flag(session: AsyncSession) -> dict[str, set[str]]:
@@ -414,6 +418,12 @@ async def _t2(session: AsyncSession) -> dict[str, set[str]]:
 
 async def _t7(session: AsyncSession) -> dict[str, set[str]]:
     return {"T7-stored-full-text": await _segments.stale_full_texts(session)}
+
+
+async def _t8(session: AsyncSession) -> dict[str, set[str]]:
+    return {
+        "T8-history-derives-text": await _corrections.history_state_violations(session)
+    }
 
 
 async def _g1(session: AsyncSession) -> dict[str, set[str]]:
@@ -493,6 +503,11 @@ REGISTRY: tuple[InvariantCheck, ...] = validate_registry(
             "A corrected transcript's stored full text equals its segments' effective text.",
             _t7,
             "library_identifier",
+        ),
+        _check(
+            "T8-history-derives-text",
+            "A segment's correction state is what its correction history derives.",
+            _t8,
         ),
         _check(
             "G1-alias-placement",

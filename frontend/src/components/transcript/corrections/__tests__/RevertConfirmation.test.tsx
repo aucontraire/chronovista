@@ -16,7 +16,7 @@
 import { render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import { RevertConfirmation } from "../RevertConfirmation";
+import { RevertConfirmation, revertQuestion } from "../RevertConfirmation";
 import type { RevertConfirmationProps } from "../RevertConfirmation";
 
 /**
@@ -26,6 +26,7 @@ function createDefaultProps(
   overrides: Partial<RevertConfirmationProps> = {}
 ): RevertConfirmationProps {
   return {
+    view: { kind: "previous_correction", text: "alpha text" },
     isPending: false,
     onConfirm: vi.fn(),
     onCancel: vi.fn(),
@@ -38,11 +39,13 @@ describe("RevertConfirmation", () => {
     vi.clearAllMocks();
   });
 
-  describe("Test 1 — Renders 'Revert to previous version?' text", () => {
+  // Changed (Feature 125): the old fixed "Revert to previous version?" wording is
+  // replaced by destination-specific wording; see the "Feature 125" block below.
+  describe("Test 1 — Renders the destination question", () => {
     it("displays the confirmation label text", () => {
       render(<RevertConfirmation {...createDefaultProps()} />);
 
-      expect(screen.getByText("Revert to previous version?")).toBeInTheDocument();
+      expect(screen.getByText("Revert to the previous correction?")).toBeInTheDocument();
     });
   });
 
@@ -214,11 +217,129 @@ describe("RevertConfirmation", () => {
       render(<RevertConfirmation {...createDefaultProps()} />);
 
       // The label text is inside the container — find its parent container
-      const label = screen.getByText("Revert to previous version?");
-      const container = label.closest("div");
+      // Changed (Feature 125): label wording is now destination-specific.
+      const label = screen.getByText("Revert to the previous correction?");
+      // Changed (Feature 125): the label now sits in a text wrapper div inside the container.
+      const container = label.closest("div")?.parentElement;
       expect(container).not.toBeNull();
       expect(container!.className).toContain("bg-amber-50");
       expect(container!.className).toContain("border-amber-200");
+    });
+  });
+
+  describe("Feature 125 — destination wording", () => {
+    it("previous_correction: asks about the previous correction and shows its text", () => {
+      render(
+        <RevertConfirmation
+          {...createDefaultProps({ view: { kind: "previous_correction", text: "alpha text" } })}
+        />
+      );
+
+      expect(screen.getByText("Revert to the previous correction?")).toBeInTheDocument();
+      expect(screen.getByText("alpha text")).toBeInTheDocument();
+    });
+
+    it("original: asks about the original and shows the original text", () => {
+      render(
+        <RevertConfirmation
+          {...createDefaultProps({ view: { kind: "original", text: "beta text" } })}
+        />
+      );
+
+      expect(screen.getByText("Revert to the original?")).toBeInTheDocument();
+      expect(screen.getByText("beta text")).toBeInTheDocument();
+      expect(screen.queryByText(/previous correction/)).not.toBeInTheDocument();
+    });
+
+    // Changed: this used to pin "revert still available" while loading. FR-008 allows a
+    // destination-less revert only once the preview has FAILED, not while it is loading,
+    // so Confirm is now disabled and focus starts on Cancel.
+    it("loading: neutral wording, no destination claim, Confirm disabled, focus on Cancel", () => {
+      render(<RevertConfirmation {...createDefaultProps({ view: { kind: "loading" } })} />);
+
+      expect(screen.getByText("Checking what the revert will do...")).toBeInTheDocument();
+      expect(screen.queryByText(/Revert to the/)).not.toBeInTheDocument();
+      expect(screen.queryByTestId("revert-target-text")).not.toBeInTheDocument();
+      const confirm = screen.getByRole("button", { name: /confirm/i });
+      expect(confirm).toBeDisabled();
+      expect(confirm).toHaveAttribute("aria-disabled", "true");
+      expect(document.activeElement).toBe(screen.getByRole("button", { name: /cancel/i }));
+    });
+
+    it("moves focus to Confirm when the preview resolves", () => {
+      const props = createDefaultProps({ view: { kind: "loading" } });
+      const { rerender } = render(<RevertConfirmation {...props} />);
+      expect(document.activeElement).toBe(screen.getByRole("button", { name: /cancel/i }));
+
+      rerender(<RevertConfirmation {...props} view={{ kind: "original", text: "alpha" }} />);
+
+      const confirm = screen.getByRole("button", { name: /confirm/i });
+      expect(confirm).toBeEnabled();
+      expect(document.activeElement).toBe(confirm);
+    });
+
+    it("moves focus to Confirm when the preview fails (fallback wording)", () => {
+      const props = createDefaultProps({ view: { kind: "loading" } });
+      const { rerender } = render(<RevertConfirmation {...props} />);
+
+      rerender(<RevertConfirmation {...props} view={{ kind: "unknown" }} />);
+
+      expect(document.activeElement).toBe(screen.getByRole("button", { name: /confirm/i }));
+    });
+
+    it('unknown (preview failed): offers "Revert this correction?" with no text (FR-008)', async () => {
+      const user = userEvent.setup();
+      const onConfirm = vi.fn();
+      render(
+        <RevertConfirmation {...createDefaultProps({ view: { kind: "unknown" }, onConfirm })} />
+      );
+
+      expect(screen.getByText("Revert this correction?")).toBeInTheDocument();
+      expect(screen.queryByTestId("revert-target-text")).not.toBeInTheDocument();
+      await user.click(screen.getByRole("button", { name: /confirm/i }));
+      expect(onConfirm).toHaveBeenCalledOnce();
+    });
+
+    it("needs-repair: names the command and offers no revert button (US2-5)", () => {
+      render(
+        <RevertConfirmation {...createDefaultProps({ view: { kind: "needs-repair" } })} />
+      );
+
+      expect(screen.getByText(/must be repaired/)).toBeInTheDocument();
+      expect(screen.getByText(/chronovista corrections repair-history/)).toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: /confirm/i })).not.toBeInTheDocument();
+      expect(screen.getByRole("button", { name: /close/i })).toBeInTheDocument();
+    });
+
+    it("needs-repair: focus lands on Close and Escape still cancels", async () => {
+      const user = userEvent.setup();
+      const onCancel = vi.fn();
+      render(
+        <RevertConfirmation
+          {...createDefaultProps({ view: { kind: "needs-repair" }, onCancel })}
+        />
+      );
+
+      expect(document.activeElement).toBe(screen.getByRole("button", { name: /close/i }));
+      await user.keyboard("{Escape}");
+      expect(onCancel).toHaveBeenCalledOnce();
+    });
+
+    it("nothing-to-revert: shows no revert button", () => {
+      render(
+        <RevertConfirmation {...createDefaultProps({ view: { kind: "nothing-to-revert" } })} />
+      );
+
+      expect(screen.getByText("There is no correction to revert.")).toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: /confirm/i })).not.toBeInTheDocument();
+    });
+
+    it("revertQuestion gives the wording the live region announces", () => {
+      expect(revertQuestion({ kind: "original", text: "alpha" })).toBe("Revert to the original?");
+      expect(revertQuestion({ kind: "previous_correction", text: "alpha" })).toBe(
+        "Revert to the previous correction?"
+      );
+      expect(revertQuestion({ kind: "unknown" })).toBe("Revert this correction?");
     });
   });
 });

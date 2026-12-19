@@ -49,6 +49,7 @@ class ErrorCode(str, Enum):
     NO_ACTIVE_CORRECTION = "NO_ACTIVE_CORRECTION"
     SEGMENT_TRANSCRIPT_MISMATCH = "SEGMENT_TRANSCRIPT_MISMATCH"
     INVALID_CORRECTION_TYPE = "INVALID_CORRECTION_TYPE"
+    CORRECTION_HISTORY_NEEDS_REPAIR = "CORRECTION_HISTORY_NEEDS_REPAIR"
 
     # 5xx Server Errors
     INTERNAL_ERROR = "INTERNAL_ERROR"
@@ -104,6 +105,7 @@ ERROR_TITLES: dict[ErrorCode, str] = {
     ErrorCode.NO_ACTIVE_CORRECTION: "No Active Correction",
     ErrorCode.SEGMENT_TRANSCRIPT_MISMATCH: "Segment Not In Transcript",
     ErrorCode.INVALID_CORRECTION_TYPE: "Invalid Correction Type",
+    ErrorCode.CORRECTION_HISTORY_NEEDS_REPAIR: "Correction History Needs Repair",
     ErrorCode.QUERY_TIMEOUT: "Query Timeout",
 }
 """Mapping from ErrorCode to human-readable RFC 7807 title."""

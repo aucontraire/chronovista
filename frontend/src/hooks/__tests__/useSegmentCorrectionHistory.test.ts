@@ -42,6 +42,8 @@ function makeCorrectionRecord(
     corrected_by_user_id: null,
     corrected_at: "2024-01-01T12:00:00Z",
     version_number: 1,
+    reverts_correction_id: null,
+    undone: false,
     ...overrides,
   };
 }

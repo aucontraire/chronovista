@@ -193,10 +193,12 @@ Append-only audit record for transcript segment corrections (Feature 033).
 | `corrected_at` | TIMESTAMP WITH TIME ZONE | no | `now()` |  |
 | `version_number` | INTEGER | no |  |  |
 | `batch_id` | UUID | yes |  |  |
+| `reverts_correction_id` | UUID | yes |  | FK → `transcript_corrections.id` |
 
 **Constraints:**
 
 - FOREIGN KEY `video_id`, `language_code` → `video_transcripts.video_id`, `video_transcripts.language_code` (`fk_transcript_corrections_transcript`)
+- CHECK `chk_transcript_corrections_revert_link`: `(correction_type <> 'revert' AND reverts_correction_id IS NULL) OR (correction_type = 'revert' AND (reverts_correction_id IS NOT NULL OR correction_note IS NOT DISTINCT FROM 'history-repair (#431)'))`
 - CHECK `chk_transcript_corrections_version_number_positive`: `version_number >= 1`
 
 **Indexes:**
@@ -204,6 +206,7 @@ Append-only audit record for transcript segment corrections (Feature 033).
 - INDEX `idx_transcript_corrections_lookup` on `video_id`, `language_code`, `corrected_at`
 - INDEX `idx_transcript_corrections_segment` on `segment_id`, `corrected_at`
 - INDEX `ix_transcript_corrections_batch_id` on `batch_id`
+- UNIQUE INDEX `uq_transcript_corrections_reverts_correction` on `reverts_correction_id`
 
 ## User Data
 

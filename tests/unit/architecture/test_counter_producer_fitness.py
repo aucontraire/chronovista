@@ -48,6 +48,10 @@ MENTION_WRITES = frozenset(
         "move_mention_offsets",
         "relabel_mentions",
         "restore_mentions",
+        # Not listed (Feature 125): ``repoint_correction_ids`` moves a mention's
+        # created-by link between duplicate copies of one correction (the history
+        # repair). Its text, positions and what counts are unchanged, so no counter
+        # input moves; the repair's resets recount through _write_segment_state.
         "unstamp_alias_stumbles",
         "_create_entity_mentions_for_segment",
         "_create_cross_segment_entity_mention",
@@ -101,7 +105,9 @@ COUNTER_PRODUCERS: frozenset[tuple[str, str]] = frozenset(
             "services/batch_correction_service.py",
             "BatchCorrectionService._apply_cross_segment_corrections",
         ),
-        ("services/batch_correction_service.py", "BatchCorrectionService.batch_revert"),
+        # (Feature 125: batch_revert is no longer a producer. Its pre-revert mention
+        # cascades are gone; each revert removes its undone correction's mentions in
+        # _rebase_segment_mentions, below.)
         # The correction rebase (#426): test_mention_correction_integrity.py
         # (test_empty_the_segment)
         (
@@ -190,7 +196,9 @@ RECOUNTS_PER_FILE: dict[str, int] = {
     "cli/entity_commands.py": 4,
     "repositories/entity_mention_repository.py": 2,
     "repositories/video_transcript_repository.py": 1,
-    "services/batch_correction_service.py": 4,
+    # apply_to_segments, the cross-segment chunk (Feature 125: batch_revert's two
+    # cascade recounts are gone; each revert recounts in its own rebase)
+    "services/batch_correction_service.py": 2,
     "services/entity_curation_service.py": 4,
     "services/entity_mention_scan_service.py": 5,
     "services/mention_repair_service.py": 1,

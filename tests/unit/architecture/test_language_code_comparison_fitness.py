@@ -88,6 +88,9 @@ COVERED_SURFACES: dict[tuple[str, str], str] = {
     ("api/routers/transcript_corrections.py", "revert_correction"): (
         "TestCorrectionEndpointsLanguage"
     ),
+    ("api/routers/transcript_corrections.py", "preview_revert"): (
+        "TestCorrectionEndpointsLanguage"
+    ),
     ("api/routers/transcript_corrections.py", "get_correction_history"): (
         "TestOtherLanguageFilters"
     ),

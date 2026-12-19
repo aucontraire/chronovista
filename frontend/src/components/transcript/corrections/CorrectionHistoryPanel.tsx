@@ -13,7 +13,7 @@
 
 import type React from "react";
 import type { CorrectionAuditRecord, CorrectionType } from "../../../types/corrections";
-import { CORRECTION_TYPE_LABELS } from "../../../types/corrections";
+import { CORRECTION_TYPE_LABELS, HISTORY_REPAIR_NOTE } from "../../../types/corrections";
 
 /**
  * Props for the CorrectionHistoryPanel component.
@@ -42,10 +42,36 @@ function getCorrectionTypeLabel(type: CorrectionType | "revert"): string {
 }
 
 /**
+ * Label for a record: a repair record reads "History repair"; a revert reads
+ * "Undid v{n}" when the undone record is on the page shown, otherwise
+ * "Undid an earlier correction" (Feature 125, US2).
+ */
+function getRecordLabel(
+  record: CorrectionAuditRecord,
+  records: CorrectionAuditRecord[]
+): string {
+  if (record.correction_type !== "revert") {
+    return getCorrectionTypeLabel(record.correction_type);
+  }
+  if (record.correction_note === HISTORY_REPAIR_NOTE) return "History repair";
+  const undone =
+    record.reverts_correction_id === null
+      ? undefined
+      : records.find((r) => r.id === record.reverts_correction_id);
+  return undone ? `Undid v${undone.version_number}` : "Undid an earlier correction";
+}
+
+/**
  * HistoryRecordRow renders a single CorrectionAuditRecord row.
  */
-function HistoryRecordRow({ record }: { record: CorrectionAuditRecord }) {
-  const label = getCorrectionTypeLabel(record.correction_type);
+function HistoryRecordRow({
+  record,
+  records,
+}: {
+  record: CorrectionAuditRecord;
+  records: CorrectionAuditRecord[];
+}) {
+  const label = getRecordLabel(record, records);
   const formattedDate = new Date(record.corrected_at).toLocaleDateString();
 
   return (
@@ -58,6 +84,11 @@ function HistoryRecordRow({ record }: { record: CorrectionAuditRecord }) {
         <span className="inline-flex items-center px-1.5 py-0.5 rounded text-xs font-medium bg-slate-100 text-slate-700">
           {label}
         </span>
+        {record.undone && (
+          <span className="inline-flex items-center px-1.5 py-0.5 rounded text-xs font-medium border border-amber-300 bg-amber-50 text-amber-900">
+            Undone
+          </span>
+        )}
       </div>
 
       {/* Original text with line-through */}
@@ -157,7 +188,7 @@ export function CorrectionHistoryPanel({
       {records.length > 0 && (
         <>
           {records.map((record) => (
-            <HistoryRecordRow key={record.id} record={record} />
+            <HistoryRecordRow key={record.id} record={record} records={records} />
           ))}
 
           {/* Load more button — shown when more pages are available */}

@@ -14,23 +14,41 @@ from __future__ import annotations
 
 import logging
 import uuid
+from collections.abc import Callable, Sequence
+from contextlib import AbstractAsyncContextManager
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Literal
 
+from pydantic import BaseModel, ConfigDict
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from chronovista.db.models import TranscriptCorrection as TranscriptCorrectionDB
 from chronovista.db.models import TranscriptSegment as TranscriptSegmentDB
 from chronovista.db.transcript_rules import (
+    CorrectionUndoState,
+    RevertTarget,
+    RevertTargetKind,
+    UndoRecord,
+    correction_undo_state,
     language_codes_equal,
+    segment_agrees_with_history,
     segment_effective_text,
 )
 from chronovista.exceptions import (
+    CorrectionHistoryNeedsRepairError,
     SegmentTranscriptMismatchError,
     SegmentTranscriptMissingError,
 )
-from chronovista.models.enums import SCAN_DETECTION_METHODS, CorrectionType
-from chronovista.models.transcript_correction import TranscriptCorrectionCreate
+from chronovista.models.enums import (
+    REPAIR_NOTE,
+    SCAN_DETECTION_METHODS,
+    BatchRevertOutcome,
+    CorrectionType,
+)
+from chronovista.models.transcript_correction import (
+    HistoryRepairReport,
+    TranscriptCorrectionCreate,
+)
 from chronovista.repositories.entity_mention_repository import (
     EntityMentionRepository,
     MentionMove,
@@ -41,6 +59,7 @@ from chronovista.repositories.entity_pair_proximity_repository import (
     EntityPairProximityRepository,
 )
 from chronovista.repositories.transcript_correction_repository import (
+    ID_CHUNK,
     TranscriptCorrectionRepository,
 )
 from chronovista.repositories.transcript_segment_repository import (
@@ -51,6 +70,7 @@ from chronovista.repositories.video_transcript_repository import (
 )
 from chronovista.services.mention_offset_rebase import TextEdit, word_bounded
 from chronovista.services.transcript_text_index import TranscriptTextIndex
+from chronovista.utils.text import normalize_segment_text
 
 if TYPE_CHECKING:
     from chronovista.services.entity_mention_scan_service import (
@@ -159,8 +179,12 @@ class TranscriptCorrectionService:
         Every check runs before the first write. The correction record, the mention
         rebase and the metadata use the segment's **stored** language, not the
         request's spelling (register T2).
+
+        The segment row is locked first, before anything is read, so two writers of
+        one segment's history run one after the other (Feature 125, FR-007).
         """
-        # Step 1: Get segment — raise ValueError if not found
+        # Step 1: Lock the segment, then read it as committed — raise if not found
+        await self._segment_repo.lock_for_history(session, [segment_id])
         segment = await self._segment_repo.get(session, segment_id)
         if segment is None:
             raise ValueError(f"Transcript segment with id={segment_id} not found")
@@ -181,7 +205,7 @@ class TranscriptCorrectionService:
                 "effective text — no-op corrections are not permitted"
             )
 
-        # Step 4: Get latest version (acquires FOR UPDATE lock)
+        # Step 4: Get latest version (the segment lock already serializes writers)
         latest_version = await self._correction_repo.get_latest_version(
             session, video_id, language_code, segment_id
         )
@@ -265,25 +289,18 @@ class TranscriptCorrectionService:
         finalize: bool = True,
     ) -> TranscriptCorrectionDB:
         """
-        Revert the latest correction applied to a transcript segment.
+        Undo the newest correction still in effect on a segment (Feature 125, #431).
 
-        Creates an append-only revert audit record, restores the segment to
-        its previous state, and updates transcript-level correction metadata.
-        All mutations are flushed within the caller's transaction.
+        A revert is an editor's undo: it removes the top of the segment's undo stack
+        (never a revert) and records which correction it undid. The segment then
+        reads the text under that correction: the previous correction still in
+        effect, or its original text, in which case it is no longer corrected.
+        ``correction_undo_state`` decides all of this from the segment's history.
 
-        The revert semantics are:
-        - Fetch V_N (the latest audit record by version_number).
-        - If V_N.version_number == 1: restore segment to its original
-          uncorrected state (corrected_text=None, has_correction=False).
-        - If V_N.version_number > 1: restore segment to V_N.original_text
-          (the text immediately prior to that correction), has_correction=True.
-        - In both cases create a new audit record with correction_type='revert'.
-
+        Mentions the undone correction created are removed, and the segment's other
+        mentions are re-placed on its new text, in one block in P1 order (FR-023).
         The transcript's flag, count and full text are then recomputed from its
-        segments (Feature 120): the count is the segments corrected now, so a
-        revert to the original lowers it and a revert to the prior correction
-        leaves it (FR-014a, FR-014b). ``last_corrected_at`` is always updated
-        (FR-014c).
+        segments unless ``finalize`` is False (T1, T7).
 
         Parameters
         ----------
@@ -303,19 +320,27 @@ class TranscriptCorrectionService:
         Returns
         -------
         TranscriptCorrectionDB
-            The created revert audit record.
+            The created revert audit record, linked to the correction it undid.
 
         Raises
         ------
         ValueError
-            If the segment does not exist or has no active correction
-            (segment.has_correction is False).
+            If the segment does not exist or has no correction in effect.
         SegmentTranscriptMismatchError
             If a given ``video_id`` / ``language_code`` is not the segment's.
         SegmentTranscriptMissingError
             If the segment's transcript is missing (FR-003).
+        CorrectionHistoryNeedsRepairError
+            If the history holds a revert from before Feature 125 or unresolved
+            duplicate records (FR-015a), or the segment's stored state is not what
+            its history derives (T8).
+
+        Notes
+        -----
+        Every refusal comes before the first write. The segment row is locked before
+        its history is read, so concurrent reverts undo successive steps (FR-007).
         """
-        # Step 1: Get segment — raise ValueError if not found or has_correction=False
+        await self._segment_repo.lock_for_history(session, [segment_id])
         segment = await self._segment_repo.get(session, segment_id)
         if segment is None:
             raise ValueError(f"Transcript segment with id={segment_id} not found")
@@ -329,79 +354,225 @@ class TranscriptCorrectionService:
                 segment.language_code if language_code is None else language_code
             ),
         )
-        if not segment.has_correction:
-            raise ValueError(
-                f"Transcript segment with id={segment_id} has no active "
-                f"correction to revert (has_correction=False)"
-            )
 
-        # Step 2: Fetch V_N — the latest audit record (highest version_number)
-        latest_records = await self._correction_repo.get_by_segment(
-            session,
-            segment.video_id,
-            segment.language_code,
-            segment_id,
-            limit=1,
-        )
-        if not latest_records:
-            raise ValueError(
-                f"Transcript segment with id={segment_id} has has_correction=True "
-                f"but no audit records were found — data integrity violation"
-            )
-        v_n = latest_records[0]
+        history, top, target = await self._decide_revert(session, segment)
 
-        # Determine revert type:
-        # version_number == 1 → revert to original (segment becomes uncorrected)
-        # version_number > 1  → revert to prior correction (segment keeps correction)
-        is_revert_to_original = v_n.version_number == 1
-
-        # Step 3: Create revert audit record
-        # original_text = what the segment had BEFORE this revert (V_N.corrected_text)
-        # corrected_text = what the segment will be restored TO (V_N.original_text)
-        revert_version = v_n.version_number + 1
-        revert_create = TranscriptCorrectionCreate(
-            video_id=segment.video_id,
-            language_code=segment.language_code,
-            segment_id=segment_id,
-            correction_type=CorrectionType.REVERT,
-            original_text=v_n.corrected_text,
-            corrected_text=v_n.original_text,
-            version_number=revert_version,
-            correction_note=None,
-            corrected_by_user_id=None,
-        )
-        revert_record = await self._correction_repo.create(
-            session, obj_in=revert_create
-        )
-
-        # Step 4 / 5: Update segment based on revert type
-        text_before_revert: str = segment_effective_text(
+        text_before_revert = segment_effective_text(
             segment.text, segment.corrected_text, segment.has_correction
         )
-        if is_revert_to_original:
-            # Full revert: segment returns to its original uncorrected state
-            segment.corrected_text = None
-            segment.has_correction = False
-        else:
-            # Partial revert: restore to the text that was current before V_N
-            segment.corrected_text = v_n.original_text
-            # has_correction remains True (the segment is still corrected)
-
-        await session.flush()
-        await self._rebase_segment_mentions(
+        revert_version = max(r.version_number for r in history) + 1
+        revert_record = await self._correction_repo.create(
             session,
-            segment_id=segment_id,
-            video_id=segment.video_id,
-            language_code=segment.language_code,
-            old_text=text_before_revert,
-            new_text=segment_effective_text(
-                segment.text, segment.corrected_text, segment.has_correction
+            obj_in=TranscriptCorrectionCreate(
+                video_id=segment.video_id,
+                language_code=segment.language_code,
+                segment_id=segment_id,
+                correction_type=CorrectionType.REVERT,
+                original_text=text_before_revert,
+                corrected_text=target.text,
+                version_number=revert_version,
+                reverts_correction_id=top,
             ),
         )
 
-        # Step 6: Recompute the transcript's metadata from its segments (T1, T7).
-        # A revert is always a correction event (FR-014c), and the count is the
-        # segments corrected now (FR-014a), whichever revert this was.
+        to_original = target.kind is RevertTargetKind.ORIGINAL
+        await self._write_segment_state(
+            session,
+            segment,
+            corrected_text=None if to_original else target.text,
+            has_correction=not to_original,
+            old_text=text_before_revert,
+            undone_correction_ids=[top],
+            finalize=finalize,
+        )
+
+        logger.info(
+            "Correction reverted: segment_id=%s, video_id=%s, language_code=%s, "
+            "revert_version_number=%d, revert_target=%s",
+            segment_id,
+            segment.video_id,
+            segment.language_code,
+            revert_version,
+            target.kind.value,
+        )
+        return revert_record
+
+    async def preview_revert(
+        self,
+        session: AsyncSession,
+        *,
+        segment_id: int,
+        video_id: str,
+        language_code: str,
+    ) -> RevertTarget:
+        """Say where a revert of this segment would land, without writing or locking.
+
+        The same decision as :meth:`revert_correction` (Feature 125, FR-008), read
+        without a lock: a preview must never block a writer, so a write that lands
+        between the preview and the revert can make them differ, and the revert's
+        response says what actually happened.
+
+        Raises
+        ------
+        ValueError
+            If the segment does not exist or has no correction in effect.
+        SegmentTranscriptMismatchError
+            If ``video_id`` / ``language_code`` is not the segment's.
+        SegmentTranscriptMissingError
+            If the segment's transcript is missing.
+        CorrectionHistoryNeedsRepairError
+            As for :meth:`revert_correction`.
+        """
+        segment = await self._segment_repo.get(session, segment_id)
+        if segment is None:
+            raise ValueError(f"Transcript segment with id={segment_id} not found")
+        await self._checked_transcript(
+            session, segment, video_id=video_id, language_code=language_code
+        )
+        _history, _top, target = await self._decide_revert(session, segment)
+        return target
+
+    async def revert_outcome(
+        self,
+        session: AsyncSession,
+        segment: TranscriptSegmentDB,
+        *,
+        batch_correction_ids: frozenset[uuid.UUID] | None,
+    ) -> tuple[BatchRevertOutcome, str | None]:
+        """What reverting this segment as part of a batch would do, and the text it
+        would read after (Feature 125, FR-012, FR-013).
+
+        Batch revert decides every segment with this, in its dry run (no lock) and in
+        its real run (under the chunk's segment lock), so the two report the same
+        (D2). ``batch_correction_ids`` is the batch's corrections when reverting by
+        batch ID, None when reverting by pattern.
+
+        Returns
+        -------
+        tuple[BatchRevertOutcome, str | None]
+            ``needs_repair`` when the history needs repair or the stored state
+            disagrees with it; ``skipped`` when nothing is in effect, or (by ID) the
+            batch's correction is already undone; ``corrected_again`` (by ID) when a
+            batch correction is still in effect under a later one; otherwise
+            ``revert``, with the text the segment will read.
+        """
+        _history, state = await self._agreeing_state(session, segment)
+        if state is None:
+            return BatchRevertOutcome.NEEDS_REPAIR, None
+        if state.top is None or state.revert_target is None:
+            return BatchRevertOutcome.SKIPPED, None
+        if batch_correction_ids is None or state.top in batch_correction_ids:
+            return BatchRevertOutcome.REVERT, state.revert_target.text
+        if batch_correction_ids.intersection(state.in_effect):
+            return BatchRevertOutcome.CORRECTED_AGAIN, None
+        return BatchRevertOutcome.SKIPPED, None
+
+    async def top_correction(
+        self, session: AsyncSession, segment: TranscriptSegmentDB
+    ) -> TranscriptCorrectionDB | None:
+        """The correction on top of the segment's undo stack: what the next revert
+        undoes. None when nothing is in effect or the history needs repair.
+
+        Batch revert reads a cross-segment pair's partner marker from this record,
+        not from the newest record, which after an undo may be a revert (Feature 125).
+        """
+        _history, state = await self._agreeing_state(session, segment)
+        if state is None or state.top is None:
+            return None
+        return await self._correction_repo.get(session, state.top)
+
+    async def undone_corrections(
+        self, session: AsyncSession, *, segment_id: int
+    ) -> frozenset[uuid.UUID]:
+        """The segment's corrections that a revert has undone, from its whole history.
+
+        The history API marks these "undone" on every page alike (FR-009). Read
+        without a lock. Empty when the segment does not exist.
+        """
+        segment = await self._segment_repo.get(session, segment_id)
+        if segment is None:
+            return frozenset()
+        _history, state = await self._undo_state(session, segment)
+        return state.undone
+
+    async def _undo_state(
+        self, session: AsyncSession, segment: TranscriptSegmentDB
+    ) -> tuple[list[UndoRecord], CorrectionUndoState]:
+        """The segment's history and the undo state the one rule derives from it."""
+        history = await self._correction_repo.get_undo_history(
+            session, segment.video_id, segment.language_code, segment.id
+        )
+        return history, correction_undo_state(history, original_text=segment.text)
+
+    async def _agreeing_state(
+        self, session: AsyncSession, segment: TranscriptSegmentDB
+    ) -> tuple[list[UndoRecord], CorrectionUndoState | None]:
+        """The segment's history and undo state, or None for the state when no revert
+        may follow it: the history needs repair, or the stored state disagrees with
+        what the history derives (T8), so a revert would land where no preview says.
+        """
+        history, state = await self._undo_state(session, segment)
+        if not segment_agrees_with_history(
+            state,
+            has_correction=segment.has_correction,
+            corrected_text=segment.corrected_text,
+            fold=normalize_segment_text,
+        ):
+            return history, None
+        return history, state
+
+    async def _decide_revert(
+        self,
+        session: AsyncSession,
+        segment: TranscriptSegmentDB,
+    ) -> tuple[list[UndoRecord], uuid.UUID, RevertTarget]:
+        """Where a revert lands, or why it is refused: shared by the revert and its
+        preview, so they cannot disagree about the same history."""
+        history, state = await self._agreeing_state(session, segment)
+        if state is None:
+            raise CorrectionHistoryNeedsRepairError(segment.id)
+        top, target = state.top, state.revert_target
+        if top is None or target is None:
+            raise ValueError(
+                f"Transcript segment with id={segment.id} has no active "
+                f"correction to revert"
+            )
+        return history, top, target
+
+    async def _write_segment_state(
+        self,
+        session: AsyncSession,
+        segment: TranscriptSegmentDB,
+        *,
+        corrected_text: str | None,
+        has_correction: bool,
+        old_text: str,
+        undone_correction_ids: Sequence[uuid.UUID],
+        finalize: bool,
+    ) -> None:
+        """Set a segment's correction state and keep everything derived from it right.
+
+        The writes after a revert's decision, shared by :meth:`revert_correction` and
+        the history repair's reset (Feature 125), so there is one copy: set the
+        segment, then one mention block in P1 order (scopes stale, the undone
+        corrections' mentions removed, the rest re-placed on the new text, counters
+        recounted), then finalize the transcript (T1, T7). The caller holds the
+        segment's lock. The new text is read through the M4 home.
+        """
+        segment.corrected_text = corrected_text
+        segment.has_correction = has_correction
+        await session.flush()
+        await self._rebase_segment_mentions(
+            session,
+            segment_id=segment.id,
+            video_id=segment.video_id,
+            language_code=segment.language_code,
+            old_text=old_text,
+            new_text=segment_effective_text(
+                segment.text, segment.corrected_text, segment.has_correction
+            ),
+            undone_correction_ids=undone_correction_ids,
+        )
         if finalize:
             await self._segment_repo.finalize_transcripts(
                 session,
@@ -409,21 +580,250 @@ class TranscriptCorrectionService:
                 corrected_at=datetime.now(tz=UTC),
             )
 
-        # Step 7: Emit structured INFO log (NFR-006)
-        logger.info(
-            "Correction reverted: segment_id=%s, video_id=%s, language_code=%s, "
-            "reverted_version_number=%d, revert_version_number=%d, "
-            "revert_type=%s",
-            segment_id,
-            segment.video_id,
-            segment.language_code,
-            v_n.version_number,
-            revert_version,
-            "revert_to_original" if is_revert_to_original else "revert_to_prior",
+    async def repair_history(
+        self,
+        session_factory: Callable[[], AbstractAsyncContextManager[AsyncSession]],
+        *,
+        dry_run: bool,
+    ) -> HistoryRepairReport:
+        """Put correction history written before Feature 125 in line with the undo
+        rule (FR-015, research R6), one segment per transaction.
+
+        Per segment needing it: duplicate copies of one step are resolved first
+        (mentions re-pointed to the copy kept, each other copy undone by a linked
+        repair revert that changes no text), then each older revert is linked to the
+        step it undid, then a segment whose stored state differs from what the
+        repaired history derives, or whose undone corrections still own mentions, is
+        set through ``_write_segment_state`` (P1 order, recount, finalize), with an
+        unlinked repair record when its state changed. A record a later writer
+        superseded (a lost update) is undone like a duplicate copy, with no visible
+        change. A segment whose history still cannot be followed is left as it is
+        and counted unlinkable. A failing segment is rolled back alone and the run
+        goes on. The check constraint is validated when nothing failed and no revert
+        is left without a link or the repair note.
+
+        The dry run plans every segment by the same rule, reading without locks
+        (``session_factory`` should give read-only sessions), and writes nothing.
+
+        Parameters
+        ----------
+        session_factory : Callable[[], AbstractAsyncContextManager[AsyncSession]]
+            Opens a session; the survey uses one, each repaired segment its own.
+        dry_run : bool
+            Report only.
+
+        Returns
+        -------
+        HistoryRepairReport
+            Counts only (R1).
+        """
+        mention_repo = EntityMentionRepository()
+        async with session_factory() as session:
+            candidates = await self._repair_candidates(session, mention_repo)
+            constraint_valid = (
+                await self._correction_repo.revert_link_constraint_is_valid(session)
+            )
+            unlinked_before = await self._correction_repo.unlinked_revert_count(session)
+
+        counts = {
+            "reverts_linked": 0,
+            "reverts_marked": 0,
+            "duplicate_segments_resolved": 0,
+            "segments_reset": 0,
+            "mentions_removed": 0,
+            "unlinkable_reverts": 0,
+            "failed_segments": 0,
+        }
+        for segment_id in candidates:
+            try:
+                async with session_factory() as session:
+                    done = await self._repair_segment(
+                        session, mention_repo, segment_id, dry_run=dry_run
+                    )
+                    if not dry_run:
+                        await session.commit()
+            except Exception:
+                logger.exception("History repair failed for one segment; rolled back")
+                counts["failed_segments"] += 1
+                continue
+            for key, value in done.items():
+                counts[key] += value
+
+        # The check refuses only a revert with neither a link nor the repair note, so
+        # it can be validated once none is left, even if a segment the repair could
+        # not follow remains (it is reported as unlinkable; T8 keeps reporting it).
+        if dry_run:
+            unlinked_after = (
+                unlinked_before - counts["reverts_linked"] - counts["reverts_marked"]
+            )
+        else:
+            async with session_factory() as session:
+                unlinked_after = await self._correction_repo.unlinked_revert_count(
+                    session
+                )
+        constraint: Literal[
+            "validated", "would validate", "already valid", "not validated"
+        ]
+        if constraint_valid:
+            constraint = "already valid"
+        elif counts["failed_segments"] or unlinked_after:
+            constraint = "not validated"
+        elif dry_run:
+            constraint = "would validate"
+        else:
+            async with session_factory() as session:
+                await self._correction_repo.validate_revert_link_constraint(session)
+                await session.commit()
+            constraint = "validated"
+        return HistoryRepairReport(
+            segments_needing_repair=len(candidates), constraint=constraint, **counts
         )
 
-        # Step 8: Return the revert audit record
-        return revert_record
+    async def _repair_candidates(
+        self, session: AsyncSession, mention_repo: EntityMentionRepository
+    ) -> list[int]:
+        """Segments whose history the repair must look at: an unlinked revert that is
+        not a repair record, a history the rule will not follow, a stored state that
+        disagrees with it, or undone corrections that still own mentions."""
+        histories = await self._correction_repo.segment_histories(session, None)
+        undone_by_segment: dict[int, frozenset[uuid.UUID]] = {}
+        candidates: set[int] = set()
+        for segment_id, (text, has_correction, corrected, history) in histories.items():
+            state = correction_undo_state(history, original_text=text)
+            if any(
+                r.is_revert and r.reverts_correction_id is None and not r.is_repair
+                for r in history
+            ) or not segment_agrees_with_history(
+                state,
+                has_correction=has_correction,
+                corrected_text=corrected,
+                fold=normalize_segment_text,
+            ):
+                candidates.add(segment_id)
+            elif state.undone:
+                undone_by_segment[segment_id] = state.undone
+        undone_ids = sorted(
+            {i for ids in undone_by_segment.values() for i in ids}, key=str
+        )
+        owning: set[uuid.UUID] = set()
+        for start in range(0, len(undone_ids), ID_CHUNK):
+            owning |= await mention_repo.correction_ids_with_mentions(
+                session, undone_ids[start : start + ID_CHUNK]
+            )
+        candidates |= {s for s, ids in undone_by_segment.items() if ids & owning}
+        return sorted(candidates)
+
+    async def _repair_segment(
+        self,
+        session: AsyncSession,
+        mention_repo: EntityMentionRepository,
+        segment_id: int,
+        *,
+        dry_run: bool,
+    ) -> dict[str, int]:
+        """Plan, and unless ``dry_run`` apply, the repair of one segment. Returns its
+        counts. The caller commits."""
+        if not dry_run:
+            await self._segment_repo.lock_for_history(session, [segment_id])
+        segment = await self._segment_repo.get(session, segment_id)
+        if segment is None:
+            return {}
+        history = await self._correction_repo.get_undo_history(
+            session, segment.video_id, segment.language_code, segment_id
+        )
+        owners = await mention_repo.correction_ids_with_mentions(
+            session, [r.id for r in history if not r.is_revert]
+        )
+        current = segment_effective_text(
+            segment.text, segment.corrected_text, segment.has_correction
+        )
+        plan = _plan_history_repair(
+            history, original_text=segment.text, current_text=current, owners=owners
+        )
+        if plan.state is None:
+            return {"unlinkable_reverts": plan.unlinkable}
+        state = plan.state
+        agrees = segment_agrees_with_history(
+            state,
+            has_correction=segment.has_correction,
+            corrected_text=segment.corrected_text,
+            fold=normalize_segment_text,
+        )
+        # Mentions of a record the repair undoes in place of another move to that
+        # other record; only an undone correction's own remaining mentions go.
+        undone_owning = sorted(state.undone & owners - set(plan.keep_for), key=str)
+        mentions = await mention_repo.count_by_correction_ids(session, undone_owning)
+        reset = not agrees or bool(undone_owning)
+        done = {
+            "reverts_linked": len(plan.links),
+            "reverts_marked": len(plan.marks),
+            "duplicate_segments_resolved": 1 if plan.keep_for else 0,
+            "segments_reset": 1 if reset else 0,
+            "mentions_removed": mentions,
+        }
+        if dry_run:
+            return done
+
+        for revert_id, correction_id in plan.links:
+            if not await self._correction_repo.link_revert(
+                session, revert_id=revert_id, correction_id=correction_id
+            ):
+                raise RuntimeError("a revert to link was linked meanwhile")
+        for revert_id in plan.marks:
+            if not await self._correction_repo.mark_revert_as_repair(
+                session, revert_id=revert_id
+            ):
+                raise RuntimeError("a revert to keep as a repair record has a note")
+        version = max(r.version_number for r in history)
+        for extra, keeper in sorted(plan.keep_for.items(), key=lambda kv: str(kv[0])):
+            await mention_repo.repoint_correction_ids(session, [extra], keeper)
+            version += 1
+            await self._correction_repo.create(
+                session,
+                obj_in=TranscriptCorrectionCreate(
+                    video_id=segment.video_id,
+                    language_code=segment.language_code,
+                    segment_id=segment_id,
+                    correction_type=CorrectionType.REVERT,
+                    original_text=current,
+                    corrected_text=current,
+                    correction_note=REPAIR_NOTE,
+                    version_number=version,
+                    reverts_correction_id=extra,
+                ),
+            )
+        if reset:
+            before = segment_effective_text(
+                segment.text, segment.corrected_text, segment.has_correction
+            )
+            await self._write_segment_state(
+                session,
+                segment,
+                corrected_text=(
+                    state.expected_text if state.expected_corrected else None
+                ),
+                has_correction=state.expected_corrected,
+                old_text=before,
+                undone_correction_ids=undone_owning,
+                finalize=True,
+            )
+            if not agrees:
+                await self._correction_repo.create(
+                    session,
+                    obj_in=TranscriptCorrectionCreate(
+                        video_id=segment.video_id,
+                        language_code=segment.language_code,
+                        segment_id=segment_id,
+                        correction_type=CorrectionType.REVERT,
+                        original_text=before,
+                        corrected_text=segment_effective_text(
+                            segment.text, segment.corrected_text, segment.has_correction
+                        ),
+                        correction_note=REPAIR_NOTE,
+                        version_number=version + 1,
+                    ),
+                )
+        return done
 
     async def _checked_transcript(
         self,
@@ -462,6 +862,7 @@ class TranscriptCorrectionService:
         language_code: str,
         old_text: str,
         new_text: str,
+        undone_correction_ids: Sequence[uuid.UUID] = (),
     ) -> None:
         """Keep the segment's mentions on their own words through an edit (#426).
 
@@ -488,14 +889,43 @@ class TranscriptCorrectionService:
         scope is invalidated before any delete (the lock order every correction path
         uses) and the entity's counters are recomputed. Moving one cannot: proximity
         records key on segments and their start times, never on character offsets.
+
+        A revert passes the corrections it undid (Feature 125, FR-023): the mentions
+        they created are removed first, whatever words they sit on, so none of them
+        takes part in the rebase (one could otherwise win a tie and take a correct
+        mention of the same occurrence with it). They are counted in the one recount.
         """
-        if old_text == new_text:
+        if old_text == new_text and not undone_correction_ids:
             return
         mention_repo = EntityMentionRepository()
-        spans = await mention_repo.transcript_mention_spans(
-            session, segment_ids=[segment_id]
-        ) + await mention_repo.spans_crossing_segment(session, segment_id=segment_id)
-        if not spans:
+        undone_entities: set[uuid.UUID] = set()
+        if undone_correction_ids:
+            undone = list(undone_correction_ids)
+            undone_entities = set(
+                await mention_repo.get_entity_ids_by_correction_ids(session, undone)
+            )
+            for (
+                scope_video,
+                scope_language,
+            ) in await mention_repo.positioned_scopes_by_correction_ids(
+                session, undone
+            ):
+                await EntityPairProximityRepository().invalidate_proximity_scopes(
+                    session,
+                    video_id=scope_video,
+                    language_code=scope_language,
+                    reason="correction",
+                )
+            await mention_repo.delete_by_correction_ids(session, undone)
+        spans = (
+            []
+            if old_text == new_text
+            else await mention_repo.transcript_mention_spans(
+                session, segment_ids=[segment_id]
+            )
+            + await mention_repo.spans_crossing_segment(session, segment_id=segment_id)
+        )
+        if not spans and not undone_correction_ids:
             return
         edit = TextEdit(old_text, new_text)
         old_index = TranscriptTextIndex.of([(segment_id, old_text)])
@@ -619,8 +1049,8 @@ class TranscriptCorrectionService:
             await mention_repo.delete_mentions_by_ids(session, list(removed))
         await mention_repo.move_mention_offsets(session, moves)
         await mention_repo.relabel_mentions(session, relabels)
-        if changed:
-            entity_ids = sorted(changed, key=str)
+        if changed or undone_entities:
+            entity_ids = sorted(changed | undone_entities, key=str)
             await mention_repo.update_entity_counters(session, entity_ids)
             await mention_repo.update_alias_counters(session, entity_ids)
         await session.flush()
@@ -781,6 +1211,135 @@ def _relabel(mention_id: uuid.UUID, match: TextMatch) -> MentionRelabel:
         detection_method=match.detection_method.value,
         alias_id=match.alias_id,
         gap_kinds=match.gap_kinds,
+    )
+
+
+class _RepairPlan(BaseModel):
+    """What the history repair does to one segment (Feature 125, research R6)."""
+
+    model_config = ConfigDict(frozen=True)
+
+    links: tuple[tuple[uuid.UUID, uuid.UUID], ...]
+    """(legacy revert, the correction it undid)."""
+    marks: tuple[uuid.UUID, ...]
+    """Legacy reverts that undid a revert (the old toggle): kept as repair records."""
+    keep_for: dict[uuid.UUID, uuid.UUID]
+    """A record undone by a linked repair revert -> the record that took its place
+    (a duplicate copy -> the copy kept; a superseded record -> its successor)."""
+    unlinkable: int
+    state: CorrectionUndoState | None
+    """The state the repaired history derives; None when it still needs repair."""
+
+
+def _plan_history_repair(
+    history: Sequence[UndoRecord],
+    *,
+    original_text: str,
+    current_text: str,
+    owners: set[uuid.UUID],
+) -> _RepairPlan:
+    """Plan the repair of one segment's history, without writing anything.
+
+    1. Duplicates first: identical copies of one step (same version and texts) are
+       one step. The copy kept is one that created mentions (``owners``), else the
+       oldest; each other copy will be undone by a linked repair revert. A copy some
+       revert already undid is not planned again (a second run, D3).
+    2. Then replay the history (a duplicate group counting once) and link each revert
+       written before Feature 125 to the step on top when it landed where undoing
+       that step lands (its after text is the top's before text). A revert that
+       landed anywhere else undid a revert (the old toggle, #431), which the undo
+       model cannot express: it is kept, marked as a repair record, and the stack
+       ignores it.
+    3. Then superseded records: where a correction in effect did not build on the one
+       below it (two writers raced and the later one started from older text, a lost
+       update), the one below is undone by a linked repair revert. What the segment
+       reads does not change: the later writer's text is what it shows.
+    4. The resulting state is what the undo rule derives from the repaired history;
+       a history it still will not follow is unlinkable.
+
+    Repair reverts change no text: their before and after are ``current_text``, what
+    the segment reads now.
+    """
+    ordered = sorted(history, key=lambda r: (r.version_number, r.id))
+    by_id = {r.id: r for r in ordered}
+    linked_targets = {
+        r.reverts_correction_id for r in ordered if r.reverts_correction_id is not None
+    }
+    groups: dict[tuple[int, str, str], list[UndoRecord]] = {}
+    for r in ordered:
+        if not r.is_revert and r.id not in linked_targets:
+            key = (r.version_number, r.original_text, r.corrected_text)
+            groups.setdefault(key, []).append(r)
+    keep_for: dict[uuid.UUID, uuid.UUID] = {}
+    for copies in groups.values():
+        if len(copies) > 1:
+            keeper = next((c for c in copies if c.id in owners), copies[0])
+            keep_for.update({c.id: keeper.id for c in copies if c is not keeper})
+
+    links: list[tuple[uuid.UUID, uuid.UUID]] = []
+    marks: list[uuid.UUID] = []
+    stack: list[uuid.UUID] = []
+    for r in ordered:
+        if not r.is_revert:
+            if r.id not in keep_for:
+                stack.append(r.id)
+        elif r.reverts_correction_id is not None:
+            if r.reverts_correction_id in stack:
+                stack.remove(r.reverts_correction_id)
+        elif not r.is_repair:
+            if stack and by_id[stack[-1]].original_text == r.corrected_text:
+                links.append((r.id, stack.pop()))
+            else:
+                marks.append(r.id)
+
+    linked = dict(links)
+    marked = set(marks)
+    base = [
+        (
+            r.model_copy(update={"reverts_correction_id": linked[r.id]})
+            if r.id in linked
+            else r.model_copy(update={"is_repair": True}) if r.id in marked else r
+        )
+        for r in ordered
+    ]
+    next_version = max((r.version_number for r in ordered), default=0) + 1
+
+    def simulate() -> CorrectionUndoState:
+        repairs = [
+            UndoRecord(
+                id=uuid.uuid4(),
+                segment_id=by_id[undone].segment_id,
+                version_number=next_version + n,
+                is_revert=True,
+                is_repair=True,
+                reverts_correction_id=undone,
+                original_text=current_text,
+                corrected_text=current_text,
+            )
+            for n, undone in enumerate(sorted(keep_for, key=str))
+        ]
+        return correction_undo_state([*base, *repairs], original_text=original_text)
+
+    state = simulate()
+    for _ in range(len(ordered)):
+        if not state.needs_history_repair:
+            break
+        breaks = [
+            (below, above)
+            for below, above in zip(state.in_effect, state.in_effect[1:], strict=False)
+            if by_id[above].original_text != by_id[below].corrected_text
+        ]
+        if not breaks:
+            break
+        below, above = breaks[0]
+        keep_for[below] = above
+        state = simulate()
+    return _RepairPlan(
+        links=tuple(links),
+        marks=tuple(marks),
+        keep_for=keep_for,
+        unlinkable=1 if state.needs_history_repair else 0,
+        state=None if state.needs_history_repair else state,
     )
 
 

@@ -1173,6 +1173,53 @@ class TranscriptSegmentRepository(
             for seg_id, prev_text, next_text in result.all()
         }
 
+    async def lock_for_history(
+        self, session: AsyncSession, segment_ids: Sequence[int]
+    ) -> None:
+        """Lock segment rows before reading or writing their correction history.
+
+        Every writer of a segment's correction history (apply, revert, the batch
+        chunks, the repair) calls this first, so two writers of one segment run one
+        after the other and never both see the same history (Feature 125, FR-007). It
+        locks the segment, not its history rows: when a segment has no history yet
+        there are no history rows to lock, which is how two first corrections both
+        wrote version 1.
+
+        Several segments are locked in one statement, in id order, so any two callers
+        lock shared rows in the same order and cannot deadlock on them. Taking these
+        locks before any proximity scope makes the global order segments (key order)
+        → scopes → counters → transcripts (key order) → commit (P1). Locking a row
+        this transaction already holds is a no-op. Dry runs and previews never call
+        it.
+
+        The lock is FOR NO KEY UPDATE, not FOR UPDATE: two history writers still
+        exclude each other, but a writer that only inserts a row referencing the
+        segment (a mention, a proximity record) takes KEY SHARE and is not blocked.
+        FOR UPDATE would block it, and a scan holding a scope while inserting a
+        mention on a segment held here would deadlock with this transaction waiting
+        for that scope (the trap ``finalize_transcripts`` documents too).
+
+        The rows are loaded with ``populate_existing``, so a segment this session
+        read before taking the lock is refreshed to its committed state under the
+        lock (a batch loads its segments, then locks them).
+
+        Parameters
+        ----------
+        session : AsyncSession
+            Database session (its transaction holds the locks until it ends).
+        segment_ids : Sequence[int]
+            The segments to lock; duplicates and order do not matter.
+        """
+        if not segment_ids:
+            return
+        await session.execute(
+            select(TranscriptSegmentDB)
+            .where(TranscriptSegmentDB.id.in_(sorted(set(segment_ids))))
+            .order_by(TranscriptSegmentDB.id)
+            .with_for_update(key_share=True)
+            .execution_options(populate_existing=True)
+        )
+
     async def get_video_ids_with_corrections(
         self, session: AsyncSession, video_ids: list[str]
     ) -> set[str]:

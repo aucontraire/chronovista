@@ -392,7 +392,8 @@ async def revert_batch(
 ) -> ApiResponse[BatchRevertResponse]:
     """Revert all corrections belonging to a specific batch.
 
-    Atomically reverts every correction sharing the given ``batch_id``.
+    Steps back each segment the batch corrected, where the batch's correction is
+    still the one on top (Feature 125), committing in chunks.
     Returns HTTP 404 if no corrections exist for the batch ID,
     and HTTP 409 if all corrections in the batch have already been reverted.
 
@@ -438,8 +439,15 @@ async def revert_batch(
         reverted_count = result.total_applied
         skipped_count = result.total_skipped + result.total_failed
 
-        # If nothing was reverted and nothing matched, all were already reverted
-        if reverted_count == 0 and result.total_matched == 0:
+        # Nothing reverted, and every segment a plain skip (no correction in effect,
+        # or the batch's already undone): the batch was already reverted. Segments
+        # corrected again or needing repair are reported instead (Feature 125).
+        if (
+            reverted_count == 0
+            and result.total_failed == 0
+            and result.skipped_corrected_again_count == 0
+            and result.skipped_needs_repair_count == 0
+        ):
             raise ConflictError(
                 message=f"Batch '{batch_id}' has already been fully reverted.",
                 details={"batch_id": str(batch_id)},
@@ -448,6 +456,8 @@ async def revert_batch(
         response_data = BatchRevertResponse(
             reverted_count=reverted_count,
             skipped_count=skipped_count,
+            skipped_corrected_again_count=result.skipped_corrected_again_count,
+            skipped_needs_repair_count=result.skipped_needs_repair_count,
         )
         return ApiResponse[BatchRevertResponse](data=response_data)
 

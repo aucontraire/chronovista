@@ -28,12 +28,14 @@ from chronovista.cli.correction_commands import (
 )
 from chronovista.models.batch_correction_models import (
     BatchCorrectionResult,
+    BatchRevertPlan,
+    BatchRevertPlanItem,
     CorrectionPattern,
     CorrectionStats,
     TypeCount,
     VideoCount,
 )
-from chronovista.models.enums import CorrectionType
+from chronovista.models.enums import BatchRevertOutcome, CorrectionType
 from chronovista.models.video_transcript import MetadataRepairReport
 from chronovista.services.cross_segment_discovery import CrossSegmentCandidate
 
@@ -1412,6 +1414,88 @@ class TestPatternsCommand:
 # ======================================================================
 
 
+def _plan_item(
+    segment_id: int,
+    outcome: BatchRevertOutcome,
+    *,
+    video_id: str = "vid1",
+    is_partner: bool = False,
+) -> BatchRevertPlanItem:
+    """One dry-run line of a batch revert (Feature 125)."""
+    return BatchRevertPlanItem(
+        video_id=video_id,
+        segment_id=segment_id,
+        start_time=float(segment_id),
+        current_text="now reads",
+        target_text="returns to" if outcome is BatchRevertOutcome.REVERT else None,
+        is_partner=is_partner,
+        outcome=outcome,
+    )
+
+
+def _revert_plan(
+    items: list[BatchRevertPlanItem],
+    *,
+    total_scanned: int = 100,
+    total_applied: int | None = None,
+    total_skipped: int = 0,
+    skipped_corrected_again_count: int = 0,
+    skipped_needs_repair_count: int = 0,
+    unique_videos: int = 1,
+) -> BatchRevertPlan:
+    """A BatchRevertPlan; ``total_applied`` defaults to the REVERT items."""
+    if total_applied is None:
+        total_applied = sum(1 for i in items if i.outcome is BatchRevertOutcome.REVERT)
+    return BatchRevertPlan(
+        result=BatchCorrectionResult(
+            total_scanned=total_scanned,
+            total_matched=len(items),
+            total_applied=total_applied,
+            total_skipped=total_skipped,
+            total_failed=0,
+            failed_batches=0,
+            unique_videos=unique_videos,
+            skipped_corrected_again_count=skipped_corrected_again_count,
+            skipped_needs_repair_count=skipped_needs_repair_count,
+        ),
+        items=items,
+    )
+
+
+def _invoke_batch_revert(
+    runner: CliRunner,
+    returns: list[object],
+    args: list[str],
+    *,
+    input: str | None = None,
+    env: dict[str, str] | None = None,
+) -> tuple[Result, MagicMock, list[dict[str, object]]]:
+    """Run ``corrections batch-revert`` with the service returning *returns* in
+    order, and record the keyword arguments the session was opened with."""
+    session_kwargs: list[dict[str, object]] = []
+    session = AsyncMock()
+
+    @asynccontextmanager
+    async def recording(**kwargs: object) -> AsyncIterator[AsyncMock]:
+        session_kwargs.append(kwargs)
+        yield session
+
+    with (
+        patch("chronovista.cli.correction_commands.db_manager") as mock_db,
+        patch(
+            "chronovista.cli.correction_commands.BatchCorrectionService"
+        ) as mock_service_cls,
+    ):
+        mock_db.session = recording
+        mock_svc = MagicMock()
+        mock_svc.batch_revert = AsyncMock(side_effect=returns)
+        mock_service_cls.return_value = mock_svc
+        result = runner.invoke(
+            correction_app, ["batch-revert", *args], input=input, env=env
+        )
+    return result, mock_svc, session_kwargs
+
+
 class TestBatchRevertCommand:
     """Test suite for the ``corrections batch-revert`` CLI command."""
 
@@ -1446,91 +1530,140 @@ class TestBatchRevertCommand:
         assert result.exit_code == 1
         assert "Invalid regex" in result.stdout
 
-    @patch("chronovista.cli.correction_commands.db_manager")
-    def test_dry_run_preview(self, mock_db: MagicMock, runner: CliRunner) -> None:
-        """Test dry-run displays preview table and summary."""
-        mock_session = AsyncMock()
-        mock_db.session = _mock_session_gen(mock_session)
+    def test_dry_run_preview(self, runner: CliRunner) -> None:
+        """Dry run prints the plan's table and summary.
 
-        previews = [
-            ("vid1", 10, 5.0, "corrected text one"),
-            ("vid1", 20, 12.5, "corrected text two"),
-            ("vid2", 30, 8.0, "corrected text three"),
-        ]
+        Feature 125: the service returns a BatchRevertPlan (not preview tuples), so
+        the table shows what each segment reads now, what it returns to, and the
+        outcome.
+        """
+        plan = _revert_plan(
+            [
+                _plan_item(10, BatchRevertOutcome.REVERT, video_id="vid1"),
+                _plan_item(20, BatchRevertOutcome.REVERT, video_id="vid1"),
+                _plan_item(
+                    30,
+                    BatchRevertOutcome.REVERT,
+                    video_id="vid2",
+                    is_partner=True,
+                ),
+            ],
+            total_applied=3,
+            unique_videos=2,
+        )
+        result, _svc, _kw = _invoke_batch_revert(
+            runner,
+            [plan],
+            ["--pattern", "corrected", "--dry-run"],
+            env={"COLUMNS": "200"},
+        )
 
-        with patch(
-            "chronovista.cli.correction_commands.BatchCorrectionService"
-        ) as mock_service_cls:
-            mock_svc = MagicMock()
-            mock_service_cls.return_value = mock_svc
-            mock_svc.batch_revert = AsyncMock(return_value=previews)
+        assert result.exit_code == 0
+        out = result.stdout
+        assert "Batch Revert Preview" in out
+        assert "vid1" in out
+        assert "vid2" in out
+        assert "revert (partner)" in out
+        assert "Returns to" in out
+        # The summary title wraps inside its narrow table; compare without line breaks.
+        assert "dry run" in " ".join(out.split())
 
-            result = runner.invoke(
-                correction_app,
-                ["batch-revert", "--pattern", "corrected", "--dry-run"],
-            )
-            assert result.exit_code == 0
-            assert "Batch Revert Preview" in result.stdout
-            assert "vid1" in result.stdout
-            assert "vid2" in result.stdout
-            assert "3" in result.stdout  # segments count
-            assert "2" in result.stdout  # unique videos
-            assert "Dry run complete" in result.stdout
+    def test_dry_run_zero_matches(self, runner: CliRunner) -> None:
+        """Dry run with zero matches prints the message (Feature 125: empty plan)."""
+        result, _svc, _kw = _invoke_batch_revert(
+            runner,
+            [_revert_plan([], total_applied=0)],
+            ["--pattern", "nothing", "--dry-run"],
+        )
 
-    @patch("chronovista.cli.correction_commands.db_manager")
-    def test_dry_run_zero_matches(self, mock_db: MagicMock, runner: CliRunner) -> None:
-        """Test dry-run with zero matches prints appropriate message."""
-        mock_session = AsyncMock()
-        mock_db.session = _mock_session_gen(mock_session)
+        assert result.exit_code == 0
+        assert "No corrected segments matched" in result.stdout
 
-        with patch(
-            "chronovista.cli.correction_commands.BatchCorrectionService"
-        ) as mock_service_cls:
-            mock_svc = MagicMock()
-            mock_service_cls.return_value = mock_svc
-            mock_svc.batch_revert = AsyncMock(return_value=[])
+    def test_dry_run_opens_a_read_only_session(self, runner: CliRunner) -> None:
+        """Feature 125: a dry run reads on a read-only session and plans once; a live
+        run opens a writable one. The preview must not be able to write."""
+        plan = _revert_plan([_plan_item(10, BatchRevertOutcome.REVERT)])
 
-            result = runner.invoke(
-                correction_app,
-                ["batch-revert", "--pattern", "nothing", "--dry-run"],
-            )
-            assert result.exit_code == 0
-            assert "No corrected segments matched" in result.stdout
+        _result, svc, kwargs = _invoke_batch_revert(
+            runner, [plan], ["--pattern", "x", "--dry-run"]
+        )
+        assert kwargs == [{"echo": False, "read_only": True}]
+        assert svc.batch_revert.call_args.kwargs["dry_run"] is True
 
-    @patch("chronovista.cli.correction_commands.db_manager")
-    def test_confirmation_cancelled(
-        self, mock_db: MagicMock, runner: CliRunner
+        live = BatchCorrectionResult(
+            total_scanned=1,
+            total_matched=1,
+            total_applied=1,
+            total_skipped=0,
+            total_failed=0,
+            failed_batches=0,
+            unique_videos=1,
+        )
+        _result, _svc, kwargs = _invoke_batch_revert(
+            runner, [plan, live], ["--pattern", "x", "--yes"]
+        )
+        assert kwargs == [{"echo": False, "read_only": False}]
+
+    def test_confirmation_cancelled(self, runner: CliRunner) -> None:
+        """Denying confirmation aborts without running the live revert
+        (Feature 125: only the planning call happened)."""
+        plan = _revert_plan([_plan_item(10, BatchRevertOutcome.REVERT)])
+        result, svc, _kw = _invoke_batch_revert(
+            runner, [plan], ["--pattern", "some"], input="n\n"
+        )
+
+        assert result.exit_code == 0
+        assert "Cancelled" in result.stdout
+        assert svc.batch_revert.await_count == 1
+
+    def test_confirmation_states_the_number_to_be_reverted(
+        self, runner: CliRunner
     ) -> None:
-        """Test that denying confirmation aborts the operation."""
-        mock_session = AsyncMock()
-        mock_db.session = _mock_session_gen(mock_session)
+        """Feature 125: the prompt names plan.result.total_applied, not the number of
+        matches. Here 5 match but only 2 will be reverted; the other 3 are left
+        (skipped, corrected again, needs repair), so the user must be told 2."""
+        plan = _revert_plan(
+            [
+                _plan_item(1, BatchRevertOutcome.REVERT, video_id="vid1"),
+                _plan_item(2, BatchRevertOutcome.REVERT, video_id="vid2"),
+                _plan_item(3, BatchRevertOutcome.SKIPPED),
+                _plan_item(4, BatchRevertOutcome.CORRECTED_AGAIN),
+                _plan_item(5, BatchRevertOutcome.NEEDS_REPAIR),
+            ],
+            total_applied=2,
+            total_skipped=1,
+            skipped_corrected_again_count=1,
+            skipped_needs_repair_count=1,
+            unique_videos=2,
+        )
+        result, _svc, _kw = _invoke_batch_revert(
+            runner, [plan], ["--pattern", "some"], input="n\n"
+        )
 
-        previews = [("vid1", 10, 5.0, "some text")]
+        prompt = " ".join(result.stdout.split())
+        assert "This will revert 2 segments across 2 videos" in prompt
+        assert "5 segments" not in prompt
 
-        with patch(
-            "chronovista.cli.correction_commands.BatchCorrectionService"
-        ) as mock_service_cls:
-            mock_svc = MagicMock()
-            mock_service_cls.return_value = mock_svc
-            mock_svc.batch_revert = AsyncMock(return_value=previews)
-
-            result = runner.invoke(
-                correction_app,
-                ["batch-revert", "--pattern", "some"],
-                input="n\n",
-            )
-            assert result.exit_code == 0
-            assert "Cancelled" in result.stdout
-
-    @patch("chronovista.cli.correction_commands.db_manager")
-    def test_yes_flag_skips_confirmation(
-        self, mock_db: MagicMock, runner: CliRunner
+    def test_nothing_to_revert_skips_the_prompt_and_exits_0(
+        self, runner: CliRunner
     ) -> None:
-        """Test that --yes skips the confirmation prompt."""
-        mock_session = AsyncMock()
-        mock_db.session = _mock_session_gen(mock_session)
+        """Feature 125: when every selected segment is left unchanged, the command
+        prints the summary and exits 0 without asking and without a live run."""
+        plan = _revert_plan(
+            [_plan_item(1, BatchRevertOutcome.CORRECTED_AGAIN)],
+            total_applied=0,
+            skipped_corrected_again_count=1,
+        )
+        result, svc, _kw = _invoke_batch_revert(runner, [plan], ["--pattern", "some"])
 
-        previews = [("vid1", 10, 5.0, "some text")]
+        assert result.exit_code == 0
+        assert "Proceed?" not in result.stdout
+        assert "nothing to revert" in result.stdout
+        assert svc.batch_revert.await_count == 1
+
+    def test_yes_flag_skips_confirmation(self, runner: CliRunner) -> None:
+        """--yes skips the prompt. Feature 125: planning call, then live call."""
+        plan = _revert_plan([_plan_item(10, BatchRevertOutcome.REVERT)])
         live_result = BatchCorrectionResult(
             total_scanned=200,
             total_matched=1,
@@ -1540,30 +1673,19 @@ class TestBatchRevertCommand:
             failed_batches=0,
             unique_videos=1,
         )
+        result, _svc, _kw = _invoke_batch_revert(
+            runner, [plan, live_result], ["--pattern", "some", "--yes"]
+        )
 
-        with patch(
-            "chronovista.cli.correction_commands.BatchCorrectionService"
-        ) as mock_service_cls:
-            mock_svc = MagicMock()
-            mock_service_cls.return_value = mock_svc
-            # First call (dry-run scan), second call (live)
-            mock_svc.batch_revert = AsyncMock(side_effect=[previews, live_result])
+        assert result.exit_code == 0
+        assert "Cancelled" not in result.stdout
+        assert "Proceed?" not in result.stdout
+        assert "Batch Revert Results" in result.stdout
 
-            result = runner.invoke(
-                correction_app,
-                ["batch-revert", "--pattern", "some", "--yes"],
-            )
-            assert result.exit_code == 0
-            assert "Cancelled" not in result.stdout
-            assert "Batch Revert Results" in result.stdout
-
-    @patch("chronovista.cli.correction_commands.db_manager")
-    def test_summary_table_content(self, mock_db: MagicMock, runner: CliRunner) -> None:
-        """Test that the summary table contains expected metric labels."""
-        mock_session = AsyncMock()
-        mock_db.session = _mock_session_gen(mock_session)
-
-        previews = [("vid1", 10, 5.0, "some text")]
+    def test_summary_table_content(self, runner: CliRunner) -> None:
+        """The summary table contains the expected metric labels
+        (Feature 125: planning call mocked as a BatchRevertPlan)."""
+        plan = _revert_plan([_plan_item(10, BatchRevertOutcome.REVERT)])
         live_result = BatchCorrectionResult(
             total_scanned=500,
             total_matched=3,
@@ -1573,45 +1695,115 @@ class TestBatchRevertCommand:
             failed_batches=0,
             unique_videos=2,
         )
+        result, _svc, _kw = _invoke_batch_revert(
+            runner, [plan, live_result], ["--pattern", "some", "--yes"]
+        )
 
-        with patch(
-            "chronovista.cli.correction_commands.BatchCorrectionService"
-        ) as mock_service_cls:
-            mock_svc = MagicMock()
-            mock_service_cls.return_value = mock_svc
-            mock_svc.batch_revert = AsyncMock(side_effect=[previews, live_result])
+        assert result.exit_code == 0
+        for label in (
+            "Segments scanned",
+            "Matches found",
+            "Reverted",
+            "Skipped",
+            "Failed",
+            "Unique videos",
+        ):
+            assert label in result.stdout
 
-            result = runner.invoke(
-                correction_app,
-                ["batch-revert", "--pattern", "some", "--yes"],
-            )
-            assert result.exit_code == 0
-            assert "Segments scanned" in result.stdout
-            assert "Matches found" in result.stdout
-            assert "Reverted" in result.stdout
-            assert "Skipped" in result.stdout
-            assert "Failed" in result.stdout
-            assert "Unique videos" in result.stdout
+    def test_new_summary_lines_absent_when_zero(self, runner: CliRunner) -> None:
+        """Feature 125: the two new lines appear only when non-zero, so an
+        ordinary run's summary is unchanged."""
+        live_result = BatchCorrectionResult(
+            total_scanned=5,
+            total_matched=2,
+            total_applied=2,
+            total_skipped=0,
+            total_failed=0,
+            failed_batches=0,
+            unique_videos=1,
+        )
+        plan = _revert_plan([_plan_item(10, BatchRevertOutcome.REVERT)])
+        result, _svc, _kw = _invoke_batch_revert(
+            runner,
+            [plan, live_result],
+            ["--pattern", "some", "--yes"],
+            env={"COLUMNS": "200"},
+        )
 
-    @patch("chronovista.cli.correction_commands.db_manager")
-    def test_live_zero_matches(self, mock_db: MagicMock, runner: CliRunner) -> None:
-        """Test live mode with zero matches prints message and exits 0."""
-        mock_session = AsyncMock()
-        mock_db.session = _mock_session_gen(mock_session)
+        out = " ".join(result.stdout.split())
+        assert "corrected again after the batch" not in out
+        assert "history needs repair" not in out
 
-        with patch(
-            "chronovista.cli.correction_commands.BatchCorrectionService"
-        ) as mock_service_cls:
-            mock_svc = MagicMock()
-            mock_service_cls.return_value = mock_svc
-            mock_svc.batch_revert = AsyncMock(return_value=[])
+    @pytest.mark.parametrize(("again", "repair"), [(2, 0), (0, 3), (2, 3)])
+    def test_new_summary_lines_appear_when_non_zero(
+        self, runner: CliRunner, again: int, repair: int
+    ) -> None:
+        """Feature 125: each new line appears, with its count, only when its own
+        count is non-zero (and names the repair command)."""
+        live_result = BatchCorrectionResult(
+            total_scanned=9,
+            total_matched=6,
+            total_applied=1,
+            total_skipped=0,
+            total_failed=0,
+            failed_batches=0,
+            unique_videos=1,
+            skipped_corrected_again_count=again,
+            skipped_needs_repair_count=repair,
+        )
+        plan = _revert_plan([_plan_item(10, BatchRevertOutcome.REVERT)])
+        result, _svc, _kw = _invoke_batch_revert(
+            runner,
+            [plan, live_result],
+            ["--pattern", "some", "--yes"],
+            env={"COLUMNS": "250"},
+        )
 
-            result = runner.invoke(
-                correction_app,
-                ["batch-revert", "--pattern", "nothing", "--yes"],
-            )
-            assert result.exit_code == 0
-            assert "No corrected segments matched" in result.stdout
+        out = " ".join(result.stdout.split())
+        assert result.exit_code == 0
+        assert ("Skipped \u2014 corrected again after the batch" in out) is bool(again)
+        assert ("Skipped \u2014 history needs repair" in out) is bool(repair)
+        if repair:
+            assert "chronovista corrections repair-history" in out
+        if again:
+            assert f"corrected again after the batch \u2502 {again}" in out
+        if repair:
+            assert f"repair-history`) \u2502 {repair}" in out
+
+    def test_dry_run_summary_shows_new_lines_from_the_plan(
+        self, runner: CliRunner
+    ) -> None:
+        """Feature 125 (D2): the dry run prints the same summary lines, from the
+        plan's counts."""
+        plan = _revert_plan(
+            [
+                _plan_item(1, BatchRevertOutcome.REVERT),
+                _plan_item(2, BatchRevertOutcome.CORRECTED_AGAIN),
+            ],
+            total_applied=1,
+            skipped_corrected_again_count=1,
+        )
+        result, _svc, _kw = _invoke_batch_revert(
+            runner,
+            [plan],
+            ["--pattern", "some", "--dry-run"],
+            env={"COLUMNS": "250"},
+        )
+
+        assert "corrected again after the batch" in " ".join(result.stdout.split())
+
+    def test_live_zero_matches(self, runner: CliRunner) -> None:
+        """Live mode with zero matches prints the message and exits 0
+        (Feature 125: empty BatchRevertPlan)."""
+        result, svc, _kw = _invoke_batch_revert(
+            runner,
+            [_revert_plan([], total_applied=0)],
+            ["--pattern", "nothing", "--yes"],
+        )
+
+        assert result.exit_code == 0
+        assert "No corrected segments matched" in result.stdout
+        assert svc.batch_revert.await_count == 1
 
 
 # ======================================================================
@@ -1925,101 +2117,65 @@ class TestBatchRevertBatchIdFlag:
     def test_batch_id_dry_run_calls_service_with_uuid(
         self, mock_db: MagicMock, runner: CliRunner
     ) -> None:
-        """--batch-id dry-run forwards the parsed UUID to batch_revert."""
-        mock_session = AsyncMock()
-        mock_db.session = _mock_session_gen(mock_session)
+        """--batch-id dry-run forwards the parsed UUID to batch_revert.
 
-        previews = [
-            ("vid1", 10, 5.0, "teh quick fox", False),
-        ]
+        Feature 125: the mock now returns a BatchRevertPlan. The old test returned
+        preview tuples, which the command rejects, and never checked the exit code,
+        so it passed while the command failed.
+        """
+        import uuid as _uuid_mod
 
-        with patch(
-            "chronovista.cli.correction_commands.BatchCorrectionService"
-        ) as mock_service_cls:
-            mock_svc = MagicMock()
-            mock_service_cls.return_value = mock_svc
-            mock_svc.batch_revert = AsyncMock(return_value=previews)
+        result, svc, _kw = _invoke_batch_revert(
+            runner,
+            [_revert_plan([_plan_item(10, BatchRevertOutcome.REVERT)])],
+            ["--batch-id", self.VALID_UUID, "--dry-run"],
+        )
 
-            runner.invoke(
-                correction_app,
-                [
-                    "batch-revert",
-                    "--batch-id",
-                    self.VALID_UUID,
-                    "--dry-run",
-                ],
-            )
-
-            mock_svc.batch_revert.assert_awaited_once()
-            call_kwargs = mock_svc.batch_revert.call_args.kwargs
-            import uuid as _uuid_mod
-
-            assert call_kwargs.get("batch_id") == _uuid_mod.UUID(self.VALID_UUID)
+        assert result.exit_code == 0
+        svc.batch_revert.assert_awaited_once()
+        call_kwargs = svc.batch_revert.call_args.kwargs
+        assert call_kwargs["batch_id"] == _uuid_mod.UUID(self.VALID_UUID)
+        assert call_kwargs["dry_run"] is True
 
     @patch("chronovista.cli.correction_commands.db_manager")
     def test_batch_id_dry_run_zero_matches_shows_batch_message(
         self, mock_db: MagicMock, runner: CliRunner
     ) -> None:
-        """--batch-id dry-run with no corrections prints batch-specific message."""
-        mock_session = AsyncMock()
-        mock_db.session = _mock_session_gen(mock_session)
+        """--batch-id dry-run with no corrections prints batch-specific message
+        (Feature 125: the empty result is an empty BatchRevertPlan)."""
+        result, _svc, _kw = _invoke_batch_revert(
+            runner,
+            [_revert_plan([], total_applied=0)],
+            ["--batch-id", self.VALID_UUID, "--dry-run"],
+        )
 
-        with patch(
-            "chronovista.cli.correction_commands.BatchCorrectionService"
-        ) as mock_service_cls:
-            mock_svc = MagicMock()
-            mock_service_cls.return_value = mock_svc
-            mock_svc.batch_revert = AsyncMock(return_value=[])
-
-            result = runner.invoke(
-                correction_app,
-                [
-                    "batch-revert",
-                    "--batch-id",
-                    self.VALID_UUID,
-                    "--dry-run",
-                ],
-            )
-
-            assert result.exit_code == 0
-            assert "No corrections found for batch" in result.stdout
+        assert result.exit_code == 0
+        assert "No corrections found for batch" in result.stdout
 
     @patch("chronovista.cli.correction_commands.db_manager")
     def test_batch_id_dry_run_preview_shows_table_and_summary(
         self, mock_db: MagicMock, runner: CliRunner
     ) -> None:
-        """--batch-id dry-run with matches shows preview table and batch summary."""
-        mock_session = AsyncMock()
-        mock_db.session = _mock_session_gen(mock_session)
+        """--batch-id dry-run with matches shows preview table and batch summary
+        (Feature 125: built from a BatchRevertPlan)."""
+        plan = _revert_plan(
+            [
+                _plan_item(10, BatchRevertOutcome.REVERT, video_id="vid1"),
+                _plan_item(20, BatchRevertOutcome.REVERT, video_id="vid2"),
+            ],
+            total_applied=2,
+            unique_videos=2,
+        )
+        result, _svc, _kw = _invoke_batch_revert(
+            runner, [plan], ["--batch-id", self.VALID_UUID, "--dry-run"]
+        )
 
-        previews = [
-            ("vid1", 10, 5.0, "teh quick fox", False),
-            ("vid2", 20, 12.0, "recieve this", False),
-        ]
-
-        with patch(
-            "chronovista.cli.correction_commands.BatchCorrectionService"
-        ) as mock_service_cls:
-            mock_svc = MagicMock()
-            mock_service_cls.return_value = mock_svc
-            mock_svc.batch_revert = AsyncMock(return_value=previews)
-
-            result = runner.invoke(
-                correction_app,
-                [
-                    "batch-revert",
-                    "--batch-id",
-                    self.VALID_UUID,
-                    "--dry-run",
-                ],
-            )
-
-            assert result.exit_code == 0
-            assert "Batch Revert Preview" in result.stdout
-            assert "vid1" in result.stdout
-            assert "vid2" in result.stdout
-            # Summary must mention the batch UUID
-            assert self.VALID_UUID in result.stdout
+        assert result.exit_code == 0
+        assert "Batch Revert Preview" in result.stdout
+        assert "vid1" in result.stdout
+        assert "vid2" in result.stdout
+        # Summary must mention the batch UUID (Rich may wrap it)
+        assert "01932f4a" in result.stdout.replace("\n", "")
 
     # ------------------------------------------------------------------
     # --batch-id with valid UUID — live mode (yes flag skips confirmation)
@@ -2029,11 +2185,11 @@ class TestBatchRevertBatchIdFlag:
     def test_batch_id_live_mode_calls_batch_revert(
         self, mock_db: MagicMock, runner: CliRunner
     ) -> None:
-        """--batch-id live mode calls batch_revert (dry_run=False) with batch_id."""
-        mock_session = AsyncMock()
-        mock_db.session = _mock_session_gen(mock_session)
+        """--batch-id live mode plans (dry_run=True) then runs (dry_run=False),
+        both with the batch_id. Feature 125 added the planning call."""
+        import uuid as _uuid_mod
 
-        previews = [("vid1", 10, 5.0, "some text")]
+        plan = _revert_plan([_plan_item(10, BatchRevertOutcome.REVERT)])
         live_result = BatchCorrectionResult(
             total_scanned=50,
             total_matched=1,
@@ -2043,58 +2199,37 @@ class TestBatchRevertBatchIdFlag:
             failed_batches=0,
             unique_videos=1,
         )
+        result, svc, _kw = _invoke_batch_revert(
+            runner,
+            [plan, live_result],
+            ["--batch-id", self.VALID_UUID, "--yes"],
+        )
 
-        with patch(
-            "chronovista.cli.correction_commands.BatchCorrectionService"
-        ) as mock_service_cls:
-            mock_svc = MagicMock()
-            mock_service_cls.return_value = mock_svc
-            mock_svc.batch_revert = AsyncMock(side_effect=[previews, live_result])
-
-            result = runner.invoke(
-                correction_app,
-                [
-                    "batch-revert",
-                    "--batch-id",
-                    self.VALID_UUID,
-                    "--yes",
-                ],
-            )
-
-            assert result.exit_code == 0
-            # Confirm batch-specific title appears in summary table
-            assert "Batch Revert Results" in result.stdout
-            # The UUID may be line-wrapped by Rich; normalise before checking
-            normalised = result.stdout.replace("\n", "")
-            assert "01932f4a" in normalised
+        assert result.exit_code == 0
+        assert "Batch Revert Results" in result.stdout
+        # The UUID may be line-wrapped by Rich; normalise before checking
+        assert "01932f4a" in result.stdout.replace("\n", "")
+        calls = svc.batch_revert.call_args_list
+        assert [c.kwargs["dry_run"] for c in calls] == [True, False]
+        assert all(
+            c.kwargs["batch_id"] == _uuid_mod.UUID(self.VALID_UUID) for c in calls
+        )
 
     @patch("chronovista.cli.correction_commands.db_manager")
     def test_batch_id_live_zero_matches_shows_batch_message(
         self, mock_db: MagicMock, runner: CliRunner
     ) -> None:
-        """--batch-id live mode with no matches shows batch-specific message."""
-        mock_session = AsyncMock()
-        mock_db.session = _mock_session_gen(mock_session)
+        """--batch-id live mode with no matches shows batch-specific message.
+        Feature 125: the planning call returns an empty BatchRevertPlan."""
+        result, svc, _kw = _invoke_batch_revert(
+            runner,
+            [_revert_plan([], total_applied=0)],
+            ["--batch-id", self.VALID_UUID, "--yes"],
+        )
 
-        with patch(
-            "chronovista.cli.correction_commands.BatchCorrectionService"
-        ) as mock_service_cls:
-            mock_svc = MagicMock()
-            mock_service_cls.return_value = mock_svc
-            mock_svc.batch_revert = AsyncMock(return_value=[])
-
-            result = runner.invoke(
-                correction_app,
-                [
-                    "batch-revert",
-                    "--batch-id",
-                    self.VALID_UUID,
-                    "--yes",
-                ],
-            )
-
-            assert result.exit_code == 0
-            assert "No corrections found for batch" in result.stdout
+        assert result.exit_code == 0
+        assert "No corrections found for batch" in result.stdout
+        assert svc.batch_revert.await_count == 1
 
     # ------------------------------------------------------------------
     # --batch-id with invalid UUID
@@ -2140,85 +2275,60 @@ class TestBatchRevertBatchIdFlag:
     def test_skipped_segments_appear_in_summary(
         self, mock_db: MagicMock, runner: CliRunner
     ) -> None:
-        """When batch_revert reports skipped segments, the summary table shows them."""
-        mock_session = AsyncMock()
-        mock_db.session = _mock_session_gen(mock_session)
+        """When batch_revert reports skipped segments, the summary table shows them.
 
-        previews = [
-            ("vid1", 10, 5.0, "some corrected text"),
-            ("vid1", 11, 7.0, "another corrected segment"),
-        ]
+        Feature 125: the live path plans first (one dry-run call) and then runs
+        live (a second call), so the mock returns a plan and then a result.
+        """
+        plan = _revert_plan(
+            [
+                _plan_item(10, BatchRevertOutcome.REVERT),
+                _plan_item(11, BatchRevertOutcome.SKIPPED),
+            ],
+            total_scanned=200,
+            total_applied=1,
+            total_skipped=1,
+        )
         live_result = BatchCorrectionResult(
             total_scanned=200,
             total_matched=2,
-            total_applied=1,  # one reverted
-            total_skipped=1,  # one skipped (already reverted)
-            total_failed=0,
-            failed_batches=0,
-            unique_videos=1,
-        )
-
-        with patch(
-            "chronovista.cli.correction_commands.BatchCorrectionService"
-        ) as mock_service_cls:
-            mock_svc = MagicMock()
-            mock_service_cls.return_value = mock_svc
-            mock_svc.batch_revert = AsyncMock(side_effect=[previews, live_result])
-
-            result = runner.invoke(
-                correction_app,
-                [
-                    "batch-revert",
-                    "--batch-id",
-                    self.VALID_UUID,
-                    "--yes",
-                ],
-            )
-
-            assert result.exit_code == 0
-            # Skipped metric must appear in the summary table
-            assert "Skipped" in result.stdout
-            # Value 1 (skipped count) must be visible
-            assert "1" in result.stdout
-
-    @patch("chronovista.cli.correction_commands.db_manager")
-    def test_pattern_mode_skipped_segments_also_in_summary(
-        self, mock_db: MagicMock, runner: CliRunner
-    ) -> None:
-        """Pattern-mode batch-revert also reports skipped segments in summary."""
-        mock_session = AsyncMock()
-        mock_db.session = _mock_session_gen(mock_session)
-
-        previews = [("vid1", 10, 5.0, "some text")]
-        live_result = BatchCorrectionResult(
-            total_scanned=100,
-            total_matched=1,
-            total_applied=0,
+            total_applied=1,
             total_skipped=1,
             total_failed=0,
             failed_batches=0,
             unique_videos=1,
         )
+        result, _svc, _kw = _invoke_batch_revert(
+            runner,
+            [plan, live_result],
+            ["--batch-id", self.VALID_UUID, "--yes"],
+        )
 
-        with patch(
-            "chronovista.cli.correction_commands.BatchCorrectionService"
-        ) as mock_service_cls:
-            mock_svc = MagicMock()
-            mock_service_cls.return_value = mock_svc
-            mock_svc.batch_revert = AsyncMock(side_effect=[previews, live_result])
+        assert result.exit_code == 0
+        assert "Skipped" in result.stdout
 
-            result = runner.invoke(
-                correction_app,
-                [
-                    "batch-revert",
-                    "--pattern",
-                    "some",
-                    "--yes",
-                ],
-            )
+    @patch("chronovista.cli.correction_commands.db_manager")
+    def test_pattern_mode_skipped_segments_also_in_summary(
+        self, mock_db: MagicMock, runner: CliRunner
+    ) -> None:
+        """Pattern mode reports skipped segments too.
 
-            assert result.exit_code == 0
-            assert "Skipped" in result.stdout
+        Feature 125: when the plan has nothing to revert, the command prints the
+        plan's summary and exits 0 without a second (live) call, so the single
+        mocked return is the plan.
+        """
+        plan = _revert_plan(
+            [_plan_item(10, BatchRevertOutcome.SKIPPED)],
+            total_applied=0,
+            total_skipped=1,
+        )
+        result, svc, _kw = _invoke_batch_revert(
+            runner, [plan], ["--pattern", "some", "--yes"]
+        )
+
+        assert result.exit_code == 0
+        assert "Skipped" in result.stdout
+        assert svc.batch_revert.await_count == 1
 
 
 # ---------------------------------------------------------------------------

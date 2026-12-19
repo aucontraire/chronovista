@@ -7,6 +7,7 @@ from datetime import datetime
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from chronovista.db.transcript_rules import RevertTargetKind
 from chronovista.models.enums import CorrectionType
 
 
@@ -72,6 +73,20 @@ class CorrectionAuditRecord(BaseModel):
     corrected_by_user_id: str | None
     corrected_at: datetime
     version_number: int
+    reverts_correction_id: uuid.UUID | None = Field(
+        default=None,
+        description=(
+            "On a revert, the correction it undid; null otherwise and on an "
+            "unlinked repair record (Feature 125)"
+        ),
+    )
+    undone: bool = Field(
+        default=False,
+        description=(
+            "This correction has been undone by a revert; always false on a revert "
+            "record (Feature 125). Computed from the segment's whole history."
+        ),
+    )
 
 
 class SegmentCorrectionState(BaseModel):
@@ -90,6 +105,21 @@ class CorrectionSubmitResponse(BaseModel):
 
     correction: CorrectionAuditRecord
     segment_state: SegmentCorrectionState
+
+
+class RevertPreview(BaseModel):
+    """Where a revert of a segment would land (Feature 125, FR-008)."""
+
+    model_config = ConfigDict(strict=True)
+
+    target: RevertTargetKind = Field(
+        strict=False,
+        description=(
+            "previous_correction: another correction stays in effect; original: the "
+            "segment returns to its original text, uncorrected"
+        ),
+    )
+    text: str = Field(description="What the segment will read after the revert")
 
 
 CorrectionRevertResponse = CorrectionSubmitResponse

@@ -13,7 +13,7 @@ from __future__ import annotations
 import asyncio
 import itertools
 import uuid
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from types import SimpleNamespace
 from typing import Any
@@ -23,7 +23,7 @@ import pytest
 from pydantic import BaseModel
 from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError, MultipleResultsFound
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import aliased
 
 from chronovista.db.models import EntityMention as EntityMentionDB
@@ -68,6 +68,7 @@ from tests.factories.mention_world import (
     settle,
 )
 from tests.factories.proximity_seed import seed_mention, seed_segment, seed_video
+from tests.integration.db_locks import backend_pid, until_blocked
 
 pytestmark = pytest.mark.asyncio
 
@@ -1049,22 +1050,6 @@ class TestCountSemantics:
         assert await _flag_and_count(db_session, second) == (True, 1)
 
 
-@pytest.fixture
-async def committed_sessions(
-    db_session: AsyncSession,
-) -> AsyncIterator[async_sessionmaker[AsyncSession]]:
-    """Independent sessions on their own engine, for data that must be committed.
-
-    ``db_session`` builds (and afterwards drops) the schema; this engine is disposed
-    first, so the drop isn't blocked by its connections.
-    """
-    assert db_session.bind is not None
-    url = db_session.bind.url  # the same database db_session builds and drops
-    engine = create_async_engine(url)
-    yield async_sessionmaker(engine, expire_on_commit=False)
-    await engine.dispose()
-
-
 @pytest.mark.timeout(60)
 class TestConcurrentCorrections:
     """FR-006a: concurrent corrections on one transcript never lose a recount.
@@ -1099,7 +1084,7 @@ class TestConcurrentCorrections:
 
         async def writer_b() -> None:
             async with committed_sessions() as b:
-                b_pid.set_result(await _backend_pid(b))
+                b_pid.set_result(await backend_pid(b))
                 await _correct(b, world, world.seg_b, "fix b")  # finalizes: blocks
                 await b.commit()
 
@@ -1122,7 +1107,7 @@ class TestConcurrentCorrections:
             pid = await asyncio.wait_for(asyncio.shield(b_pid), timeout=10)
             # B itself must be blocked by another backend (A's row lock), not
             # merely slow, and not some other session's wait.
-            assert await _until_blocked(committed_sessions, pid), "B never waited"
+            assert await until_blocked(committed_sessions, pid), "B never waited"
             assert not task_b.done()
             release.set()
             await asyncio.wait_for(asyncio.gather(task_a, task_b), timeout=20)
@@ -1215,11 +1200,11 @@ class TestConcurrentCorrections:
         try:
             await asyncio.wait_for(held.wait(), timeout=10)
             async with committed_sessions() as r:
-                pid = await _backend_pid(r)
+                pid = await backend_pid(r)
                 task_r = asyncio.create_task(
                     batch_service().repair_metadata(r, dry_run=False)
                 )
-                assert await _until_blocked(committed_sessions, pid), "never waited"
+                assert await until_blocked(committed_sessions, pid), "never waited"
                 release.set()
                 report = await asyncio.wait_for(task_r, timeout=20)
                 await asyncio.wait_for(task_c, timeout=20)
@@ -1288,38 +1273,6 @@ async def _until_waiting_on_a_lock(
             ).scalar_one()
             await probe.rollback()
             if waiting:
-                return True
-            await asyncio.sleep(0.05)
-    return False
-
-
-async def _backend_pid(session: AsyncSession) -> int:
-    from sqlalchemy import text
-
-    pid: int = (await session.execute(text("select pg_backend_pid()"))).scalar_one()
-    return pid
-
-
-async def _until_blocked(
-    factory: async_sessionmaker[AsyncSession], pid: int, timeout: float = 5.0
-) -> bool:
-    """Whether backend ``pid`` is blocked by another backend within ``timeout``.
-
-    ``pg_blocking_pids`` names the backends holding the lock it waits for, so only
-    that writer's wait counts.
-    """
-    from sqlalchemy import text
-
-    deadline = asyncio.get_running_loop().time() + timeout
-    async with factory() as probe:
-        while asyncio.get_running_loop().time() < deadline:
-            blockers = (
-                await probe.execute(
-                    text("select cardinality(pg_blocking_pids(:pid))"), {"pid": pid}
-                )
-            ).scalar_one()
-            await probe.rollback()
-            if blockers:
                 return True
             await asyncio.sleep(0.05)
     return False

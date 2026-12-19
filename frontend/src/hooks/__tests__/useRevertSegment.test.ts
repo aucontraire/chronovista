@@ -86,6 +86,8 @@ function makeRevertApiResponse(
         corrected_by_user_id: null,
         corrected_at: "2024-01-01T12:00:00Z",
         version_number: 2,
+        reverts_correction_id: null,
+        undone: false,
       },
       segment_state: {
         has_correction: false,
@@ -155,7 +157,7 @@ describe("useRevertSegment", () => {
     expect(updatedSegment?.text).toBe("Original text");
   });
 
-  it("sets corrected_at to null and correction_count to 0 when has_correction is false after revert", async () => {
+  it("sets corrected_at to null and increments correction_count when reverting to the original (a revert adds an audit record, so the history stays reachable)", async () => {
     const segment = makeSegment({
       id: 1,
       has_correction: true,
@@ -189,10 +191,10 @@ describe("useRevertSegment", () => {
 
     expect(updatedSegment?.has_correction).toBe(false);
     expect(updatedSegment?.corrected_at).toBeNull();
-    expect(updatedSegment?.correction_count).toBe(0);
+    expect(updatedSegment?.correction_count).toBe(2); // 1 + the revert record
   });
 
-  it("sets corrected_at from correction record and decrements correction_count when has_correction remains true", async () => {
+  it("sets corrected_at from correction record and increments correction_count when has_correction remains true (a revert adds an audit record)", async () => {
     const segment = makeSegment({
       id: 1,
       has_correction: true,
@@ -219,6 +221,8 @@ describe("useRevertSegment", () => {
         corrected_by_user_id: null,
         corrected_at: partialRevertTimestamp,
         version_number: 3,
+        reverts_correction_id: null,
+        undone: false,
       },
       segment_state: {
         has_correction: true,
@@ -244,7 +248,7 @@ describe("useRevertSegment", () => {
     expect(updatedSegment?.has_correction).toBe(true);
     expect(updatedSegment?.text).toBe("Earlier correction");
     expect(updatedSegment?.corrected_at).toBe(partialRevertTimestamp);
-    expect(updatedSegment?.correction_count).toBe(2); // Math.max(0, 3 - 1)
+    expect(updatedSegment?.correction_count).toBe(4); // 3 + the revert record
   });
 
   it("does not modify cache before server responds (no optimistic update)", async () => {
@@ -314,5 +318,22 @@ describe("useRevertSegment", () => {
     });
 
     invalidateSpy.mockRestore();
+  });
+
+  it("invalidates the segment's revert preview after a successful revert (Feature 125)", async () => {
+    const invalidateSpy = vi.spyOn(queryClient, "invalidateQueries");
+    mockedApiFetch.mockResolvedValueOnce(makeRevertApiResponse());
+
+    const { result } = renderHook(() => useRevertSegment(VIDEO_ID, LANGUAGE_CODE), {
+      wrapper: createWrapper(queryClient),
+    });
+    await act(async () => {
+      result.current.mutate({ segmentId: 1 });
+    });
+    await waitFor(() => expect(result.current.isSuccess).toBe(true));
+
+    expect(invalidateSpy).toHaveBeenCalledWith({
+      queryKey: ["revertPreview", VIDEO_ID, LANGUAGE_CODE, 1],
+    });
   });
 });

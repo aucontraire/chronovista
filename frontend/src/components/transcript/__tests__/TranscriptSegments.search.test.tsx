@@ -58,6 +58,15 @@ vi.mock("../../../hooks/useCorrectSegment", () => ({
   })),
 }));
 
+// Feature 125: the revert preview is a query; mock it so these tests need no QueryClientProvider
+vi.mock("../../../hooks/useRevertPreview", () => ({
+  useRevertPreview: vi.fn(() => ({
+    data: { data: { target: "previous_correction", text: "alpha" } },
+    isError: false,
+    error: null,
+  })),
+}));
+
 vi.mock("../../../hooks/useRevertSegment", () => ({
   useRevertSegment: vi.fn(() => ({
     mutate: vi.fn(),

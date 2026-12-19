@@ -11,10 +11,11 @@ from __future__ import annotations
 
 import uuid
 from datetime import datetime
+from typing import Literal, Self
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from chronovista.models.enums import CorrectionType
+from chronovista.models.enums import REPAIR_NOTE, CorrectionType
 
 
 class TranscriptCorrectionBase(BaseModel):
@@ -74,6 +75,10 @@ class TranscriptCorrectionBase(BaseModel):
         default=None,
         description="Optional batch ID linking corrections from the same batch operation",
     )
+    reverts_correction_id: uuid.UUID | None = Field(
+        default=None,
+        description="On a revert, the correction it undid (Feature 125); None otherwise",
+    )
 
     @field_validator("version_number")
     @classmethod
@@ -99,35 +104,32 @@ class TranscriptCorrectionBase(BaseModel):
             raise ValueError(f"version_number must be >= 1, got {v}")
         return v
 
-    @field_validator("corrected_text")
-    @classmethod
-    def validate_corrected_text_differs(cls, v: str, info: ValidationInfo) -> str:
-        """Ensure corrected_text is different from original_text (no-op prevention).
+    @model_validator(mode="after")
+    def validate_corrected_text_differs(self) -> Self:
+        """Ensure corrected_text differs from original_text (no-op prevention).
 
-        Parameters
-        ----------
-        v : str
-            The corrected_text value to validate.
-        info : ValidationInfo
-            Validation context containing other field values.
+        A revert is exempt (Feature 125): it undoes a correction, which is never
+        meaningless even when the text reads the same before and after. That happens
+        when the repair resolves a duplicate copy, and when a segment's raw text was
+        rewritten to equal its correction (#293) and the revert returns to it.
 
         Returns
         -------
-        str
-            The validated corrected_text value.
+        Self
+            The validated model.
 
         Raises
         ------
         ValueError
-            If corrected_text is identical to original_text.
+            If corrected_text is identical to original_text on a non-repair record.
         """
-        original = info.data.get("original_text")
-        if original is not None and v == original:
+        is_revert = self.correction_type == CorrectionType.REVERT
+        if self.corrected_text == self.original_text and not is_revert:
             raise ValueError(
                 "corrected_text must differ from original_text; "
                 "no-op corrections are not permitted"
             )
-        return v
+        return self
 
     model_config = ConfigDict(
         validate_assignment=True,
@@ -141,7 +143,38 @@ class TranscriptCorrectionCreate(TranscriptCorrectionBase):
     Extends TranscriptCorrectionBase with no additional fields. This model
     is used as the input payload when recording a new correction. Updates
     are not supported (FR-018 — append-only entity).
+
+    It mirrors ``chk_transcript_corrections_revert_link`` so the create path refuses
+    a bad row before the database does. The read model does not: the constraint is
+    added ``NOT VALID``, and reverts written before Feature 125 have no link until
+    ``corrections repair-history`` runs, so reading them must still work.
     """
+
+    @model_validator(mode="after")
+    def validate_revert_link(self) -> Self:
+        """Ensure the revert link appears exactly where the schema allows it.
+
+        Returns
+        -------
+        Self
+            The validated model.
+
+        Raises
+        ------
+        ValueError
+            If a non-revert carries a link, or a revert lacks one without being a
+            repair record.
+        """
+        is_revert = self.correction_type == CorrectionType.REVERT
+        if not is_revert and self.reverts_correction_id is not None:
+            raise ValueError("only a revert may link to the correction it undid")
+        if (
+            is_revert
+            and self.reverts_correction_id is None
+            and self.correction_note != REPAIR_NOTE
+        ):
+            raise ValueError("a revert must link to the correction it undid")
+        return self
 
 
 class TranscriptCorrectionRead(TranscriptCorrectionBase):
@@ -168,7 +201,31 @@ class TranscriptCorrectionRead(TranscriptCorrectionBase):
 
 
 __all__ = [
+    "HistoryRepairReport",
     "TranscriptCorrectionBase",
     "TranscriptCorrectionCreate",
     "TranscriptCorrectionRead",
 ]
+
+
+class HistoryRepairReport(BaseModel):
+    """What ``chronovista corrections repair-history`` did, or would do (Feature 125).
+
+    Counts only: no segment text and no identifiers (R1, FR-020). The dry run reports
+    the same counts the real run does on the same data (D2); a second run reports
+    zeros (D3).
+    """
+
+    model_config = ConfigDict(frozen=True)
+
+    segments_needing_repair: int = Field(default=0, ge=0)
+    reverts_linked: int = Field(default=0, ge=0)
+    reverts_marked: int = Field(default=0, ge=0)
+    duplicate_segments_resolved: int = Field(default=0, ge=0)
+    segments_reset: int = Field(default=0, ge=0)
+    mentions_removed: int = Field(default=0, ge=0)
+    unlinkable_reverts: int = Field(default=0, ge=0)
+    failed_segments: int = Field(default=0, ge=0)
+    constraint: Literal[
+        "validated", "would validate", "already valid", "not validated"
+    ] = "not validated"

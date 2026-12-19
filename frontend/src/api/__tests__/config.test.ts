@@ -302,3 +302,46 @@ describe("isApiError type guard", () => {
     expect(isApiError("server error")).toBe(false);
   });
 });
+
+// ---------------------------------------------------------------------------
+// Suite: RFC 7807 `code` is kept on the thrown ApiError (Feature 125)
+// ---------------------------------------------------------------------------
+
+describe("apiFetch — problem-details code", () => {
+  beforeEach(() => {
+    vi.stubGlobal("fetch", vi.fn());
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  function errorResponse(status: number, body: unknown): Response {
+    const response = makeMockResponse(status, body);
+    (response.clone as ReturnType<typeof vi.fn>).mockReturnValue({
+      json: vi.fn().mockResolvedValue(body),
+    });
+    return response;
+  }
+
+  it("keeps `code` and `detail` from the body on the thrown error", async () => {
+    vi.mocked(fetch).mockResolvedValueOnce(
+      errorResponse(409, { code: "CODE_ALPHA", detail: "alpha detail" })
+    );
+
+    await expect(apiFetch("/test")).rejects.toMatchObject({
+      status: 409,
+      code: "CODE_ALPHA",
+      detail: "alpha detail",
+    });
+  });
+
+  it("leaves `code` absent when the body has none", async () => {
+    vi.mocked(fetch).mockResolvedValueOnce(errorResponse(409, { detail: "alpha detail" }));
+
+    const error = await apiFetch("/test").catch((e: unknown) => e);
+
+    expect(error).toMatchObject({ status: 409, detail: "alpha detail" });
+    expect(error).not.toHaveProperty("code");
+  });
+});

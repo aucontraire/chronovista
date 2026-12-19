@@ -97,6 +97,46 @@ written, and running it again finishes the rest.
 a segment twice adds a version to its history but leaves the count the same, and reverting a segment to its original
 text lowers it by one.
 
+## Repair correction history
+
+Since 0.140.0 a revert is an editor's undo, and each revert records which correction it undid (see
+[A revert is an undo](corrections.md#a-revert-is-an-undo)). Reverts written by earlier versions carry no such record,
+and two corrections applied to one segment at the same moment could both be stored as its first version. The `T8`
+check reports those segments, and a revert on them is refused until this repair has run. Run it once, bracketed by the
+audit:
+
+```bash
+# 1. Back up the database first, then save a run (with the release you are upgrading from)
+chronovista audit-invariants --save backups/audit-before-history.json
+
+# 2. See what would change: counts only, nothing written
+chronovista corrections repair-history --dry-run
+
+# 3. Repair
+chronovista corrections repair-history
+
+# 4. Confirm: T8 holds, nothing new
+chronovista audit-invariants --compare backups/audit-before-history.json
+
+# 5. Optional: a second run reports nothing to repair
+chronovista corrections repair-history
+```
+
+For each segment that needs it, the repair:
+
+- **resolves duplicate records** first: one copy stays, and each extra copy gets a repair record that undoes it without
+  changing the text (the entity mentions it created move to the copy that stays);
+- **links each older revert** to the correction it undid, judged by where the revert left the text;
+- **keeps a revert that undid a revert** (an old bug made repeated reverts toggle between two texts) as a repair record,
+  since a correction can be undone only once;
+- **resets** a segment whose stored text or flag differs from what its repaired history says, through the same write
+  path a revert uses, and adds a repair record saying so.
+
+Each segment is its own transaction: one that fails is rolled back and counted, and the rest go on. A segment whose
+history the repair cannot follow is left as it is and reported as unlinkable. Only when no segment failed and none was
+unlinkable does the repair validate the database rule that every revert says what it undid; until then the last line
+says why not. The dry run reports exactly what the real run then does.
+
 ## Reclassify stumbled-over names
 
 Before 0.136.0 a name the speaker stumbled over (*"Quade uh Marlowe"*) was stored as its spoken words and never

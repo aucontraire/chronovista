@@ -42,6 +42,8 @@ function createRecord(overrides: Partial<CorrectionAuditRecord> = {}): Correctio
     corrected_by_user_id: null,
     corrected_at: "2025-01-15T10:30:00Z",
     version_number: 1,
+    reverts_correction_id: null,
+    undone: false,
     ...overrides,
   };
 }
@@ -205,7 +207,9 @@ describe("CorrectionHistoryPanel", () => {
       expect(screen.getByText("Other")).toBeInTheDocument();
     });
 
-    it('shows "Revert" badge for correction_type="revert"', () => {
+    // Changed (Feature 125): a revert is labelled by what it undid, so a revert
+    // with no link and no repair note reads "Undid an earlier correction", not "Revert".
+    it('labels a revert with no resolvable target "Undid an earlier correction"', () => {
       const record = createRecord({ correction_type: "revert" });
       render(
         <CorrectionHistoryPanel
@@ -213,7 +217,7 @@ describe("CorrectionHistoryPanel", () => {
         />
       );
 
-      expect(screen.getByText("Revert")).toBeInTheDocument();
+      expect(screen.getByText("Undid an earlier correction")).toBeInTheDocument();
     });
   });
 
@@ -501,11 +505,15 @@ describe("CorrectionHistoryPanel", () => {
           id: "00000000-0000-0000-0000-000000000001",
           corrected_text: "first correction",
           version_number: 2,
+          reverts_correction_id: null,
+          undone: false,
         }),
         createRecord({
           id: "00000000-0000-0000-0000-000000000002",
           corrected_text: "second correction",
           version_number: 1,
+          reverts_correction_id: null,
+          undone: false,
         }),
       ];
 
@@ -525,11 +533,15 @@ describe("CorrectionHistoryPanel", () => {
           id: "00000000-0000-0000-0000-000000000001",
           corrected_text: "newest correction",
           version_number: 2,
+          reverts_correction_id: null,
+          undone: false,
         }),
         createRecord({
           id: "00000000-0000-0000-0000-000000000002",
           corrected_text: "older correction",
           version_number: 1,
+          reverts_correction_id: null,
+          undone: false,
         }),
       ];
 
@@ -542,6 +554,93 @@ describe("CorrectionHistoryPanel", () => {
       const correctedTextEls = container.querySelectorAll("p.text-gray-900");
       expect(correctedTextEls[0]?.textContent).toBe("newest correction");
       expect(correctedTextEls[1]?.textContent).toBe("older correction");
+    });
+  });
+
+  // ---------------------------------------------------------------------------
+  // Feature 125: undo labels
+  // ---------------------------------------------------------------------------
+  describe("Feature 125 — undo labels", () => {
+    it('reads "Undid v{n}" when the undone record is on the page', () => {
+      const target = createRecord({ id: "id-alpha", version_number: 2, undone: true });
+      const revert = createRecord({
+        id: "id-beta",
+        version_number: 3,
+        correction_type: "revert",
+        reverts_correction_id: "id-alpha",
+        original_text: "gamma text",
+        corrected_text: "delta text",
+      });
+      render(
+        <CorrectionHistoryPanel
+          {...createDefaultProps({ records: [revert, target] })}
+        />
+      );
+
+      expect(screen.getByText("Undid v2")).toBeInTheDocument();
+      // Before/after texts still shown as before
+      expect(screen.getByText("gamma text")).toBeInTheDocument();
+      expect(screen.getByText("delta text")).toBeInTheDocument();
+    });
+
+    it('reads "Undid an earlier correction" when the undone record is not on the page', () => {
+      const revert = createRecord({
+        correction_type: "revert",
+        reverts_correction_id: "id-not-on-page",
+      });
+      render(
+        <CorrectionHistoryPanel {...createDefaultProps({ records: [revert] })} />
+      );
+
+      expect(screen.getByText("Undid an earlier correction")).toBeInTheDocument();
+      expect(screen.queryByText(/^Undid v/)).not.toBeInTheDocument();
+    });
+
+    it('reads "History repair" for an unlinked repair record', () => {
+      const repair = createRecord({
+        correction_type: "revert",
+        correction_note: "history-repair (#431)",
+      });
+      render(<CorrectionHistoryPanel {...createDefaultProps({ records: [repair] })} />);
+
+      expect(screen.getByText("History repair")).toBeInTheDocument();
+      expect(screen.queryByText("Undid an earlier correction")).not.toBeInTheDocument();
+    });
+
+    it('reads "History repair" for a linked repair record too', () => {
+      const target = createRecord({ id: "id-alpha", version_number: 1, undone: true });
+      const repair = createRecord({
+        id: "id-beta",
+        version_number: 2,
+        correction_type: "revert",
+        correction_note: "history-repair (#431)",
+        reverts_correction_id: "id-alpha",
+      });
+      render(
+        <CorrectionHistoryPanel {...createDefaultProps({ records: [repair, target] })} />
+      );
+
+      expect(screen.getByText("History repair")).toBeInTheDocument();
+      expect(screen.queryByText("Undid v1")).not.toBeInTheDocument();
+    });
+
+    it('shows visible "Undone" text on an undone correction only', () => {
+      const undone = createRecord({ id: "id-alpha", undone: true });
+      const live = createRecord({ id: "id-beta", version_number: 2, undone: false });
+      render(
+        <CorrectionHistoryPanel {...createDefaultProps({ records: [live, undone] })} />
+      );
+
+      // Text, not colour or strike-through only, so screen readers announce it
+      expect(screen.getAllByText("Undone")).toHaveLength(1);
+    });
+
+    it("keeps the existing correction-type label next to the Undone label", () => {
+      const undone = createRecord({ correction_type: "proper_noun", undone: true });
+      render(<CorrectionHistoryPanel {...createDefaultProps({ records: [undone] })} />);
+
+      expect(screen.getByText("Undone")).toBeInTheDocument();
+      expect(screen.getByText("Proper Noun")).toBeInTheDocument();
     });
   });
 });

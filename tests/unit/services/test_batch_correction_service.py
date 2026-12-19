@@ -14,6 +14,7 @@ Feature 038 — Entity Mention Detection (ASR alias hook)
 
 from __future__ import annotations
 
+import json
 import uuid
 from datetime import UTC
 from typing import Any
@@ -53,8 +54,21 @@ def _no_visible_names() -> Any:
 
 @pytest.fixture
 def mock_correction_service() -> AsyncMock:
-    """Provide a mock TranscriptCorrectionService."""
-    return AsyncMock()
+    """Provide a mock TranscriptCorrectionService.
+
+    ``revert_outcome`` defaults to "revert" (Feature 125) so batch_revert tests
+    that do not care about the outcome rule still reach ``revert_correction``.
+    """
+    from chronovista.models.enums import BatchRevertOutcome
+
+    service = AsyncMock()
+    service.revert_outcome = AsyncMock(
+        return_value=(BatchRevertOutcome.REVERT, "older text")
+    )
+    # Nothing on top unless a test says so: no cross-segment partner (Feature 125
+    # reads the partner marker from the correction on top).
+    service.top_correction = AsyncMock(return_value=None)
+    return service
 
 
 @pytest.fixture
@@ -1097,6 +1111,7 @@ def _make_correction_db(
     corrected_at: Any = None,
     version_number: int = 1,
     batch_id: Any = None,
+    reverts_correction_id: Any = None,
 ) -> MagicMock:
     """Create a mock TranscriptCorrectionDB for testing."""
     from datetime import datetime
@@ -1114,6 +1129,7 @@ def _make_correction_db(
     c.corrected_at = corrected_at or datetime(2025, 1, 15, 12, 0, 0, tzinfo=UTC)
     c.version_number = version_number
     c.batch_id = batch_id
+    c.reverts_correction_id = reverts_correction_id
     return c
 
 
@@ -1257,7 +1273,8 @@ class TestExportCorrections:
         mock_session: AsyncMock,
         mock_correction_repo: AsyncMock,
     ) -> None:
-        """CSV header contains all expected column names."""
+        """CSV header contains all expected column names: the existing ones unchanged
+        and in order, then Feature 125's two additive columns (FR-022)."""
         mock_correction_repo.get_all_filtered.return_value = []
 
         _, csv_str = await service.export_corrections(
@@ -1279,8 +1296,39 @@ class TestExportCorrections:
             "corrected_at",
             "version_number",
             "batch_id",
+            "reverts_correction_id",
+            "undone",
         ]
         assert header == ",".join(expected_cols)
+
+    async def test_export_marks_undone_corrections_and_revert_links(
+        self,
+        service: Any,
+        mock_session: AsyncMock,
+        mock_correction_repo: AsyncMock,
+    ) -> None:
+        """FR-022: a correction a revert undid is marked undone, judged by the
+        repository over each segment's whole history; a revert carries its link."""
+        undone_id = uuid.UUID(int=1)
+        mock_correction_repo.get_all_filtered.return_value = [
+            _make_correction_db(id=str(undone_id), version_number=1),
+            _make_correction_db(
+                id=str(uuid.UUID(int=2)),
+                correction_type="revert",
+                original_text="new",
+                corrected_text="old",
+                version_number=2,
+                reverts_correction_id=undone_id,
+            ),
+        ]
+        mock_correction_repo.undone_correction_ids.return_value = {str(undone_id)}
+
+        _, json_str = await service.export_corrections(mock_session, format="json")
+
+        rows = json.loads(json_str)
+        assert [r["undone"] for r in rows] == [True, False]
+        assert rows[1]["reverts_correction_id"] == str(undone_id)
+        mock_correction_repo.undone_correction_ids.assert_awaited_once()
 
     async def test_json_format_returns_json_string(
         self,
@@ -1802,14 +1850,26 @@ class TestGetPatterns:
 class TestBatchRevert:
     """Tests for BatchCorrectionService.batch_revert()."""
 
-    async def test_dry_run_returns_preview_tuples(
+    async def test_dry_run_returns_plan_with_item_per_segment(
         self,
         service: Any,
         mock_session: AsyncMock,
         mock_segment_repo: AsyncMock,
         mock_correction_repo: AsyncMock,
+        mock_correction_service: AsyncMock,
     ) -> None:
-        """Dry-run returns list of (video_id, segment_id, start_time, corrected_text, is_partner)."""
+        """Feature 125: a dry run returns a BatchRevertPlan, not preview tuples.
+
+        Replaces test_dry_run_returns_preview_tuples. Each item carries the outcome
+        and target text ``revert_outcome`` decided, so the preview is the real run's
+        decision, not a second opinion.
+        """
+        from chronovista.models.batch_correction_models import (
+            BatchRevertPlan,
+            BatchRevertPlanItem,
+        )
+        from chronovista.models.enums import BatchRevertOutcome
+
         seg = _make_segment(
             video_id="v1",
             segment_id=10,
@@ -1818,65 +1878,176 @@ class TestBatchRevert:
             has_correction=True,
             start_time=5.5,
         )
-
         mock_segment_repo.count_filtered.return_value = 100
         mock_segment_repo.find_by_text_pattern.return_value = [seg]
-        # No cross-segment partner for this segment
         mock_correction_repo.get_by_segment.return_value = []
-
-        result = await service.batch_revert(
-            mock_session,
-            pattern="fixed",
-            dry_run=True,
+        mock_correction_service.revert_outcome.return_value = (
+            BatchRevertOutcome.REVERT,
+            "older text",
         )
 
-        assert isinstance(result, list)
-        assert len(result) == 1
-        video_id, segment_id, start_time, corrected_text, is_partner = result[0]
-        assert video_id == "v1"
-        assert segment_id == 10
-        assert start_time == 5.5
-        assert corrected_text == "fixed text"
-        assert is_partner is False
+        plan = await service.batch_revert(mock_session, pattern="fixed", dry_run=True)
 
-    async def test_dry_run_filters_has_correction(
+        assert isinstance(plan, BatchRevertPlan)
+        assert plan.items == [
+            BatchRevertPlanItem(
+                video_id="v1",
+                segment_id=10,
+                start_time=5.5,
+                current_text="fixed text",
+                target_text="older text",
+                is_partner=False,
+                outcome=BatchRevertOutcome.REVERT,
+            )
+        ]
+        assert plan.result.total_scanned == 100
+        assert plan.result.total_matched == 1
+        assert plan.result.total_applied == 1
+        assert plan.result.total_failed == 0
+
+    async def test_dry_run_counts_every_outcome_like_the_live_run(
         self,
         service: Any,
         mock_session: AsyncMock,
         mock_segment_repo: AsyncMock,
         mock_correction_repo: AsyncMock,
+        mock_correction_service: AsyncMock,
     ) -> None:
-        """Dry-run only includes segments with has_correction=True."""
-        seg_corrected = _make_segment(
-            video_id="v1",
-            segment_id=1,
-            text="a",
-            corrected_text="fixed",
-            has_correction=True,
+        """Feature 125 (D2, SC-004): the plan's result counts equal the live run's.
+
+        Both modes decide through ``revert_outcome``; this runs the same four
+        segments through each and compares the results field by field.
+        """
+        from chronovista.models.enums import BatchRevertOutcome
+
+        segs = [
+            _make_segment(
+                segment_id=i, corrected_text="c", text="o", has_correction=True
+            )
+            for i in (1, 2, 3, 4)
+        ]
+        outcomes = {
+            1: BatchRevertOutcome.REVERT,
+            2: BatchRevertOutcome.SKIPPED,
+            3: BatchRevertOutcome.CORRECTED_AGAIN,
+            4: BatchRevertOutcome.NEEDS_REPAIR,
+        }
+
+        async def _decide(
+            session: Any, segment: Any, *, batch_correction_ids: Any
+        ) -> tuple[BatchRevertOutcome, str | None]:
+            outcome = outcomes[segment.id]
+            return outcome, ("t" if outcome is BatchRevertOutcome.REVERT else None)
+
+        mock_correction_service.revert_outcome.side_effect = _decide
+        mock_segment_repo.count_filtered.return_value = 9
+        mock_segment_repo.find_by_text_pattern.return_value = segs
+        mock_correction_repo.get_by_segment.return_value = []
+
+        plan = await service.batch_revert(mock_session, pattern="c", dry_run=True)
+        live = await service.batch_revert(mock_session, pattern="c")
+
+        assert plan.result == live
+        assert live.total_applied == 1
+        assert live.total_skipped == 1
+        assert live.skipped_corrected_again_count == 1
+        assert live.skipped_needs_repair_count == 1
+
+    async def test_dry_run_marks_cross_segment_partner(
+        self,
+        service: Any,
+        mock_session: AsyncMock,
+        mock_segment_repo: AsyncMock,
+        mock_correction_repo: AsyncMock,
+        mock_correction_service: AsyncMock,
+    ) -> None:
+        """Feature 125: a cross-segment partner steps back with its pair and the plan
+        item says so (is_partner=True), even though the pattern does not match it."""
+        from chronovista.models.enums import BatchRevertOutcome
+
+        seg = _make_segment(
+            segment_id=10, text="a", corrected_text="fixed", has_correction=True
         )
-        seg_uncorrected = _make_segment(
-            video_id="v1",
-            segment_id=2,
-            text="fixed",
-            has_correction=False,
+        partner = _make_segment(
+            segment_id=11, text="b", corrected_text="fixed b", has_correction=True
+        )
+        marker = _make_correction_db(
+            segment_id=10, correction_note="[cross-segment:partner=11]"
+        )
+        partner_half = _make_correction_db(
+            id="00000000-0000-0000-0000-0000000000b1",
+            segment_id=11,
+            correction_note="[cross-segment:partner=10]",
         )
 
+        # The marker is read from the correction on top of the matched segment, and
+        # the partner's half of the pair from the partner's own records.
+        async def _top(session: Any, segment: Any) -> Any:
+            return marker if segment.id == 10 else None
+
+        async def _records(
+            session: Any, video_id: str, lang: str, segment_id: int, **kw: Any
+        ) -> list[Any]:
+            return [partner_half] if segment_id == 11 else []
+
+        mock_correction_service.top_correction.side_effect = _top
+        mock_correction_repo.get_by_segment.side_effect = _records
+        mock_session.get.return_value = partner
+        mock_segment_repo.count_filtered.return_value = 5
+        mock_segment_repo.find_by_text_pattern.return_value = [seg]
+        mock_correction_service.revert_outcome.return_value = (
+            BatchRevertOutcome.REVERT,
+            "x",
+        )
+
+        plan = await service.batch_revert(mock_session, pattern="fixed", dry_run=True)
+
+        assert [(i.segment_id, i.is_partner) for i in plan.items] == [
+            (10, False),
+            (11, True),
+        ]
+        assert plan.result.total_matched == 2
+        decided = {
+            c.args[1].id: c.kwargs["batch_correction_ids"]
+            for c in mock_correction_service.revert_outcome.call_args_list
+        }
+        # The partner is decided against its own half of the pair; the match by
+        # pattern, against nothing (Phase 5 review #1).
+        assert decided == {10: None, 11: frozenset({partner_half.id})}
+
+    async def test_dry_run_selects_only_corrected_pattern_matches(
+        self,
+        service: Any,
+        mock_session: AsyncMock,
+        mock_segment_repo: AsyncMock,
+        mock_correction_repo: AsyncMock,
+        mock_correction_service: AsyncMock,
+    ) -> None:
+        """Pattern mode still selects only has_correction segments (Feature 125 kept
+        this filter for pattern mode; only batch-ID mode dropped it).
+
+        Replaces test_dry_run_filters_has_correction, which read preview tuples.
+        """
+        seg_corrected = _make_segment(
+            segment_id=1, text="a", corrected_text="fixed", has_correction=True
+        )
+        seg_uncorrected = _make_segment(
+            segment_id=2, text="fixed", has_correction=False
+        )
         mock_segment_repo.count_filtered.return_value = 50
         mock_segment_repo.find_by_text_pattern.return_value = [
             seg_corrected,
             seg_uncorrected,
         ]
-        # No cross-segment partner
         mock_correction_repo.get_by_segment.return_value = []
 
-        result = await service.batch_revert(
-            mock_session,
-            pattern="fixed",
-            dry_run=True,
-        )
+        plan = await service.batch_revert(mock_session, pattern="fixed", dry_run=True)
 
-        assert len(result) == 1
-        assert result[0][1] == 1  # segment_id of the corrected one
+        assert [i.segment_id for i in plan.items] == [1]
+        decided = [
+            c.args[1].id for c in mock_correction_service.revert_outcome.call_args_list
+        ]
+        assert decided == [1]
 
     async def test_live_mode_returns_batch_result(
         self,
@@ -1886,7 +2057,8 @@ class TestBatchRevert:
         mock_correction_service: AsyncMock,
         mock_correction_repo: AsyncMock,
     ) -> None:
-        """Live mode returns BatchCorrectionResult."""
+        """Live mode returns BatchCorrectionResult (Feature 125: the stale
+        correction-id query mock is gone, the cascade it served was removed)."""
         from chronovista.models.batch_correction_models import BatchCorrectionResult
 
         seg = _make_segment(
@@ -1896,23 +2068,19 @@ class TestBatchRevert:
             corrected_text="fixed",
             has_correction=True,
         )
-
         mock_segment_repo.count_filtered.return_value = 100
         mock_segment_repo.find_by_text_pattern.return_value = [seg]
         mock_correction_service.revert_correction.return_value = MagicMock()
         mock_correction_repo.get_by_segment.return_value = []
-        # T033: session.execute() is called for correction ID query
-        mock_session.execute.return_value = _make_empty_execute_result()
 
-        result = await service.batch_revert(
-            mock_session,
-            pattern="fixed",
-        )
+        result = await service.batch_revert(mock_session, pattern="fixed")
 
         assert isinstance(result, BatchCorrectionResult)
         assert result.total_scanned == 100
         assert result.total_matched == 1
         assert result.total_applied == 1
+        assert result.skipped_corrected_again_count == 0
+        assert result.skipped_needs_repair_count == 0
 
     async def test_live_mode_calls_revert_correction(
         self,
@@ -1922,7 +2090,8 @@ class TestBatchRevert:
         mock_correction_service: AsyncMock,
         mock_correction_repo: AsyncMock,
     ) -> None:
-        """Live mode calls revert_correction for each matched segment."""
+        """Live pattern mode reverts with finalize=False, after deciding the
+        segment with no batch (Feature 125)."""
         seg = _make_segment(
             video_id="v1",
             segment_id=42,
@@ -1930,13 +2099,9 @@ class TestBatchRevert:
             corrected_text="fixed",
             has_correction=True,
         )
-
         mock_segment_repo.count_filtered.return_value = 10
         mock_segment_repo.find_by_text_pattern.return_value = [seg]
-        mock_correction_service.revert_correction.return_value = MagicMock()
         mock_correction_repo.get_by_segment.return_value = []
-        # T033: session.execute() is called for correction ID query
-        mock_session.execute.return_value = _make_empty_execute_result()
 
         await service.batch_revert(mock_session, pattern="fixed")
 
@@ -1946,8 +2111,10 @@ class TestBatchRevert:
             segment_id=42,
             finalize=False,
         )
+        outcome_call = mock_correction_service.revert_outcome.call_args
+        assert outcome_call.kwargs == {"batch_correction_ids": None}
 
-    async def test_live_mode_skips_on_value_error(
+    async def test_live_mode_locks_the_chunks_segments_first(
         self,
         service: Any,
         mock_session: AsyncMock,
@@ -1955,36 +2122,162 @@ class TestBatchRevert:
         mock_correction_service: AsyncMock,
         mock_correction_repo: AsyncMock,
     ) -> None:
-        """ValueError from revert_correction is handled as skip."""
-        seg1 = _make_segment(
-            video_id="v1",
-            segment_id=1,
-            text="a",
-            corrected_text="fixed a",
-            has_correction=True,
-        )
-        seg2 = _make_segment(
-            video_id="v1",
-            segment_id=2,
-            text="b",
-            corrected_text="fixed b",
-            has_correction=True,
+        """Feature 125 (FR-007): the live run locks each chunk's segments before it
+        decides any of them, so the outcome is read under the lock."""
+        segs = [
+            _make_segment(
+                segment_id=i, text="o", corrected_text="c", has_correction=True
+            )
+            for i in (7, 3)
+        ]
+        mock_segment_repo.count_filtered.return_value = 2
+        mock_segment_repo.find_by_text_pattern.return_value = segs
+        mock_correction_repo.get_by_segment.return_value = []
+        order: list[str] = []
+        mock_segment_repo.lock_for_history.side_effect = lambda *a, **k: order.append(
+            "lock"
         )
 
+        async def _outcome(*a: Any, **k: Any) -> tuple[Any, str]:
+            order.append("outcome")
+            from chronovista.models.enums import BatchRevertOutcome
+
+            return BatchRevertOutcome.REVERT, "t"
+
+        mock_correction_service.revert_outcome.side_effect = _outcome
+
+        await service.batch_revert(mock_session, pattern="c")
+
+        mock_segment_repo.lock_for_history.assert_called_once_with(mock_session, [7, 3])
+        assert order[0] == "lock"
+
+    @pytest.mark.parametrize(
+        ("outcome", "applied", "skipped", "again", "repair"),
+        [
+            ("revert", 1, 0, 0, 0),
+            ("skipped", 0, 1, 0, 0),
+            ("corrected_again", 0, 0, 1, 0),
+            ("needs_repair", 0, 0, 0, 1),
+        ],
+    )
+    async def test_each_outcome_routes_to_its_own_count(
+        self,
+        service: Any,
+        mock_session: AsyncMock,
+        mock_segment_repo: AsyncMock,
+        mock_correction_service: AsyncMock,
+        mock_correction_repo: AsyncMock,
+        outcome: str,
+        applied: int,
+        skipped: int,
+        again: int,
+        repair: int,
+    ) -> None:
+        """Feature 125: each revert_outcome lands in exactly one count, and only
+        REVERT calls revert_correction. The two new counts are not in
+        total_skipped."""
+        from chronovista.models.enums import BatchRevertOutcome
+
+        seg = _make_segment(
+            segment_id=1, text="o", corrected_text="c", has_correction=True
+        )
+        mock_segment_repo.count_filtered.return_value = 1
+        mock_segment_repo.find_by_text_pattern.return_value = [seg]
+        mock_correction_repo.get_by_segment.return_value = []
+        mock_correction_service.revert_outcome.return_value = (
+            BatchRevertOutcome(outcome),
+            None,
+        )
+
+        result = await service.batch_revert(mock_session, pattern="c")
+
+        assert (
+            result.total_applied,
+            result.total_skipped,
+            result.skipped_corrected_again_count,
+            result.skipped_needs_repair_count,
+        ) == (applied, skipped, again, repair)
+        assert result.total_matched == 1
+        assert mock_correction_service.revert_correction.await_count == applied
+
+    async def test_exception_from_revert_correction_fails_the_chunk(
+        self,
+        service: Any,
+        mock_session: AsyncMock,
+        mock_segment_repo: AsyncMock,
+        mock_correction_service: AsyncMock,
+        mock_correction_repo: AsyncMock,
+    ) -> None:
+        """Feature 125: replaces test_live_mode_skips_on_value_error.
+
+        The outcome is decided before the revert, so an error from
+        ``revert_correction`` is not "nothing to revert": it rolls its chunk back
+        and counts as failed. Counting it as skipped would hide a real failure.
+        """
+        segs = [
+            _make_segment(
+                segment_id=i, text="a", corrected_text="f", has_correction=True
+            )
+            for i in (1, 2)
+        ]
         mock_segment_repo.count_filtered.return_value = 10
-        mock_segment_repo.find_by_text_pattern.return_value = [seg1, seg2]
+        mock_segment_repo.find_by_text_pattern.return_value = segs
         mock_correction_service.revert_correction.side_effect = [
             MagicMock(),
             ValueError("no active correction"),
         ]
         mock_correction_repo.get_by_segment.return_value = []
-        # T033: session.execute() is called for correction ID query
-        mock_session.execute.return_value = _make_empty_execute_result()
 
-        result = await service.batch_revert(mock_session, pattern="fixed")
+        result = await service.batch_revert(mock_session, pattern="f", batch_size=1)
 
         assert result.total_applied == 1
-        assert result.total_skipped == 1
+        assert result.total_failed == 1
+        assert result.failed_batches == 1
+        assert result.total_skipped == 0
+
+    async def test_rolled_back_chunk_does_not_count_its_other_outcomes(
+        self,
+        service: Any,
+        mock_session: AsyncMock,
+        mock_segment_repo: AsyncMock,
+        mock_correction_service: AsyncMock,
+        mock_correction_repo: AsyncMock,
+    ) -> None:
+        """Feature 125: corrected_again / needs_repair are tallied only for chunks
+        that commit. A chunk that fails is rolled back, so what it decided about
+        its segments was never final and must not reach the result."""
+        from chronovista.models.enums import BatchRevertOutcome
+
+        segs = [
+            _make_segment(
+                segment_id=i, text="o", corrected_text="c", has_correction=True
+            )
+            for i in (1, 2, 3)
+        ]
+        by_id = {
+            1: BatchRevertOutcome.CORRECTED_AGAIN,  # chunk 1 (fails below)
+            2: BatchRevertOutcome.REVERT,  # chunk 1: revert raises
+            3: BatchRevertOutcome.NEEDS_REPAIR,  # chunk 2 (commits)
+        }
+
+        async def _decide(
+            session: Any, segment: Any, *, batch_correction_ids: Any
+        ) -> tuple[BatchRevertOutcome, None]:
+            return by_id[segment.id], None
+
+        mock_correction_service.revert_outcome.side_effect = _decide
+        mock_correction_service.revert_correction.side_effect = RuntimeError("boom")
+        mock_segment_repo.count_filtered.return_value = 3
+        mock_segment_repo.find_by_text_pattern.return_value = segs
+        mock_correction_repo.get_by_segment.return_value = []
+
+        result = await service.batch_revert(mock_session, pattern="c", batch_size=2)
+
+        assert result.failed_batches == 1
+        assert result.total_failed == 2
+        assert result.skipped_corrected_again_count == 0
+        assert result.skipped_needs_repair_count == 1
+        mock_session.rollback.assert_awaited_once()
 
     async def test_zero_corrected_matches_returns_zero_result(
         self,
@@ -2133,7 +2426,8 @@ class TestBatchRevert:
         mock_correction_service: AsyncMock,
         mock_correction_repo: AsyncMock,
     ) -> None:
-        """Dry-run mode does not call revert_correction."""
+        """Dry-run never calls revert_correction, takes no segment lock (a preview
+        must never block a writer, Feature 125 T019), and never commits."""
         seg = _make_segment(
             video_id="v1",
             segment_id=1,
@@ -2141,7 +2435,6 @@ class TestBatchRevert:
             corrected_text="fix",
             has_correction=True,
         )
-
         mock_segment_repo.count_filtered.return_value = 10
         mock_segment_repo.find_by_text_pattern.return_value = [seg]
         mock_correction_repo.get_by_segment.return_value = []
@@ -2149,248 +2442,51 @@ class TestBatchRevert:
         await service.batch_revert(mock_session, pattern="fix", dry_run=True)
 
         mock_correction_service.revert_correction.assert_not_called()
+        mock_segment_repo.lock_for_history.assert_not_called()
+        mock_segment_repo.finalize_transcripts.assert_not_called()
+        mock_session.commit.assert_not_called()
 
     # -----------------------------------------------------------------------
-    # T033/T034: Entity mention cascade on revert
+    # Feature 125 (FR-023): the mention cascade moved into the revert itself.
+    # The T033/T034 tests that drove the pre-revert cascade are replaced here.
     # -----------------------------------------------------------------------
 
-    async def test_revert_deletes_correction_linked_mentions(
+    @pytest.mark.parametrize("dry_run", [False, True])
+    async def test_batch_revert_makes_no_mention_repository_call(
         self,
         service: Any,
         mock_session: AsyncMock,
         mock_segment_repo: AsyncMock,
         mock_correction_service: AsyncMock,
         mock_correction_repo: AsyncMock,
+        dry_run: bool,
     ) -> None:
-        """Revert cascade deletes entity mentions linked to reverted corrections."""
-        import uuid as _uuid
+        """Feature 125 (FR-023): batch_revert never touches the mention repository.
 
+        Replaces test_revert_deletes_correction_linked_mentions,
+        test_revert_skips_cascade_when_no_correction_ids,
+        test_partial_revert_only_deletes_reverted_correction_mentions,
+        test_revert_cascade_happens_before_text_revert and
+        test_dry_run_does_not_cascade_mentions. Their subject, a pre-revert
+        cascade over every selected segment, no longer exists: the revert removes
+        the undone correction's mentions itself, so a segment left unchanged keeps
+        its mentions. If batch_revert regrew a cascade, it would delete mentions
+        of segments it then declines to revert.
+        """
         seg = _make_segment(
-            video_id="v1",
-            segment_id=1,
-            text="orig",
-            corrected_text="fixed",
-            has_correction=True,
+            segment_id=1, text="o", corrected_text="c", has_correction=True
         )
-
-        mock_segment_repo.count_filtered.return_value = 10
-        mock_segment_repo.find_by_text_pattern.return_value = [seg]
-        mock_correction_service.revert_correction.return_value = MagicMock()
-        mock_correction_repo.get_by_segment.return_value = []
-
-        # Simulate correction ID query returning a correction UUID
-        corr_id = _uuid.uuid4()
-        entity_id = _uuid.uuid4()
-        correction_result = MagicMock()
-        correction_result.scalars.return_value.all.return_value = [corr_id]
-        mock_session.execute.return_value = correction_result
-
-        with patch(
-            "chronovista.services.batch_correction_service.EntityMentionRepository"
-        ) as MockRepo:
-            mock_mention_repo = AsyncMock()
-            MockRepo.return_value = mock_mention_repo
-            mock_mention_repo.get_entity_ids_by_correction_ids.return_value = [
-                entity_id
-            ]
-            mock_mention_repo.delete_by_correction_ids.return_value = 3
-
-            result = await service.batch_revert(mock_session, pattern="fixed")
-
-            # Verify mentions were deleted with the correct correction IDs
-            mock_mention_repo.delete_by_correction_ids.assert_called_once_with(
-                mock_session, [corr_id]
-            )
-            # Verify entity and alias counters were recalculated
-            mock_mention_repo.update_entity_counters.assert_called_once_with(
-                mock_session, [entity_id]
-            )
-            mock_mention_repo.update_alias_counters.assert_called_once_with(
-                mock_session, [entity_id]
-            )
-
-        assert result.total_applied == 1
-
-    async def test_revert_skips_cascade_when_no_correction_ids(
-        self,
-        service: Any,
-        mock_session: AsyncMock,
-        mock_segment_repo: AsyncMock,
-        mock_correction_service: AsyncMock,
-        mock_correction_repo: AsyncMock,
-    ) -> None:
-        """No cascade when no correction IDs are found for segments."""
-        seg = _make_segment(
-            video_id="v1",
-            segment_id=1,
-            text="orig",
-            corrected_text="fixed",
-            has_correction=True,
-        )
-
-        mock_segment_repo.count_filtered.return_value = 10
-        mock_segment_repo.find_by_text_pattern.return_value = [seg]
-        mock_correction_service.revert_correction.return_value = MagicMock()
-        mock_correction_repo.get_by_segment.return_value = []
-        # No correction IDs found
-        mock_session.execute.return_value = _make_empty_execute_result()
-
-        with patch(
-            "chronovista.services.batch_correction_service.EntityMentionRepository"
-        ) as MockRepo:
-            mock_mention_repo = AsyncMock()
-            MockRepo.return_value = mock_mention_repo
-
-            result = await service.batch_revert(mock_session, pattern="fixed")
-
-            # No cascade operations should be called
-            mock_mention_repo.delete_by_correction_ids.assert_not_called()
-            mock_mention_repo.update_entity_counters.assert_not_called()
-            mock_mention_repo.update_alias_counters.assert_not_called()
-
-        assert result.total_applied == 1
-
-    async def test_partial_revert_only_deletes_reverted_correction_mentions(
-        self,
-        service: Any,
-        mock_session: AsyncMock,
-        mock_segment_repo: AsyncMock,
-        mock_correction_service: AsyncMock,
-        mock_correction_repo: AsyncMock,
-    ) -> None:
-        """T034: Partial revert only deletes mentions for the specific corrections being reverted."""
-        import uuid as _uuid
-
-        # Only seg1 matches the revert pattern; seg2 does not
-        seg1 = _make_segment(
-            video_id="v1",
-            segment_id=1,
-            text="a",
-            corrected_text="fix",
-            has_correction=True,
-        )
-
-        mock_segment_repo.count_filtered.return_value = 50
-        mock_segment_repo.find_by_text_pattern.return_value = [seg1]
-        mock_correction_service.revert_correction.return_value = MagicMock()
-        mock_correction_repo.get_by_segment.return_value = []
-
-        # Only one correction ID returned (for seg1's correction)
-        corr_id_seg1 = _uuid.uuid4()
-        entity_id = _uuid.uuid4()
-        correction_result = MagicMock()
-        correction_result.scalars.return_value.all.return_value = [corr_id_seg1]
-        mock_session.execute.return_value = correction_result
-
-        with patch(
-            "chronovista.services.batch_correction_service.EntityMentionRepository"
-        ) as MockRepo:
-            mock_mention_repo = AsyncMock()
-            MockRepo.return_value = mock_mention_repo
-            mock_mention_repo.get_entity_ids_by_correction_ids.return_value = [
-                entity_id
-            ]
-            mock_mention_repo.delete_by_correction_ids.return_value = 2
-
-            result = await service.batch_revert(mock_session, pattern="fix")
-
-            # Should only pass seg1's correction ID — not seg2's
-            mock_mention_repo.delete_by_correction_ids.assert_called_once_with(
-                mock_session, [corr_id_seg1]
-            )
-
-        assert result.total_applied == 1
-
-    async def test_revert_cascade_happens_before_text_revert(
-        self,
-        service: Any,
-        mock_session: AsyncMock,
-        mock_segment_repo: AsyncMock,
-        mock_correction_service: AsyncMock,
-        mock_correction_repo: AsyncMock,
-    ) -> None:
-        """FR-016: Mention deletion must happen BEFORE the text revert."""
-        import uuid as _uuid
-
-        seg = _make_segment(
-            video_id="v1",
-            segment_id=1,
-            text="orig",
-            corrected_text="fixed",
-            has_correction=True,
-        )
-
-        mock_segment_repo.count_filtered.return_value = 10
-        mock_segment_repo.find_by_text_pattern.return_value = [seg]
-        mock_correction_service.revert_correction.return_value = MagicMock()
-        mock_correction_repo.get_by_segment.return_value = []
-
-        corr_id = _uuid.uuid4()
-        correction_result = MagicMock()
-        correction_result.scalars.return_value.all.return_value = [corr_id]
-        mock_session.execute.return_value = correction_result
-
-        # Track call order
-        call_order: list[str] = []
-
-        with patch(
-            "chronovista.services.batch_correction_service.EntityMentionRepository"
-        ) as MockRepo:
-            mock_mention_repo = AsyncMock()
-            MockRepo.return_value = mock_mention_repo
-            mock_mention_repo.get_entity_ids_by_correction_ids.return_value = [
-                _uuid.uuid4()
-            ]
-
-            async def _track_delete(*a: object, **kw: object) -> int:
-                call_order.append("delete_mentions")
-                return 1
-
-            async def _track_revert(*a: object, **kw: object) -> MagicMock:
-                call_order.append("revert_correction")
-                return MagicMock()
-
-            mock_mention_repo.delete_by_correction_ids.side_effect = _track_delete
-            mock_correction_service.revert_correction.side_effect = _track_revert
-
-            await service.batch_revert(mock_session, pattern="fixed")
-
-        assert call_order.index("delete_mentions") < call_order.index(
-            "revert_correction"
-        ), "Mention deletion must happen before text revert (FR-016)"
-
-    async def test_dry_run_does_not_cascade_mentions(
-        self,
-        service: Any,
-        mock_session: AsyncMock,
-        mock_segment_repo: AsyncMock,
-        mock_correction_repo: AsyncMock,
-    ) -> None:
-        """Dry-run mode should not delete entity mentions."""
-        seg = _make_segment(
-            video_id="v1",
-            segment_id=1,
-            text="a",
-            corrected_text="fix",
-            has_correction=True,
-        )
-
-        mock_segment_repo.count_filtered.return_value = 10
+        mock_segment_repo.count_filtered.return_value = 1
         mock_segment_repo.find_by_text_pattern.return_value = [seg]
         mock_correction_repo.get_by_segment.return_value = []
 
         with patch(
             "chronovista.services.batch_correction_service.EntityMentionRepository"
         ) as MockRepo:
-            result = await service.batch_revert(
-                mock_session,
-                pattern="fix",
-                dry_run=True,
-            )
-            # Repository should never be instantiated in dry-run mode
-            MockRepo.assert_not_called()
+            await service.batch_revert(mock_session, pattern="c", dry_run=dry_run)
 
-        assert isinstance(result, list)
+        MockRepo.assert_not_called()
+        assert MockRepo.mock_calls == []
 
 
 # ---------------------------------------------------------------------------
@@ -4214,51 +4310,41 @@ class TestBatchRevertByBatchId:
         mock_correction_repo: AsyncMock,
         mock_correction_service: AsyncMock,
     ) -> None:
-        """batch_revert() reverts every active correction in the batch.
+        """Every segment of the batch is decided with the batch's correction ids
+        (batch_correction_ids) and reverted. Feature 125."""
+        from chronovista.models.enums import BatchRevertOutcome
 
-        All segments from the batch that still have has_correction=True must
-        be reverted. Segments without active corrections are skipped.
-        """
         batch_id = uuid.UUID(bytes=__import__("uuid_utils").uuid7().bytes)
-
-        correction_a = _make_correction_db(segment_id=1, batch_id=batch_id)
-        correction_b = _make_correction_db(segment_id=2, batch_id=batch_id)
-        mock_correction_repo.get_by_batch_id.return_value = [correction_a, correction_b]
-
+        id_a = "00000000-0000-0000-0000-00000000000a"
+        id_b = "00000000-0000-0000-0000-00000000000b"
+        mock_correction_repo.get_by_batch_id.return_value = [
+            _make_correction_db(id=id_a, segment_id=1, batch_id=batch_id),
+            _make_correction_db(id=id_b, segment_id=2, batch_id=batch_id),
+        ]
         seg1 = _make_segment(
-            video_id="v1",
-            segment_id=1,
-            corrected_text="the cat",
-            has_correction=True,
+            segment_id=1, corrected_text="the cat", has_correction=True
         )
         seg2 = _make_segment(
-            video_id="v1",
-            segment_id=2,
-            corrected_text="the dog",
-            has_correction=True,
+            segment_id=2, corrected_text="the dog", has_correction=True
         )
         segment_result = MagicMock()
         segment_result.scalars.return_value.all.return_value = [seg1, seg2]
         mock_session.execute.return_value = segment_result
+        mock_correction_service.revert_outcome.return_value = (
+            BatchRevertOutcome.REVERT,
+            "x",
+        )
 
-        mock_correction_service.revert_correction.return_value = MagicMock()
-
-        with patch(
-            "chronovista.services.batch_correction_service.EntityMentionRepository"
-        ) as MockMentionRepo:
-            mock_repo_instance = AsyncMock()
-            mock_repo_instance.get_entity_ids_by_correction_ids.return_value = []
-            mock_repo_instance.delete_by_correction_ids.return_value = 0
-            MockMentionRepo.return_value = mock_repo_instance
-
-            result = await service.batch_revert(
-                mock_session,
-                batch_id=batch_id,
-            )
+        result = await service.batch_revert(mock_session, batch_id=batch_id)
 
         assert mock_correction_service.revert_correction.call_count == 2
         assert result.total_applied == 2
         assert result.total_skipped == 0
+        expected = frozenset({id_a, id_b})
+        for c in mock_correction_service.revert_outcome.call_args_list:
+            assert c.kwargs["batch_correction_ids"] == expected
+        for c in mock_correction_service.revert_correction.call_args_list:
+            assert c.kwargs["finalize"] is False
 
     async def test_batch_id_mode_returns_empty_result_for_nonexistent_batch(
         self,
@@ -4267,99 +4353,118 @@ class TestBatchRevertByBatchId:
         mock_correction_repo: AsyncMock,
         mock_correction_service: AsyncMock,
     ) -> None:
-        """batch_revert(batch_id=...) returns empty BatchCorrectionResult for unknown batch.
-
-        When no corrections exist for the given batch_id, the service must
-        return a zero-count result rather than raising an error.
-        """
+        """An unknown batch returns a zero-count result and decides nothing."""
         batch_id = uuid.UUID(bytes=__import__("uuid_utils").uuid7().bytes)
         mock_correction_repo.get_by_batch_id.return_value = []
+        mock_session.execute.return_value = _make_empty_execute_result()
 
         from chronovista.models.batch_correction_models import BatchCorrectionResult
 
-        result = await service.batch_revert(
-            mock_session,
-            batch_id=batch_id,
-        )
+        result = await service.batch_revert(mock_session, batch_id=batch_id)
 
         assert isinstance(result, BatchCorrectionResult)
         assert result.total_applied == 0
         assert result.total_matched == 0
         assert result.total_scanned == 0
-        # revert_correction must never be called when there are no corrections
         mock_correction_service.revert_correction.assert_not_called()
+        mock_correction_service.revert_outcome.assert_not_called()
 
-    async def test_batch_id_mode_skips_segments_without_active_corrections(
+    async def test_batch_id_mode_hands_every_existing_segment_to_the_outcome_rule(
         self,
         service: Any,
         mock_session: AsyncMock,
         mock_correction_repo: AsyncMock,
         mock_correction_service: AsyncMock,
     ) -> None:
-        """batch_revert() skips segments that have already been reverted.
+        """Feature 125: batch-ID mode no longer pre-filters by has_correction.
 
-        If a segment's has_correction flag is False at revert time (e.g. it was
-        already reverted by a previous call), it must be counted as skipped
-        rather than causing an error.
+        Replaces test_batch_id_mode_skips_segments_without_active_corrections,
+        which asserted the pre-filter. Now a segment already reverted is still
+        selected and ``revert_outcome`` returns SKIPPED for it, so it is counted
+        once, as skipped, by the one rule both modes share.
         """
+        from chronovista.models.enums import BatchRevertOutcome
+
         batch_id = uuid.UUID(bytes=__import__("uuid_utils").uuid7().bytes)
-
-        correction_a = _make_correction_db(segment_id=1, batch_id=batch_id)
-        correction_b = _make_correction_db(segment_id=2, batch_id=batch_id)
-        mock_correction_repo.get_by_batch_id.return_value = [correction_a, correction_b]
-
-        # seg1 still has an active correction; seg2 was already reverted
+        mock_correction_repo.get_by_batch_id.return_value = [
+            _make_correction_db(segment_id=1, batch_id=batch_id),
+            _make_correction_db(segment_id=2, batch_id=batch_id),
+        ]
         seg1 = _make_segment(
-            video_id="v1",
-            segment_id=1,
-            corrected_text="the cat",
-            has_correction=True,
+            segment_id=1, corrected_text="the cat", has_correction=True
         )
-        seg2 = _make_segment(
-            video_id="v1",
-            segment_id=2,
-            corrected_text=None,
-            has_correction=False,
-        )
+        seg2 = _make_segment(segment_id=2, corrected_text=None, has_correction=False)
         segment_result = MagicMock()
         segment_result.scalars.return_value.all.return_value = [seg1, seg2]
         mock_session.execute.return_value = segment_result
 
-        mock_correction_service.revert_correction.return_value = MagicMock()
+        async def _decide(
+            session: Any, segment: Any, *, batch_correction_ids: Any
+        ) -> tuple[BatchRevertOutcome, str | None]:
+            if segment.has_correction:
+                return BatchRevertOutcome.REVERT, "x"
+            return BatchRevertOutcome.SKIPPED, None
 
-        with patch(
-            "chronovista.services.batch_correction_service.EntityMentionRepository"
-        ) as MockMentionRepo:
-            mock_repo_instance = AsyncMock()
-            mock_repo_instance.get_entity_ids_by_correction_ids.return_value = []
-            mock_repo_instance.delete_by_correction_ids.return_value = 0
-            MockMentionRepo.return_value = mock_repo_instance
+        mock_correction_service.revert_outcome.side_effect = _decide
 
-            result = await service.batch_revert(
-                mock_session,
-                batch_id=batch_id,
-            )
+        result = await service.batch_revert(mock_session, batch_id=batch_id)
 
-        # Only seg1 (has_correction=True) should be reverted
+        assert mock_correction_service.revert_outcome.await_count == 2
         assert mock_correction_service.revert_correction.call_count == 1
+        assert result.total_matched == 2
         assert result.total_applied == 1
+        assert result.total_skipped == 1
 
-    async def test_batch_id_mode_dry_run_returns_preview_tuples(
+    async def test_batch_id_mode_counts_missing_segments_as_skipped(
         self,
         service: Any,
         mock_session: AsyncMock,
         mock_correction_repo: AsyncMock,
         mock_correction_service: AsyncMock,
     ) -> None:
-        """batch_revert(batch_id=..., dry_run=True) returns preview tuples.
-
-        Dry-run mode must return a list of preview tuples describing what
-        would be reverted without actually calling revert_correction.
-        """
+        """Feature 125: a batch segment that no longer exists (re-downloaded) is
+        counted in total_skipped; total_matched counts only existing segments."""
         batch_id = uuid.UUID(bytes=__import__("uuid_utils").uuid7().bytes)
-        correction = _make_correction_db(segment_id=5, batch_id=batch_id)
-        mock_correction_repo.get_by_batch_id.return_value = [correction]
+        mock_correction_repo.get_by_batch_id.return_value = [
+            _make_correction_db(segment_id=1, batch_id=batch_id),
+            _make_correction_db(segment_id=2, batch_id=batch_id),
+        ]
+        seg1 = _make_segment(segment_id=1, corrected_text="c", has_correction=True)
+        segment_result = MagicMock()
+        segment_result.scalars.return_value.all.return_value = [seg1]
+        mock_session.execute.return_value = segment_result
 
+        for dry_run in (False, True):
+            outcome = await service.batch_revert(
+                mock_session, batch_id=batch_id, dry_run=dry_run
+            )
+            result = outcome.result if dry_run else outcome
+            assert result.total_matched == 1
+            assert result.total_skipped == 1
+            assert result.total_applied == 1
+            assert result.total_scanned == 2
+
+    async def test_batch_id_mode_dry_run_returns_plan(
+        self,
+        service: Any,
+        mock_session: AsyncMock,
+        mock_correction_repo: AsyncMock,
+        mock_correction_service: AsyncMock,
+        mock_segment_repo: AsyncMock,
+    ) -> None:
+        """Feature 125: replaces test_batch_id_mode_dry_run_returns_preview_tuples.
+
+        A batch-ID dry run returns a BatchRevertPlan, decides with the batch's ids,
+        and neither reverts nor locks.
+        """
+        from chronovista.models.batch_correction_models import BatchRevertPlan
+        from chronovista.models.enums import BatchRevertOutcome
+
+        batch_id = uuid.UUID(bytes=__import__("uuid_utils").uuid7().bytes)
+        cid = "00000000-0000-0000-0000-0000000000c1"
+        mock_correction_repo.get_by_batch_id.return_value = [
+            _make_correction_db(id=cid, segment_id=5, batch_id=batch_id)
+        ]
         seg = _make_segment(
             video_id="vid1",
             segment_id=5,
@@ -4370,18 +4475,48 @@ class TestBatchRevertByBatchId:
         segment_result = MagicMock()
         segment_result.scalars.return_value.all.return_value = [seg]
         mock_session.execute.return_value = segment_result
-
-        result = await service.batch_revert(
-            mock_session,
-            batch_id=batch_id,
-            dry_run=True,
+        mock_correction_service.revert_outcome.return_value = (
+            BatchRevertOutcome.CORRECTED_AGAIN,
+            None,
         )
 
-        # Dry-run returns a list, not a BatchCorrectionResult
-        assert isinstance(result, list)
-        assert len(result) == 1
-        # revert_correction must never be called in dry-run mode
+        plan = await service.batch_revert(mock_session, batch_id=batch_id, dry_run=True)
+
+        assert isinstance(plan, BatchRevertPlan)
+        assert [(i.segment_id, i.outcome, i.target_text) for i in plan.items] == [
+            (5, BatchRevertOutcome.CORRECTED_AGAIN, None)
+        ]
+        assert plan.result.skipped_corrected_again_count == 1
+        assert plan.result.total_applied == 0
+        assert mock_correction_service.revert_outcome.call_args.kwargs[
+            "batch_correction_ids"
+        ] == frozenset({cid})
         mock_correction_service.revert_correction.assert_not_called()
+        mock_segment_repo.lock_for_history.assert_not_called()
+
+    async def test_batch_id_mode_reverts_no_mentions_itself(
+        self,
+        service: Any,
+        mock_session: AsyncMock,
+        mock_correction_repo: AsyncMock,
+    ) -> None:
+        """Feature 125 (FR-023): batch-ID mode has no mention cascade either.
+        Replaces the EntityMentionRepository patches the old tests carried."""
+        batch_id = uuid.UUID(bytes=__import__("uuid_utils").uuid7().bytes)
+        mock_correction_repo.get_by_batch_id.return_value = [
+            _make_correction_db(segment_id=1, batch_id=batch_id)
+        ]
+        seg = _make_segment(segment_id=1, corrected_text="c", has_correction=True)
+        segment_result = MagicMock()
+        segment_result.scalars.return_value.all.return_value = [seg]
+        mock_session.execute.return_value = segment_result
+
+        with patch(
+            "chronovista.services.batch_correction_service.EntityMentionRepository"
+        ) as MockRepo:
+            await service.batch_revert(mock_session, batch_id=batch_id)
+
+        MockRepo.assert_not_called()
 
     async def test_batch_id_mode_does_not_use_pattern_matching(
         self,
@@ -4399,6 +4534,8 @@ class TestBatchRevertByBatchId:
         """
         batch_id = uuid.UUID(bytes=__import__("uuid_utils").uuid7().bytes)
         mock_correction_repo.get_by_batch_id.return_value = []
+        # Feature 125: the segment lookup now runs even for an empty batch.
+        mock_session.execute.return_value = _make_empty_execute_result()
 
         await service.batch_revert(
             mock_session,

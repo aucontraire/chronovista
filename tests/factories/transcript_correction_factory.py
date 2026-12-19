@@ -174,6 +174,8 @@ class TranscriptCorrectionTestData:
                 "corrected_text": "teh quick brown fox",
                 "correction_note": "Reverted erroneous spelling correction",
                 "version_number": 3,
+                # Feature 125: a revert links to the correction it undid.
+                "reverts_correction_id": _uuid7(),
             }
         )
         return data

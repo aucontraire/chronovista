@@ -757,4 +757,79 @@ describe("BatchHistoryPage", () => {
     expect(dialog).toHaveAttribute("aria-modal", "true");
     expect(dialog).toHaveAttribute("aria-labelledby");
   });
+
+  // -------------------------------------------------------------------------
+  // Feature 125: batch revert outcome
+  // -------------------------------------------------------------------------
+
+  async function revertWithResult(result: Record<string, number>) {
+    const mutateFn = vi.fn((_id: string, opts?: { onSuccess?: (r: unknown) => void }) => {
+      opts?.onSuccess?.(result);
+    });
+    mockedUseRevertBatch.mockReturnValue({
+      ...defaultMutateResult,
+      mutate: mutateFn,
+    } as ReturnType<typeof useRevertBatch>);
+    mockedUseBatchHistory.mockReturnValue(
+      makeDefaultBatchHistory({
+        isSuccess: true,
+        data: {
+          pages: [
+            {
+              data: [makeBatchSummary({ batch_id: "batch-alpha" })],
+              pagination: { has_more: false, total: 1, offset: 0, limit: 20 },
+            },
+          ],
+          pageParams: [0],
+        },
+      })
+    );
+    renderPage();
+    fireEvent.click(screen.getByRole("button", { name: /revert batch/i }));
+    await waitFor(() => expect(screen.getByRole("dialog")).toBeInTheDocument());
+    fireEvent.click(screen.getByRole("button", { name: /confirm revert/i }));
+  }
+
+  it("shows reverted, skipped and both new counts when they are non-zero", async () => {
+    await revertWithResult({
+      reverted_count: 4,
+      skipped_count: 1,
+      skipped_corrected_again_count: 2,
+      skipped_needs_repair_count: 3,
+    });
+
+    expect(screen.getByText("Reverted: 4")).toBeInTheDocument();
+    expect(screen.getByText("Skipped: 1")).toBeInTheDocument();
+    expect(screen.getByText("Corrected again after the batch: 2")).toBeInTheDocument();
+    expect(screen.getByText(/History needs repair: 3/)).toBeInTheDocument();
+    expect(screen.getByText("chronovista corrections repair-history")).toBeInTheDocument();
+  });
+
+  it("hides both new lines when their counts are zero, keeping reverted and skipped", async () => {
+    await revertWithResult({
+      reverted_count: 5,
+      skipped_count: 0,
+      skipped_corrected_again_count: 0,
+      skipped_needs_repair_count: 0,
+    });
+
+    expect(screen.getByText("Reverted: 5")).toBeInTheDocument();
+    expect(screen.getByText("Skipped: 0")).toBeInTheDocument();
+    expect(screen.queryByText(/Corrected again after the batch/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/History needs repair/)).not.toBeInTheDocument();
+  });
+
+  it("announces the outcome through a polite status region", async () => {
+    await revertWithResult({
+      reverted_count: 1,
+      skipped_count: 0,
+      skipped_corrected_again_count: 1,
+      skipped_needs_repair_count: 0,
+    });
+
+    const region = screen.getByText("Reverted: 1").closest('[role="status"]');
+    expect(region).not.toBeNull();
+    expect(region).toHaveAttribute("aria-live", "polite");
+    expect(region).toHaveTextContent("Corrected again after the batch: 1");
+  });
 });

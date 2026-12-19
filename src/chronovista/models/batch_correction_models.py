@@ -17,6 +17,8 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from chronovista.models.enums import BatchRevertOutcome
+
 
 class TypeCount(BaseModel):
     """Breakdown row for correction_type statistics.
@@ -104,6 +106,12 @@ class BatchCorrectionResult(BaseModel):
         ASR-alias registrations skipped because the replacement form matched
         several entities and no context could single one out (Feature 111
         FR-008). These are not attached to any entity.
+    skipped_corrected_again_count : int
+        Batch revert: segments left unchanged because a later correction sits on
+        top of the batch's (Feature 125, FR-013). Not in ``total_skipped``.
+    skipped_needs_repair_count : int
+        Batch revert: segments left unchanged because their history needs
+        ``corrections repair-history`` (Feature 125). Not in ``total_skipped``.
     """
 
     total_scanned: int = Field(
@@ -149,6 +157,48 @@ class BatchCorrectionResult(BaseModel):
             "entities with no disambiguating context)"
         ),
     )
+    skipped_corrected_again_count: int = Field(
+        default=0,
+        ge=0,
+        description="Batch revert: left unchanged, a later correction is on top",
+    )
+    skipped_needs_repair_count: int = Field(
+        default=0,
+        ge=0,
+        description="Batch revert: left unchanged, the history needs repair-history",
+    )
+
+    model_config = ConfigDict(frozen=True)
+
+
+class BatchRevertPlanItem(BaseModel):
+    """One segment of a batch revert's dry run (Feature 125, data-model.md)."""
+
+    video_id: str = Field(..., description="The segment's video")
+    segment_id: int = Field(..., description="The segment")
+    start_time: float = Field(..., description="Where the segment starts, in seconds")
+    current_text: str = Field(..., description="What the segment reads now")
+    target_text: str | None = Field(
+        default=None,
+        description="What it reads after the revert; None unless outcome is revert",
+    )
+    is_partner: bool = Field(
+        default=False, description="Reverted as a cross-segment correction's partner"
+    )
+    outcome: BatchRevertOutcome = Field(..., description="What the real run does")
+
+    model_config = ConfigDict(frozen=True)
+
+
+class BatchRevertPlan(BaseModel):
+    """A batch revert's dry run: the counts the real run returns, and each segment.
+
+    ``result`` equals the real run's ``BatchCorrectionResult`` field by field on the
+    same data (D2, SC-004). A dry run reads without locks and writes nothing.
+    """
+
+    result: BatchCorrectionResult
+    items: list[BatchRevertPlanItem]
 
     model_config = ConfigDict(frozen=True)
 
@@ -234,6 +284,14 @@ class CorrectionExportRecord(BaseModel):
     batch_id: uuid.UUID | None = Field(
         default=None,
         description="Optional batch ID linking corrections from the same batch operation",
+    )
+    reverts_correction_id: uuid.UUID | None = Field(
+        default=None,
+        description="On a revert, the correction it undid (Feature 125, FR-022)",
+    )
+    undone: bool = Field(
+        default=False,
+        description="This correction has been undone by a revert (Feature 125, FR-022)",
     )
 
     model_config = ConfigDict(frozen=True)

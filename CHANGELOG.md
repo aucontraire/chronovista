@@ -7,6 +7,61 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.140.0] - 2026-12-18
+
+A revert now works like a text editor's Undo: each one steps back one correction, until the
+segment reads its original text again.
+
+### Changed
+
+- **Each revert steps back one correction** ([#431](https://github.com/aucontraire/chronovista/issues/431)).
+  A revert used to undo the newest record whatever it was, so after one revert the next one
+  undid that revert, and repeated reverts toggled between two texts; a segment corrected more
+  than once could never return to its original. Now every correction goes on a segment's undo
+  stack and each revert takes the one on top off: the segment reads the previous correction, or
+  its original text and is no longer counted as corrected. A new correction never brings back
+  one you undid. Each revert records which correction it undid, and undoing a correction removes
+  the entity mentions that correction created, on every path.
+- **The revert confirmation says where it lands.** It reads "Revert to the previous
+  correction?" or "Revert to the original?" with the text the segment will read. The history
+  marks every undone correction "Undone" and reads each revert as "Undid v2". A new endpoint,
+  `GET …/corrections/revert-preview`, answers the question; history items gain
+  `reverts_correction_id` and `undone`. All API changes are additive.
+- **Batch revert follows the same rule.** By pattern, each segment steps back once per run. By
+  batch ID, a segment is stepped back only while the batch's correction is the one on top; a
+  segment corrected again after the batch is left alone. The summary, the dry run and the batch
+  history page count both cases separately ("corrected again after the batch", "history needs
+  repair"), and the dry run lists what each segment returns to. The confirmation states how
+  many segments will actually be reverted.
+- **Writers of one segment's history no longer race.** Two first corrections applied at the
+  same moment could both be stored as version 1. Every writer now locks the segment first, and
+  a batch locks all of a chunk's segments before its first write, which also removes a deadlock
+  between a batch and a single correction.
+- **A segment's history stays reachable after a revert.** The page counted a revert as removing
+  a record, so undoing a segment back to its original hid its history button until a reload.
+  A revert adds a record, and the count now says so. A segment reverted back to its original
+  shows a grey **Reverted** badge, which opens its history, where "Corrected" used to disappear
+  and leave it looking untouched.
+
+### Added
+
+- **`chronovista corrections repair-history [--dry-run]`.** Reverts written before 0.140.0 do not
+  record what they undid, so a revert on such a segment is refused (409) until this runs once.
+  It links older reverts, resolves duplicate first corrections, keeps a revert that undid a
+  revert as a repair record, resets any segment whose state differs from its repaired history,
+  then validates the database rule that every revert says what it undid. Counts only; the dry
+  run reports what the real run does, and a second run changes nothing. See
+  [Repair correction history](https://aucontraire.github.io/chronovista/user-guide/data-audit/#repair-correction-history).
+- **Audit check `T8-history-derives-text`** (`audit-invariants --check T8`): a segment's
+  correction state is what its history derives.
+- **`corrections export`** gains `reverts_correction_id` and `undone` columns.
+
+### Upgrade
+
+The release adds a column and a constraint (no data change). After upgrading, save an audit,
+back up, then run `chronovista corrections repair-history --dry-run` and
+`chronovista corrections repair-history`.
+
 ## [0.139.1] - 2026-12-16
 
 ### Fixed

@@ -1683,6 +1683,91 @@ class EntityMentionRepository(
         result = await session.execute(stmt)
         return int(result.rowcount)
 
+    async def count_by_correction_ids(
+        self, session: AsyncSession, correction_ids: list[uuid.UUID]
+    ) -> int:
+        """How many mentions the given corrections created (Feature 125 repair).
+
+        Parameters
+        ----------
+        session : AsyncSession
+            Database session.
+        correction_ids : list[uuid.UUID]
+            The corrections.
+
+        Returns
+        -------
+        int
+            Mentions whose ``correction_id`` is one of them.
+        """
+        if not correction_ids:
+            return 0
+        result = await session.execute(
+            select(func.count())
+            .select_from(EntityMentionDB)
+            .where(EntityMentionDB.correction_id.in_(correction_ids))
+        )
+        return int(result.scalar_one())
+
+    async def correction_ids_with_mentions(
+        self, session: AsyncSession, correction_ids: list[uuid.UUID]
+    ) -> set[uuid.UUID]:
+        """Which of the given corrections created at least one mention.
+
+        Parameters
+        ----------
+        session : AsyncSession
+            Database session.
+        correction_ids : list[uuid.UUID]
+            The corrections to ask about (chunk large lists; see ``ID_CHUNK``).
+
+        Returns
+        -------
+        set[uuid.UUID]
+            Those that some mention names as its creator.
+        """
+        if not correction_ids:
+            return set()
+        result = await session.execute(
+            select(EntityMentionDB.correction_id)
+            .where(EntityMentionDB.correction_id.in_(correction_ids))
+            .distinct()
+        )
+        return {row[0] for row in result.all() if row[0] is not None}
+
+    async def repoint_correction_ids(
+        self,
+        session: AsyncSession,
+        from_correction_ids: list[uuid.UUID],
+        to_correction_id: uuid.UUID,
+    ) -> int:
+        """Move the "created by" link of mentions from duplicate correction records to
+        the copy kept (Feature 125 repair). Positions, text and what counts are
+        unchanged, so neither proximity nor counters move.
+
+        Parameters
+        ----------
+        session : AsyncSession
+            Database session; the caller commits.
+        from_correction_ids : list[uuid.UUID]
+            The duplicate copies being undone.
+        to_correction_id : uuid.UUID
+            The copy kept.
+
+        Returns
+        -------
+        int
+            Mentions moved.
+        """
+        if not from_correction_ids:
+            return 0
+        result = await session.execute(
+            update(EntityMentionDB)
+            .where(EntityMentionDB.correction_id.in_(from_correction_ids))
+            .values(correction_id=to_correction_id)
+        )
+        return int(result.rowcount)
+
     async def positioned_scopes_by_correction_ids(
         self,
         session: AsyncSession,

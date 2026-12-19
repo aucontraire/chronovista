@@ -538,6 +538,9 @@ class TestBatchCorrectionIntegration:
             "corrected_at",
             "version_number",
             "batch_id",
+            # Feature 125 (FR-022): two additive columns, existing ones unchanged
+            "reverts_correction_id",
+            "undone",
         }
         assert reader.fieldnames is not None
         assert (
@@ -618,6 +621,9 @@ class TestBatchCorrectionIntegration:
             "corrected_at",
             "version_number",
             "batch_id",
+            # Feature 125 (FR-022): two additive columns, existing ones unchanged
+            "reverts_correction_id",
+            "undone",
         }
         assert (
             set(record.keys()) == expected_keys

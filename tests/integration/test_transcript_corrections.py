@@ -26,12 +26,15 @@ Feature 033 — Transcript Corrections Audit
 
 from __future__ import annotations
 
+import asyncio
 import time
+import uuid
 from datetime import UTC, datetime
 
 import pytest
-from sqlalchemy import or_, select
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy import or_, select, text
+from sqlalchemy.exc import DBAPIError, IntegrityError
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from chronovista.db.models import TranscriptCorrection as TranscriptCorrectionDB
 from chronovista.db.models import TranscriptSegment as TranscriptSegmentDB
@@ -48,6 +51,7 @@ from chronovista.repositories.transcript_segment_repository import (
 from chronovista.repositories.video_transcript_repository import (
     VideoTranscriptRepository,
 )
+from tests.integration.db_locks import backend_pid, until_blocked
 
 # ---------------------------------------------------------------------------
 # CRITICAL: Module-level asyncio marker ensures async tests run properly
@@ -2142,3 +2146,211 @@ class TestDownstreamConsumerIntegration:
             "GAP-5: correction_count must be 2 after two apply_correction calls, "
             f"got {transcript_2.correction_count}"
         )
+
+
+# ---------------------------------------------------------------------------
+# Feature 125 (#431): the undo history read and the segment lock
+# ---------------------------------------------------------------------------
+
+
+def _record(
+    segment: TranscriptSegmentDB,
+    record_id: int,
+    version: int,
+    before: str,
+    after: str,
+    *,
+    reverts: int | None = None,
+) -> TranscriptCorrectionDB:
+    """A raw history row with a placeholder id that fixes its order among equals."""
+    return TranscriptCorrectionDB(
+        id=uuid.UUID(int=record_id),
+        video_id=segment.video_id,
+        language_code=segment.language_code,
+        segment_id=segment.id,
+        correction_type=(
+            CorrectionType.REVERT.value
+            if reverts is not None
+            else CorrectionType.SPELLING.value
+        ),
+        original_text=before,
+        corrected_text=after,
+        version_number=version,
+        reverts_correction_id=(uuid.UUID(int=reverts) if reverts is not None else None),
+    )
+
+
+class TestUndoHistory:
+    """``get_undo_history`` reads one segment's whole history, oldest first (T010)."""
+
+    async def test_records_come_back_by_version_then_id(
+        self, db_session: AsyncSession
+    ) -> None:
+        """Equal versions (the duplicate first corrections) are ordered by id, and the
+        revert link and repair flags are carried into the rule's input."""
+        await _seed_video(db_session, "undoHist001")
+        await _seed_transcript(db_session, "undoHist001", "en")
+        segment = await _seed_segment(db_session, "undoHist001", "en", text="alpha")
+        db_session.add_all(
+            [
+                _record(segment, 30, 2, "beta", "alpha", reverts=20),
+                _record(segment, 20, 1, "alpha", "beta"),
+                _record(segment, 10, 1, "alpha", "beta"),
+            ]
+        )
+        await db_session.flush()
+
+        history = await TranscriptCorrectionRepository().get_undo_history(
+            db_session, "undoHist001", "en", segment.id
+        )
+
+        assert [r.id.int for r in history] == [10, 20, 30]
+        assert [r.is_revert for r in history] == [False, False, True]
+        assert history[2].reverts_correction_id is not None
+        assert history[2].reverts_correction_id.int == 20
+        assert not any(r.is_repair for r in history)
+
+    async def test_a_region_coded_key_is_matched_exactly(
+        self, db_session: AsyncSession
+    ) -> None:
+        """T2: the history read uses a row's own stored key, so ``es-MX`` finds the
+        records and a differently cased spelling finds none."""
+        await _seed_video(db_session, "undoHist002")
+        await _seed_transcript(db_session, "undoHist002", "es-MX")
+        segment = await _seed_segment(db_session, "undoHist002", "es-MX", text="alpha")
+        db_session.add(_record(segment, 1, 1, "alpha", "beta"))
+        await db_session.flush()
+        repo = TranscriptCorrectionRepository()
+
+        assert (
+            len(
+                await repo.get_undo_history(
+                    db_session, "undoHist002", "es-MX", segment.id
+                )
+            )
+            == 1
+        )
+        assert (
+            await repo.get_undo_history(db_session, "undoHist002", "es-mx", segment.id)
+            == []
+        )
+
+
+@pytest.mark.timeout(60)
+class TestLockForHistory:
+    """``lock_for_history`` locks segment rows in id order, whatever order it is given
+    (T011). Mutation: lock the ids one by one in the caller's order and the first test
+    goes red (B would hold the higher segment while waiting for the lower one)."""
+
+    async def test_overlapping_sets_lock_in_id_order(
+        self, committed_sessions: async_sessionmaker[AsyncSession]
+    ) -> None:
+        async with committed_sessions() as setup:
+            await _seed_video(setup, "undoLock001")
+            await _seed_transcript(setup, "undoLock001", "en")
+            low = await _seed_segment(setup, "undoLock001", "en", sequence_number=0)
+            high = await _seed_segment(setup, "undoLock001", "en", sequence_number=1)
+            await setup.commit()
+            low_id, high_id = low.id, high.id
+            # Move the low row's tuple after the high one in the heap, so a scan in
+            # physical order (no ORDER BY) would reach the high row first.
+            low.text = "moved"
+            await setup.commit()
+        repo = TranscriptSegmentRepository()
+
+        async def nowait(segment_id: int) -> bool:
+            """Whether a third session can lock the row right now."""
+            async with committed_sessions() as probe:
+                try:
+                    await probe.execute(
+                        select(TranscriptSegmentDB.id)
+                        .where(TranscriptSegmentDB.id == segment_id)
+                        .with_for_update(nowait=True)
+                    )
+                    return True
+                except DBAPIError:
+                    return False
+                finally:
+                    await probe.rollback()
+
+        async with committed_sessions() as a:
+            await repo.lock_for_history(a, [low_id])
+            b = committed_sessions()
+            pid = await backend_pid(b)
+            task = asyncio.create_task(repo.lock_for_history(b, [high_id, low_id]))
+            try:
+                assert await until_blocked(committed_sessions, pid), "B never waited"
+                # B is waiting for the lower id, so it has not taken the higher one.
+                assert await nowait(high_id)
+                await a.rollback()
+                await asyncio.wait_for(task, timeout=10)
+                assert not await nowait(high_id)
+            finally:
+                if not task.done():
+                    task.cancel()
+                await b.rollback()
+                await b.close()
+
+    async def test_an_empty_set_is_a_no_op(self, db_session: AsyncSession) -> None:
+        await TranscriptSegmentRepository().lock_for_history(db_session, [])
+
+    async def test_inserting_a_row_that_references_a_locked_segment_is_not_blocked(
+        self, committed_sessions: async_sessionmaker[AsyncSession]
+    ) -> None:
+        """The lock is FOR NO KEY UPDATE. An insert pointing at the segment (here a
+        correction record, as a mention or proximity row would) takes KEY SHARE and
+        must not wait, or a scan holding a scope could deadlock with a history writer.
+        Mutation: ``with_for_update()`` without ``key_share`` and the insert blocks."""
+        async with committed_sessions() as setup:
+            await _seed_video(setup, "undoLock002")
+            await _seed_transcript(setup, "undoLock002", "en")
+            segment = await _seed_segment(setup, "undoLock002", "en")
+            await setup.commit()
+            segment_id = segment.id
+
+        async with committed_sessions() as a, committed_sessions() as b:
+            await TranscriptSegmentRepository().lock_for_history(a, [segment_id])
+            await b.execute(text("SET LOCAL lock_timeout = '2s'"))
+            b.add(
+                TranscriptCorrectionDB(
+                    id=uuid.UUID(int=1),
+                    video_id="undoLock002",
+                    language_code="en",
+                    segment_id=segment_id,
+                    correction_type=CorrectionType.SPELLING.value,
+                    original_text="teh quick brown fox",
+                    corrected_text="the quick brown fox",
+                    version_number=1,
+                )
+            )
+            await b.flush()  # would time out under FOR UPDATE
+            await b.rollback()
+            await a.rollback()
+
+
+class TestRevertLinkConstraint:
+    """``chk_transcript_corrections_revert_link`` refuses an unlinked revert that is
+    not a repair record. Mutation: compare the note with ``=``; a NULL note then
+    makes the check NULL, which Postgres passes, and this goes red."""
+
+    async def test_an_unlinked_revert_with_no_note_is_refused(
+        self, db_session: AsyncSession
+    ) -> None:
+        await _seed_video(db_session, "undoChk001")
+        await _seed_transcript(db_session, "undoChk001", "en")
+        segment = await _seed_segment(db_session, "undoChk001", "en")
+        db_session.add(
+            TranscriptCorrectionDB(
+                id=uuid.UUID(int=1),
+                video_id="undoChk001",
+                language_code="en",
+                segment_id=segment.id,
+                correction_type=CorrectionType.REVERT.value,
+                original_text="the quick brown fox",
+                corrected_text="teh quick brown fox",
+                version_number=2,
+                correction_note=None,
+            )
+        )
+        with pytest.raises(IntegrityError, match="chk_transcript_corrections_revert"):
+            await db_session.flush()

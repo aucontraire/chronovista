@@ -306,6 +306,19 @@ chronovista corrections repair-metadata
 
 It prints counts only, commits in chunks, and a second run changes nothing.
 
+**Repairing correction history written before 0.140.0:** since 0.140.0 a revert is an
+undo and records the correction it undid. Older reverts don't, and a few segments hold
+duplicate records, so a revert on those segments is refused until you run this once
+after upgrading, with a backup and a saved audit first
+(see [Check your data](data-audit.md#repair-correction-history)):
+
+```bash
+chronovista corrections repair-history --dry-run
+chronovista corrections repair-history
+```
+
+It prints counts only, works one segment at a time, and a second run changes nothing.
+
 **Checking that the library's data obeys its rules:** `chronovista audit-invariants`
 runs read-only checks, one per rule in the [system invariants](../architecture/invariants.md)
 register, and reports each as holding, broken in N places, or unable to run. Save a run

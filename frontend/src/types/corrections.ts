@@ -54,6 +54,33 @@ export interface CorrectionAuditRecord {
   corrected_by_user_id: string | null;
   corrected_at: string; // ISO 8601 datetime
   version_number: number;
+  /** On a revert record: the id of the correction it undid; otherwise null (Feature 125). */
+  reverts_correction_id: string | null;
+  /**
+   * True when this correction has been undone. Computed by the server over the
+   * whole history, so it reads the same on every page. Always false on a revert record.
+   */
+  undone: boolean;
+}
+
+/**
+ * `correction_note` of a history-repair record (a revert written by
+ * `chronovista corrections repair-history`).
+ * Mirrors backend REPAIR_NOTE in src/chronovista/models/enums.py — keep in sync.
+ */
+export const HISTORY_REPAIR_NOTE = "history-repair (#431)";
+
+/** Where a revert would land (Feature 125, FR-008). */
+export type RevertTargetKind = "previous_correction" | "original";
+
+export interface RevertPreview {
+  target: RevertTargetKind;
+  /** What the segment will read after the revert */
+  text: string;
+}
+
+export interface RevertPreviewResponse {
+  data: RevertPreview;
 }
 
 export interface SegmentCorrectionState {

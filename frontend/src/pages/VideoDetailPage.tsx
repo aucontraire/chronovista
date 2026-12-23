@@ -749,6 +749,9 @@ export function VideoDetailPage() {
     containerRef: playerContainerRef,
     error: playerError,
     seekTo,
+    seekWithoutPlay,
+    canSeekWithoutStarting,
+    isPlayingOrBuffering,
     activeSegmentId,
     followPlayback,
     toggleFollowPlayback,
@@ -1075,6 +1078,9 @@ export function VideoDetailPage() {
                   activeSegmentId={activeSegmentId}
                   followPlayback={followPlayback}
                   toggleFollowPlayback={toggleFollowPlayback}
+                  seekWithoutPlay={seekWithoutPlay}
+                  canSeekWithoutStarting={canSeekWithoutStarting}
+                  isPlayingOrBuffering={isPlayingOrBuffering}
                   onSegmentsChange={handlePlayerSegmentsChange}
                 />
               </div>

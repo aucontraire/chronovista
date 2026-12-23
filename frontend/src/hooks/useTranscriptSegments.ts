@@ -16,7 +16,7 @@ import {
   UseInfiniteQueryResult,
   useQueryClient,
 } from "@tanstack/react-query";
-import { useCallback, useEffect, useRef } from "react";
+import { useCallback, useEffect, useMemo, useRef } from "react";
 
 import { apiFetch } from "../api/config";
 import { INFINITE_SCROLL_CONFIG, DEBOUNCE_CONFIG } from "../styles/tokens";
@@ -236,8 +236,13 @@ export function useTranscriptSegments(
     });
 
   // Flatten all pages into a single array of segments
-  const segments: TranscriptSegment[] =
-    query.data?.pages.flatMap((page) => page.data) ?? [];
+  // Memoized: the list's identity must change only when the data does, because
+  // TranscriptSegments reports it to the panel from an effect keyed on it.
+  const pages = query.data?.pages;
+  const segments: TranscriptSegment[] = useMemo(
+    () => pages?.flatMap((page) => page.data) ?? [],
+    [pages]
+  );
 
   // Get total count from the first page's pagination
   const totalCount = query.data?.pages[0]?.pagination.total ?? 0;

@@ -9,6 +9,8 @@
  * @module components/transcript/corrections/CorrectionBadge
  */
 
+import { segmentCorrectionState } from "../../../types/corrections";
+
 /**
  * Props for the CorrectionBadge component.
  */
@@ -75,10 +77,11 @@ export function CorrectionBadge({
   correctedAt,
   onViewHistory,
 }: CorrectionBadgeProps) {
-  if (!hasCorrection) {
-    if (correctionCount <= 0) {
-      return null;
-    }
+  const state = segmentCorrectionState(hasCorrection, correctionCount);
+  if (state === null) {
+    return null;
+  }
+  if (state === "reverted") {
     const changes = `${correctionCount} ${correctionCount === 1 ? "change" : "changes"}`;
     const revertedClasses =
       "inline-flex items-center bg-slate-100 text-slate-700 border border-slate-300 text-xs font-medium px-1.5 py-0.5 rounded flex-shrink-0";

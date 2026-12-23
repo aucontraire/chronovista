@@ -387,6 +387,79 @@ describe("TranscriptSegments - Bidirectional Infinite Scroll", () => {
       expect(scrollable.getScrollTop()).toBe(300);
     });
 
+    it("disarms the anchor when the previous-page fetch fails, so a later data change does not jump", () => {
+      const initialSegments = createTestSegments(150, 26);
+      const fetchPreviousPage = vi.fn();
+      const hook = (extra: Record<string, unknown>, segs = initialSegments) => ({
+        ...createDefaultHookReturn(segs),
+        hasPreviousPage: true,
+        fetchPreviousPage,
+        ...extra,
+      });
+
+      vi.mocked(useTranscriptSegments).mockReturnValue(hook({}));
+      const { rerender } = render(<TranscriptSegments videoId="test-video" languageCode="en" />);
+      const region = screen.getByRole("region", { name: "Transcript segments" });
+      const scrollable = makeScrollable(region, { scrollTop: 50, scrollHeight: 1000 });
+
+      // Arms the anchor; the fetch starts, then ends with no new segments (it failed)
+      act(() => {
+        fireEvent.scroll(region);
+      });
+      expect(fetchPreviousPage).toHaveBeenCalledTimes(1);
+      vi.mocked(useTranscriptSegments).mockReturnValue(hook({ isFetchingPreviousPage: true }));
+      act(() => {
+        rerender(<TranscriptSegments videoId="test-video" languageCode="en" />);
+      });
+      vi.mocked(useTranscriptSegments).mockReturnValue(hook({ isFetchingPreviousPage: false }));
+      act(() => {
+        rerender(<TranscriptSegments videoId="test-video" languageCode="en" />);
+      });
+
+      // An unrelated data change (a row grew taller) must not be read as a prepend
+      scrollable.setScrollHeight(1100);
+      vi.mocked(useTranscriptSegments).mockReturnValue(
+        hook({}, createTestSegments(150, 26))
+      );
+      act(() => {
+        rerender(<TranscriptSegments videoId="test-video" languageCode="en" />);
+      });
+      expect(scrollable.getScrollTop()).toBe(50);
+    });
+
+    it("keeps the reader's place when the fetch ends and the prepended segments arrive in one render", () => {
+      const initialSegments = createTestSegments(150, 26);
+      const fetchPreviousPage = vi.fn();
+      const hook = (extra: Record<string, unknown>, segs = initialSegments) => ({
+        ...createDefaultHookReturn(segs),
+        hasPreviousPage: true,
+        fetchPreviousPage,
+        ...extra,
+      });
+      vi.mocked(useTranscriptSegments).mockReturnValue(hook({}));
+      const { rerender } = render(<TranscriptSegments videoId="test-video" languageCode="en" />);
+      const region = screen.getByRole("region", { name: "Transcript segments" });
+      const scrollable = makeScrollable(region, { scrollTop: 50, scrollHeight: 1000 });
+
+      act(() => {
+        fireEvent.scroll(region);
+      });
+      vi.mocked(useTranscriptSegments).mockReturnValue(hook({ isFetchingPreviousPage: true }));
+      act(() => {
+        rerender(<TranscriptSegments videoId="test-video" languageCode="en" />);
+      });
+
+      // Success: the new segments and the end of the fetch land in the same render
+      scrollable.setScrollHeight(1400);
+      vi.mocked(useTranscriptSegments).mockReturnValue(
+        hook({ isFetchingPreviousPage: false }, [...createTestSegments(25, 1), ...initialSegments])
+      );
+      act(() => {
+        rerender(<TranscriptSegments videoId="test-video" languageCode="en" />);
+      });
+      expect(scrollable.getScrollTop()).toBe(450);
+    });
+
     it("does not re-apply the anchor on a second, unrelated segments change", () => {
       const initialSegments = createTestSegments(150, 26);
       const fetchPreviousPage = vi.fn();

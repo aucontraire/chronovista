@@ -22,6 +22,18 @@ vi.mock("../../../hooks/useTranscriptLanguages", () => ({
 }));
 
 // Mock TranscriptSegments to capture its props
+// Feature 126: the panel reads the edited-segment counts; this file tests deep links only.
+vi.mock("../../../hooks/useEditedSegments", () => ({
+  useEditedSegments: () => ({
+    status: "loading",
+    corrected: 0,
+    reverted: 0,
+    edited: 0,
+    lists: { corrected: [], reverted: [], edited: [] },
+    refetch: () => {},
+  }),
+}));
+
 vi.mock("../TranscriptSegments", () => ({
   TranscriptSegments: vi.fn((props) => (
     <div data-testid="transcript-segments" data-props={JSON.stringify(props)} />

@@ -10,6 +10,10 @@ those words (Feature 120 FR-016).
 **Language codes (T2).** A code from outside matches a stored code ignoring case and
 nothing else; below a lookup, a row's stored code is compared exactly.
 
+**Edited (Feature 126).** A segment is edited when it is corrected or has correction
+history, which is when its row shows a Corrected or Reverted badge. :func:`edited_segment_sql`
+selects them for the transcript's step-through control.
+
 **Undo (T8, Feature 125).** A revert is an editor's undo: it removes the newest
 correction still in effect, never a revert. :func:`correction_undo_state` decides
 which corrections are in effect and what the next revert returns to, for every reader.
@@ -115,6 +119,39 @@ def effective_text_ilike_sql(
         and_(not_(corrected), text.ilike(pattern)),
         and_(corrected, corrected_text.ilike(pattern)),
     )
+
+
+def edited_segment_sql(
+    has_correction: SQLColumnExpression[bool],
+    has_history: ColumnElement[bool],
+) -> ColumnElement[bool]:
+    """Select segments that are corrected or have correction history (Feature 126).
+
+    A segment is *edited* when a correction is in effect or it has at least one
+    correction record: exactly the segments whose row shows a Corrected or Reverted
+    badge. The browser splits them into corrected and reverted with the badge's own
+    rule; this predicate only decides membership.
+
+    While T8 holds, a corrected segment always has history, so the history test alone
+    would select the same rows. The flag is included so that any segment flagged
+    corrected without a correction row is still selected, agreeing with its badge, which
+    reads the flag. Such a row is outside T8's check and the history repair, which both
+    examine segments that have correction rows.
+
+    Parameters
+    ----------
+    has_correction : SQLColumnExpression[bool]
+        The segment's corrected-flag column.
+    has_history : ColumnElement[bool]
+        The caller's ``EXISTS`` over the segment's correction rows. It is passed in
+        because this module imports nothing from ``chronovista``.
+
+    Returns
+    -------
+    ColumnElement[bool]
+        ``has_correction IS true OR has_history``.
+    """
+    return or_(has_correction.is_(True), has_history)
 
 
 def language_code_matches(

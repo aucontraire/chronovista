@@ -16,6 +16,7 @@ import React from "react";
 
 import { apiFetch } from "../../api/config";
 import { useCorrectSegment } from "../useCorrectSegment";
+import { editedSegmentsQueryKey, useEditedSegments } from "../useEditedSegments";
 import { segmentsQueryKey } from "../useTranscriptSegments";
 import type { SegmentListResponse, TranscriptSegment } from "../../types/transcript";
 import type { CorrectionSubmitResponse } from "../../types/corrections";
@@ -297,11 +298,153 @@ describe("useCorrectSegment", () => {
 
     // Changed (Feature 125): success now invalidates the segment's revert preview
     // (where the next revert lands changed), but must NOT invalidate the segments list.
-    expect(invalidateSpy).toHaveBeenCalledTimes(1);
+    // Feature 126: it also invalidates the edited-segments entry (counts change only
+    // once the server confirms).
+    expect(invalidateSpy).toHaveBeenCalledTimes(2);
     expect(invalidateSpy).toHaveBeenCalledWith({
       queryKey: ["revertPreview", VIDEO_ID, LANGUAGE_CODE, 1],
     });
+    expect(invalidateSpy).toHaveBeenCalledWith({
+      queryKey: editedSegmentsQueryKey(VIDEO_ID, LANGUAGE_CODE),
+    });
 
     invalidateSpy.mockRestore();
+  });
+  it("refetches the edited segments entry after a successful correction (Feature 126, FR-012)", async () => {
+    const editedKey = editedSegmentsQueryKey(VIDEO_ID, LANGUAGE_CODE);
+    queryClient.setQueryData(editedKey, { corrected: [], reverted: [], edited: [] });
+    mockedApiFetch.mockResolvedValueOnce(makeSubmitApiResponse());
+
+    const { result } = renderHook(() => useCorrectSegment(VIDEO_ID, LANGUAGE_CODE), {
+      wrapper: createWrapper(queryClient),
+    });
+    await act(async () => {
+      result.current.mutate({
+        segmentId: 1,
+        corrected_text: "text",
+        correction_type: "proper_noun",
+        correction_note: null,
+      });
+    });
+    await waitFor(() => expect(result.current.isSuccess).toBe(true));
+
+    expect(queryClient.getQueryState(editedKey)?.isInvalidated).toBe(true);
+  });
+
+  it("leaves the edited segments entry untouched when the correction fails", async () => {
+    const editedKey = editedSegmentsQueryKey(VIDEO_ID, LANGUAGE_CODE);
+    const edited = { corrected: [], reverted: [], edited: [] };
+    queryClient.setQueryData(editedKey, edited);
+    queryClient.setQueryData(
+      segmentsQueryKey(VIDEO_ID, LANGUAGE_CODE),
+      makeInfiniteData([makeSegmentListResponse([makeSegment()])])
+    );
+    mockedApiFetch.mockRejectedValueOnce(new Error("failure"));
+
+    const { result } = renderHook(() => useCorrectSegment(VIDEO_ID, LANGUAGE_CODE), {
+      wrapper: createWrapper(queryClient),
+    });
+    await act(async () => {
+      result.current.mutate({
+        segmentId: 1,
+        corrected_text: "text",
+        correction_type: "proper_noun",
+        correction_note: null,
+      });
+    });
+    await waitFor(() => expect(result.current.isError).toBe(true));
+
+    expect(queryClient.getQueryData(editedKey)).toBe(edited);
+    expect(queryClient.getQueryState(editedKey)?.isInvalidated).toBe(false);
+  });
+
+  it("a correction that fails while the edited list's first read is in flight still ends with a ready edited list", async () => {
+    let resolveEdited: (value: SegmentListResponse) => void = () => undefined;
+    mockedApiFetch.mockImplementation((endpoint: string) => {
+      if (endpoint.includes("edited_only=true")) {
+        return new Promise<SegmentListResponse>((resolve) => {
+          resolveEdited = resolve;
+        }) as never;
+      }
+      return Promise.reject(new Error("unexpected"));
+    });
+    const wrapper = createWrapper(queryClient);
+    const { result: edited } = renderHook(
+      () => useEditedSegments(VIDEO_ID, LANGUAGE_CODE),
+      { wrapper }
+    );
+    await waitFor(() => expect(mockedApiFetch).toHaveBeenCalledTimes(1));
+    queryClient.setQueryData(
+      segmentsQueryKey(VIDEO_ID, LANGUAGE_CODE),
+      makeInfiniteData([makeSegmentListResponse([makeSegment()])])
+    );
+
+    mockedApiFetch.mockImplementation((endpoint: string) => {
+      if (endpoint.includes("edited_only=true")) {
+        return Promise.resolve({
+          data: [],
+          pagination: { total: 0, limit: 200, offset: 0, has_more: false },
+        }) as never;
+      }
+      return Promise.reject(new Error("failure")) as never;
+    });
+    const { result } = renderHook(() => useCorrectSegment(VIDEO_ID, LANGUAGE_CODE), { wrapper });
+    await act(async () => {
+      result.current.mutate({ segmentId: 1, corrected_text: "text", correction_type: "proper_noun", correction_note: null });
+    });
+    await waitFor(() => expect(result.current.isError).toBe(true));
+    // The first read may have been dropped by the mutation; it must not stay loading.
+    await act(async () => {
+      resolveEdited({
+        data: [],
+        pagination: { total: 0, limit: 200, offset: 0, has_more: false },
+      });
+    });
+    await waitFor(() => expect(edited.current.status).toBe("ready"));
+  });
+
+  it("a correction that succeeds while the edited list's first read is in flight still ends with a ready edited list", async () => {
+    let resolveEdited: (value: SegmentListResponse) => void = () => undefined;
+    mockedApiFetch.mockImplementation((endpoint: string) => {
+      if (endpoint.includes("edited_only=true")) {
+        return new Promise<SegmentListResponse>((resolve) => {
+          resolveEdited = resolve;
+        }) as never;
+      }
+      return Promise.reject(new Error("unexpected"));
+    });
+    const wrapper = createWrapper(queryClient);
+    const { result: edited } = renderHook(
+      () => useEditedSegments(VIDEO_ID, LANGUAGE_CODE),
+      { wrapper }
+    );
+    await waitFor(() => expect(mockedApiFetch).toHaveBeenCalledTimes(1));
+    queryClient.setQueryData(
+      segmentsQueryKey(VIDEO_ID, LANGUAGE_CODE),
+      makeInfiniteData([makeSegmentListResponse([makeSegment()])])
+    );
+
+    mockedApiFetch.mockImplementation((endpoint: string) => {
+      if (endpoint.includes("edited_only=true")) {
+        return Promise.resolve({
+          data: [],
+          pagination: { total: 0, limit: 200, offset: 0, has_more: false },
+        }) as never;
+      }
+      return Promise.resolve(makeSubmitApiResponse()) as never;
+    });
+    const { result } = renderHook(() => useCorrectSegment(VIDEO_ID, LANGUAGE_CODE), { wrapper });
+    await act(async () => {
+      result.current.mutate({ segmentId: 1, corrected_text: "text", correction_type: "proper_noun", correction_note: null });
+    });
+    await waitFor(() => expect(result.current.isSuccess).toBe(true));
+    // The first read may have been dropped by the mutation; it must not stay loading.
+    await act(async () => {
+      resolveEdited({
+        data: [],
+        pagination: { total: 0, limit: 200, offset: 0, has_more: false },
+      });
+    });
+    await waitFor(() => expect(edited.current.status).toBe("ready"));
   });
 });

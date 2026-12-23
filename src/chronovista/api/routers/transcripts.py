@@ -267,6 +267,10 @@ async def get_transcript_segments(
     ),
     limit: int = Query(50, ge=1, le=200, description="Items per page"),
     offset: int = Query(0, ge=0, description="Pagination offset"),
+    edited_only: bool = Query(
+        False,
+        description="Only segments that are corrected or have correction history",
+    ),
     session: AsyncSession = Depends(get_db),
     transcript_repo: VideoTranscriptRepository = Depends(
         get_video_transcript_repository
@@ -295,6 +299,9 @@ async def get_transcript_segments(
         Items per page (1-200, default 50).
     offset : int
         Pagination offset (default 0).
+    edited_only : bool
+        Only segments that are corrected or have correction history, for the
+        transcript's step-through control (Feature 126). Default False: every segment.
     session : AsyncSession
         Database session from dependency.
 
@@ -324,6 +331,7 @@ async def get_transcript_segments(
         end_time=end_time,
         offset=offset,
         limit=limit,
+        edited_only=edited_only,
     )
 
     # Derive correction metadata for all segments in a single grouped query

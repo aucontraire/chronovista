@@ -16,7 +16,7 @@
  * General segment rendering, pagination, and virtualization are tested separately.
  */
 
-import { render, screen } from "@testing-library/react";
+import { fireEvent, render, screen } from "@testing-library/react";
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { act } from "react";
 import { TranscriptSegments } from "../TranscriptSegments";
@@ -145,6 +145,7 @@ function createDefaultHookReturn(segments: TranscriptSegment[] = []) {
 }
 
 describe("TranscriptSegments - Deep Link Navigation", () => {
+  let scrollToMock: ReturnType<typeof vi.fn>;
   let scrollIntoViewMock: ReturnType<typeof vi.fn>;
 
   beforeEach(() => {
@@ -153,9 +154,12 @@ describe("TranscriptSegments - Deep Link Navigation", () => {
     // Use fake timers with auto-advance to prevent waitFor deadlock
     vi.useFakeTimers({ shouldAdvanceTime: true });
 
-    // Mock scrollIntoView (happy-dom doesn't implement this)
+    // Mock scrollTo (happy-dom has no layout)
+    scrollToMock = vi.fn();
     scrollIntoViewMock = vi.fn();
     Element.prototype.scrollIntoView = scrollIntoViewMock as unknown as typeof Element.prototype.scrollIntoView;
+    // The list scrolls itself (scrollIntoView would also move the panel and window)
+    Element.prototype.scrollTo = scrollToMock as unknown as typeof Element.prototype.scrollTo;
 
     // Default mock implementations
     vi.mocked(useTranscriptSegments).mockReturnValue(createDefaultHookReturn());
@@ -163,7 +167,9 @@ describe("TranscriptSegments - Deep Link Navigation", () => {
   });
 
   afterEach(() => {
-    vi.runOnlyPendingTimers();
+    act(() => {
+      vi.runOnlyPendingTimers();
+    });
     vi.useRealTimers();
   });
 
@@ -189,11 +195,8 @@ describe("TranscriptSegments - Deep Link Navigation", () => {
         vi.advanceTimersByTime(50);
       });
 
-      // Verify scrollIntoView was called
-      expect(scrollIntoViewMock).toHaveBeenCalledWith({
-        behavior: "smooth",
-        block: "center",
-      });
+      // Verify the list was scrolled
+      expect(scrollToMock).toHaveBeenCalledWith({ top: 0, behavior: "smooth" });
     });
 
     it("should use smooth scroll behavior by default", () => {
@@ -216,7 +219,7 @@ describe("TranscriptSegments - Deep Link Navigation", () => {
         vi.advanceTimersByTime(50);
       });
 
-      expect(scrollIntoViewMock).toHaveBeenCalledWith(
+      expect(scrollToMock).toHaveBeenCalledWith(
         expect.objectContaining({ behavior: "smooth" })
       );
     });
@@ -241,8 +244,8 @@ describe("TranscriptSegments - Deep Link Navigation", () => {
         vi.advanceTimersByTime(50);
       });
 
-      expect(scrollIntoViewMock).toHaveBeenCalledWith(
-        expect.objectContaining({ block: "center" })
+      expect(scrollToMock).toHaveBeenCalledWith(
+        expect.objectContaining({ top: 0 })
       );
     });
 
@@ -265,7 +268,7 @@ describe("TranscriptSegments - Deep Link Navigation", () => {
         vi.advanceTimersByTime(200);
       });
 
-      expect(scrollIntoViewMock).not.toHaveBeenCalled();
+      expect(scrollToMock).not.toHaveBeenCalled();
     });
 
     it("should NOT scroll when targetSegmentId does not exist in segments", () => {
@@ -287,7 +290,7 @@ describe("TranscriptSegments - Deep Link Navigation", () => {
         vi.advanceTimersByTime(200);
       });
 
-      expect(scrollIntoViewMock).not.toHaveBeenCalled();
+      expect(scrollToMock).not.toHaveBeenCalled();
     });
 
     it("should NOT re-trigger scroll when segments change after initial navigation", () => {
@@ -311,7 +314,7 @@ describe("TranscriptSegments - Deep Link Navigation", () => {
       });
 
       // ScrollIntoView should be called once
-      expect(scrollIntoViewMock).toHaveBeenCalledTimes(1);
+      expect(scrollToMock).toHaveBeenCalledTimes(1);
 
       // Add more segments
       const moreSegments = createTestSegments(10);
@@ -334,7 +337,7 @@ describe("TranscriptSegments - Deep Link Navigation", () => {
       });
 
       // Should still be called only once (not re-triggered)
-      expect(scrollIntoViewMock).toHaveBeenCalledTimes(1);
+      expect(scrollToMock).toHaveBeenCalledTimes(1);
     });
 
     it("should NOT scroll when isLoading is true", () => {
@@ -357,7 +360,52 @@ describe("TranscriptSegments - Deep Link Navigation", () => {
         vi.advanceTimersByTime(200);
       });
 
+      expect(scrollToMock).not.toHaveBeenCalled();
+    });
+  });
+
+  describe("Standard list scrolls only the list", () => {
+    it("centres the target by scrolling the list, never via scrollIntoView (which moves ancestors and the window)", () => {
+      const segments = createTestSegments(40);
+      vi.mocked(useTranscriptSegments).mockReturnValue(createDefaultHookReturn(segments));
+
+      render(<TranscriptSegments videoId="test-video" languageCode="en" targetSegmentId={30} />);
+      act(() => {
+        vi.advanceTimersByTime(60);
+      });
+
+      expect(scrollToMock).toHaveBeenCalled();
       expect(scrollIntoViewMock).not.toHaveBeenCalled();
+    });
+
+    it("focuses the target without scrolling ancestors (preventScroll)", () => {
+      const segments = createTestSegments(40);
+      vi.mocked(useTranscriptSegments).mockReturnValue(createDefaultHookReturn(segments));
+      const focusSpy = vi.spyOn(HTMLElement.prototype, "focus");
+
+      render(<TranscriptSegments videoId="test-video" languageCode="en" targetSegmentId={30} />);
+      act(() => {
+        vi.advanceTimersByTime(300);
+      });
+
+      expect(focusSpy).toHaveBeenCalledWith({ preventScroll: true });
+      focusSpy.mockRestore();
+    });
+
+    it("does not pull focus back when the user moved it before the focus delay", () => {
+      const segments = createTestSegments(40);
+      vi.mocked(useTranscriptSegments).mockReturnValue(createDefaultHookReturn(segments));
+      const outside = document.createElement("button");
+      document.body.appendChild(outside);
+
+      render(<TranscriptSegments videoId="test-video" languageCode="en" targetSegmentId={30} />);
+      outside.focus();
+      act(() => {
+        vi.advanceTimersByTime(400);
+      });
+
+      expect(document.activeElement).toBe(outside);
+      outside.remove();
     });
   });
 
@@ -858,7 +906,7 @@ describe("TranscriptSegments - Deep Link Navigation", () => {
         vi.advanceTimersByTime(200);
       });
 
-      expect(scrollIntoViewMock).not.toHaveBeenCalled();
+      expect(scrollToMock).not.toHaveBeenCalled();
     });
 
     it("should handle component unmounting before cleanup completes", () => {
@@ -915,7 +963,7 @@ describe("TranscriptSegments - Deep Link Navigation", () => {
         vi.advanceTimersByTime(50);
       });
 
-      expect(scrollIntoViewMock).toHaveBeenCalled();
+      expect(scrollToMock).toHaveBeenCalled();
     });
 
     it("should NOT scroll when hasNextPage is true but segment not found", () => {
@@ -939,7 +987,7 @@ describe("TranscriptSegments - Deep Link Navigation", () => {
       });
 
       // Should not scroll (T013 will handle fetching until found)
-      expect(scrollIntoViewMock).not.toHaveBeenCalled();
+      expect(scrollToMock).not.toHaveBeenCalled();
     });
 
     it("should call onDeepLinkComplete when segment not found and no more pages", () => {
@@ -1074,7 +1122,7 @@ describe("TranscriptSegments - Deep Link Navigation", () => {
 
       // fetchNextPage should be called
       expect(mockFetchNextPage).toHaveBeenCalled();
-      expect(scrollIntoViewMock).not.toHaveBeenCalled();
+      expect(scrollToMock).not.toHaveBeenCalled();
 
       // Step 2: Simulate page loaded - target now available
       const expandedSegments = createTestSegments(10); // ids 1-10
@@ -1098,7 +1146,7 @@ describe("TranscriptSegments - Deep Link Navigation", () => {
       });
 
       // Should scroll to the found segment
-      expect(scrollIntoViewMock).toHaveBeenCalled();
+      expect(scrollToMock).toHaveBeenCalled();
     });
 
     it("should cap sequential fetches at 3 pages then attempt targeted seek", async () => {
@@ -1260,7 +1308,7 @@ describe("TranscriptSegments - Deep Link Navigation", () => {
       });
 
       // Should scroll to segment immediately
-      expect(scrollIntoViewMock).toHaveBeenCalled();
+      expect(scrollToMock).toHaveBeenCalled();
       // fetchNextPage should NOT be called (segment already found)
       expect(mockFetchNextPage).not.toHaveBeenCalled();
     });
@@ -1382,7 +1430,7 @@ describe("TranscriptSegments - Deep Link Navigation", () => {
       });
 
       // Should scroll to found segment
-      expect(scrollIntoViewMock).toHaveBeenCalled();
+      expect(scrollToMock).toHaveBeenCalled();
       // fetchNextPage should NOT be called again (segment found)
       expect(mockFetchNextPage).toHaveBeenCalledTimes(2);
       // onDeepLinkComplete should NOT be called yet (scroll is happening)
@@ -1469,7 +1517,7 @@ describe("TranscriptSegments - Deep Link Navigation", () => {
       });
 
       // Should scroll to segment id=2 (start_time=10, closest to 12)
-      expect(scrollIntoViewMock).toHaveBeenCalled();
+      expect(scrollToMock).toHaveBeenCalled();
       const highlightedElement = container.querySelector('[data-segment-id="2"]');
       expect(highlightedElement).toHaveClass("bg-yellow-100");
     });
@@ -1498,7 +1546,7 @@ describe("TranscriptSegments - Deep Link Navigation", () => {
       });
 
       // Should scroll to segment id=2 (start_time=30, diff=5 — closest to 25)
-      expect(scrollIntoViewMock).toHaveBeenCalled();
+      expect(scrollToMock).toHaveBeenCalled();
       const highlightedElement = container.querySelector('[data-segment-id="2"]');
       expect(highlightedElement).toHaveClass("bg-yellow-100");
     });
@@ -1599,7 +1647,7 @@ describe("TranscriptSegments - Deep Link Navigation", () => {
       });
 
       // Should scroll to segment id=3 (start_time=10, diff=2 — closest to 12)
-      expect(scrollIntoViewMock).toHaveBeenCalled();
+      expect(scrollToMock).toHaveBeenCalled();
       const highlightedElement = container.querySelector('[data-segment-id="3"]');
       expect(highlightedElement).toHaveClass("bg-yellow-100");
     });
@@ -1627,7 +1675,7 @@ describe("TranscriptSegments - Deep Link Navigation", () => {
       });
 
       // Should scroll to segment id=1 (start_time=5, closest to 0)
-      expect(scrollIntoViewMock).toHaveBeenCalled();
+      expect(scrollToMock).toHaveBeenCalled();
       const highlightedElement = container.querySelector('[data-segment-id="1"]');
       expect(highlightedElement).toHaveClass("bg-yellow-100");
     });
@@ -1655,7 +1703,7 @@ describe("TranscriptSegments - Deep Link Navigation", () => {
 
       // Should NOT be called (segments.length === 0 guard returns early)
       expect(onDeepLinkComplete).not.toHaveBeenCalled();
-      expect(scrollIntoViewMock).not.toHaveBeenCalled();
+      expect(scrollToMock).not.toHaveBeenCalled();
     });
 
     it("should handle timestamp exactly matching a segment start_time", () => {
@@ -1681,7 +1729,7 @@ describe("TranscriptSegments - Deep Link Navigation", () => {
       });
 
       // Should scroll to segment id=1 (exact match, diff=0)
-      expect(scrollIntoViewMock).toHaveBeenCalled();
+      expect(scrollToMock).toHaveBeenCalled();
       const highlightedElement = container.querySelector('[data-segment-id="1"]');
       expect(highlightedElement).toHaveClass("bg-yellow-100");
     });
@@ -1793,7 +1841,7 @@ describe("TranscriptSegments - Deep Link Navigation", () => {
         vi.advanceTimersByTime(50);
       });
 
-      expect(scrollIntoViewMock).toHaveBeenCalledTimes(1);
+      expect(scrollToMock).toHaveBeenCalledTimes(1);
 
       // Collapse panel (abort)
       rerender(
@@ -1824,7 +1872,7 @@ describe("TranscriptSegments - Deep Link Navigation", () => {
       });
 
       // Should NOT trigger another scroll (still 1 from earlier)
-      expect(scrollIntoViewMock).toHaveBeenCalledTimes(1);
+      expect(scrollToMock).toHaveBeenCalledTimes(1);
       // onDeepLinkComplete should NOT be called again (still 1 from collapse)
       expect(onDeepLinkComplete).toHaveBeenCalledTimes(1);
     });
@@ -1899,6 +1947,450 @@ describe("TranscriptSegments - Deep Link Navigation", () => {
       // Announcement should be cleared (removed)
       announcement = container.querySelector('[aria-live="polite"][aria-atomic="true"]');
       expect(announcement).toBeNull();
+    });
+  });
+
+  // Feature 126 (research R5): the jump is repeatable for the segment-state step
+  describe("step target", () => {
+    const rowOf = (container: HTMLElement, id: number) =>
+      container.querySelector(`[data-segment-id="${id}"]`);
+
+    it("scrolls to and highlights a loaded target at once, without announcing or focusing it", () => {
+      vi.mocked(useTranscriptSegments).mockReturnValue(
+        createDefaultHookReturn(createTestSegments(10))
+      );
+      const { container } = render(
+        <TranscriptSegments
+          videoId="test-video"
+          languageCode="en"
+          stepTarget={{ segmentId: 4, startTime: 15, seq: 1 }}
+        />
+      );
+
+      act(() => {
+        vi.advanceTimersByTime(300);
+      });
+
+      expect(scrollToMock).toHaveBeenCalledWith({ top: 0, behavior: "smooth" });
+      expect(rowOf(container, 4)?.className).toContain("bg-yellow-100");
+      expect(screen.queryByText(/Navigated to matched transcript segment/)).toBeNull();
+      expect(document.activeElement).not.toBe(rowOf(container, 4));
+    });
+
+    it("scrolls instantly under reduced motion", () => {
+      vi.mocked(usePrefersReducedMotion).mockReturnValue(true);
+      vi.mocked(useTranscriptSegments).mockReturnValue(
+        createDefaultHookReturn(createTestSegments(10))
+      );
+      render(
+        <TranscriptSegments
+          videoId="test-video"
+          languageCode="en"
+          stepTarget={{ segmentId: 4, startTime: 15, seq: 1 }}
+        />
+      );
+      act(() => {
+        vi.advanceTimersByTime(60);
+      });
+      expect(scrollToMock).toHaveBeenCalledWith({ top: 0, behavior: "auto" });
+    });
+
+    it("keeps the highlight past 3 seconds and never calls onDeepLinkComplete", () => {
+      const onDeepLinkComplete = vi.fn();
+      vi.mocked(useTranscriptSegments).mockReturnValue(
+        createDefaultHookReturn(createTestSegments(10))
+      );
+      const { container } = render(
+        <TranscriptSegments
+          videoId="test-video"
+          languageCode="en"
+          onDeepLinkComplete={onDeepLinkComplete}
+          stepTarget={{ segmentId: 4, startTime: 15, seq: 1 }}
+        />
+      );
+      act(() => {
+        vi.advanceTimersByTime(10_000);
+      });
+      expect(rowOf(container, 4)?.className).toContain("bg-yellow-100");
+      expect(onDeepLinkComplete).not.toHaveBeenCalled();
+    });
+
+    it("goes straight to the targeted seek when the id is not loaded (no page probe first)", async () => {
+      const fetchNextPage = vi.fn();
+      const seekToTimestamp = vi.fn().mockResolvedValue(true);
+      vi.mocked(useTranscriptSegments).mockReturnValue({
+        ...createDefaultHookReturn(createTestSegments(5)),
+        hasNextPage: true,
+        fetchNextPage,
+        seekToTimestamp,
+      });
+      render(
+        <TranscriptSegments
+          videoId="test-video"
+          languageCode="en"
+          stepTarget={{ segmentId: 999, startTime: 4000, seq: 1 }}
+        />
+      );
+      expect(seekToTimestamp).toHaveBeenCalledTimes(1);
+      expect(seekToTimestamp).toHaveBeenCalledWith(4000);
+      expect(fetchNextPage).not.toHaveBeenCalled();
+      await act(async () => {
+        await Promise.resolve();
+      });
+    });
+
+    it("lands on the exact id once the seek has loaded it", async () => {
+      const seekToTimestamp = vi.fn().mockResolvedValue(true);
+      const onStepMiss = vi.fn();
+      vi.mocked(useTranscriptSegments).mockReturnValue({
+        ...createDefaultHookReturn(createTestSegments(5)),
+        hasNextPage: true,
+        seekToTimestamp,
+      });
+      const props = {
+        videoId: "test-video",
+        languageCode: "en",
+        onStepMiss,
+        stepTarget: { segmentId: 60, startTime: 295, seq: 1 },
+      };
+      const { container, rerender } = render(<TranscriptSegments {...props} />);
+
+      // The seek replaces the loaded window with one that holds the target
+      const window = Array.from({ length: 10 }, (_, i) =>
+        createTestSegment({ id: 56 + i, text: `Window ${56 + i}`, start_time: (55 + i) * 5 })
+      );
+      vi.mocked(useTranscriptSegments).mockReturnValue({
+        ...createDefaultHookReturn(window),
+        hasNextPage: true,
+        seekToTimestamp,
+      });
+      await act(async () => {
+        rerender(<TranscriptSegments {...props} />);
+        await Promise.resolve();
+      });
+      act(() => {
+        vi.advanceTimersByTime(300);
+      });
+
+      expect(rowOf(container, 60)?.className).toContain("bg-yellow-100");
+      expect(onStepMiss).not.toHaveBeenCalled();
+    });
+
+    it("re-arms on a new seq: the highlight moves to the new target", () => {
+      vi.mocked(useTranscriptSegments).mockReturnValue(
+        createDefaultHookReturn(createTestSegments(10))
+      );
+      const base = { videoId: "test-video", languageCode: "en" };
+      const { container, rerender } = render(
+        <TranscriptSegments {...base} stepTarget={{ segmentId: 2, startTime: 5, seq: 1 }} />
+      );
+      expect(rowOf(container, 2)?.className).toContain("bg-yellow-100");
+
+      rerender(
+        <TranscriptSegments {...base} stepTarget={{ segmentId: 8, startTime: 35, seq: 2 }} />
+      );
+      expect(rowOf(container, 8)?.className).toContain("bg-yellow-100");
+      expect(rowOf(container, 2)?.className).not.toContain("bg-yellow-100");
+
+      // The same segment again with a new seq scrolls again
+      act(() => {
+        vi.advanceTimersByTime(60);
+      });
+      scrollToMock.mockClear();
+      rerender(
+        <TranscriptSegments {...base} stepTarget={{ segmentId: 8, startTime: 35, seq: 3 }} />
+      );
+      act(() => {
+        vi.advanceTimersByTime(60);
+      });
+      expect(scrollToMock).toHaveBeenCalledTimes(1);
+    });
+
+    it("removes the highlight when the target is cleared", () => {
+      vi.mocked(useTranscriptSegments).mockReturnValue(
+        createDefaultHookReturn(createTestSegments(10))
+      );
+      const base = { videoId: "test-video", languageCode: "en" };
+      const { container, rerender } = render(
+        <TranscriptSegments {...base} stepTarget={{ segmentId: 2, startTime: 5, seq: 1 }} />
+      );
+      rerender(<TranscriptSegments {...base} stepTarget={null} />);
+      expect(rowOf(container, 2)?.className).not.toContain("bg-yellow-100");
+    });
+
+    it("reports a miss and highlights no neighbour when the id is absent after the seek", async () => {
+      const seekToTimestamp = vi.fn().mockResolvedValue(true);
+      const onStepMiss = vi.fn();
+      vi.mocked(useTranscriptSegments).mockReturnValue({
+        ...createDefaultHookReturn(createTestSegments(10)),
+        hasNextPage: true,
+        seekToTimestamp,
+      });
+      const props = {
+        videoId: "test-video",
+        languageCode: "en",
+        onStepMiss,
+        // start time 22 is inside the loaded window, but no segment 777 exists
+        stepTarget: { segmentId: 777, startTime: 22, seq: 1 },
+      };
+      const { container, rerender } = render(<TranscriptSegments {...props} />);
+      expect(seekToTimestamp).toHaveBeenCalledWith(22);
+
+      await act(async () => {
+        rerender(<TranscriptSegments {...props} />);
+        await Promise.resolve();
+      });
+      act(() => {
+        vi.advanceTimersByTime(300);
+      });
+
+      expect(onStepMiss).toHaveBeenCalledTimes(1);
+      expect(onStepMiss).toHaveBeenCalledWith(777);
+      expect(container.querySelector(".bg-yellow-100")).toBeNull();
+    });
+
+    it("does not report a miss when the targeted seek itself failed", async () => {
+      const seekToTimestamp = vi.fn().mockResolvedValue(false);
+      const onStepMiss = vi.fn();
+      vi.mocked(useTranscriptSegments).mockReturnValue({
+        ...createDefaultHookReturn(createTestSegments(5)),
+        hasNextPage: true,
+        seekToTimestamp,
+      });
+      const props = {
+        videoId: "test-video",
+        languageCode: "en",
+        onStepMiss,
+        stepTarget: { segmentId: 777, startTime: 900, seq: 1 },
+      };
+      const { rerender } = render(<TranscriptSegments {...props} />);
+      await act(async () => {
+        rerender(<TranscriptSegments {...props} />);
+        await Promise.resolve();
+      });
+      expect(onStepMiss).not.toHaveBeenCalled();
+    });
+
+    it("leaves the URL deep link's 3 s highlight and completion callback unchanged", () => {
+      const onDeepLinkComplete = vi.fn();
+      vi.mocked(useTranscriptSegments).mockReturnValue(
+        createDefaultHookReturn(createTestSegments(10))
+      );
+      const { container } = render(
+        <TranscriptSegments
+          videoId="test-video"
+          languageCode="en"
+          targetSegmentId={3}
+          onDeepLinkComplete={onDeepLinkComplete}
+        />
+      );
+      act(() => {
+        vi.advanceTimersByTime(60);
+      });
+      expect(rowOf(container, 3)?.className).toContain("bg-yellow-100");
+      act(() => {
+        vi.advanceTimersByTime(3000);
+      });
+      expect(rowOf(container, 3)?.className).not.toContain("bg-yellow-100");
+      expect(onDeepLinkComplete).toHaveBeenCalledTimes(1);
+    });
+
+    it("waits for an in-flight earlier-page fetch before seeking", async () => {
+      const seekToTimestamp = vi.fn().mockResolvedValue(true);
+      const props = {
+        videoId: "test-video",
+        languageCode: "en",
+        stepTarget: { segmentId: 999, startTime: 4000, seq: 1 },
+      };
+      vi.mocked(useTranscriptSegments).mockReturnValue({
+        ...createDefaultHookReturn(createTestSegments(5)),
+        hasNextPage: true,
+        isFetchingPreviousPage: true,
+        seekToTimestamp,
+      });
+      const { rerender } = render(<TranscriptSegments {...props} />);
+      expect(seekToTimestamp).not.toHaveBeenCalled();
+
+      vi.mocked(useTranscriptSegments).mockReturnValue({
+        ...createDefaultHookReturn(createTestSegments(5)),
+        hasNextPage: true,
+        isFetchingPreviousPage: false,
+        seekToTimestamp,
+      });
+      rerender(<TranscriptSegments {...props} />);
+      expect(seekToTimestamp).toHaveBeenCalledTimes(1);
+      await act(async () => {
+        await Promise.resolve();
+      });
+    });
+
+    it("fetches no further pages by scrolling while a step's seek is in flight", async () => {
+      let resolveSeek: (v: boolean) => void = () => {};
+      const seekToTimestamp = vi.fn(
+        () => new Promise<boolean>((resolve) => (resolveSeek = resolve))
+      );
+      const fetchNextPage = vi.fn();
+      const fetchPreviousPage = vi.fn();
+      vi.mocked(useTranscriptSegments).mockReturnValue({
+        ...createDefaultHookReturn(createTestSegments(5)),
+        hasNextPage: true,
+        hasPreviousPage: true,
+        fetchNextPage,
+        fetchPreviousPage,
+        seekToTimestamp,
+      });
+      render(
+        <TranscriptSegments
+          videoId="test-video"
+          languageCode="en"
+          stepTarget={{ segmentId: 999, startTime: 4000, seq: 1 }}
+        />
+      );
+      expect(seekToTimestamp).toHaveBeenCalledTimes(1);
+
+      // Near both ends of the list, as a scroll event would find it
+      fireEvent.scroll(screen.getByRole("region", { name: "Transcript segments" }));
+      expect(fetchNextPage).not.toHaveBeenCalled();
+      expect(fetchPreviousPage).not.toHaveBeenCalled();
+
+      act(() => resolveSeek(true));
+      await act(async () => {
+        await Promise.resolve();
+      });
+    });
+
+    it("holds a step until a pending URL deep link has completed", () => {
+      const seekToTimestamp = vi.fn().mockResolvedValue(true);
+      vi.mocked(useTranscriptSegments).mockReturnValue({
+        ...createDefaultHookReturn(createTestSegments(10)),
+        seekToTimestamp,
+      });
+      const props = {
+        videoId: "test-video",
+        languageCode: "en",
+        targetSegmentId: 3,
+      };
+      const { container, rerender } = render(
+        <TranscriptSegments {...props} stepTarget={{ segmentId: 8, startTime: 35, seq: 1 }} />
+      );
+      act(() => {
+        vi.advanceTimersByTime(250);
+      });
+      // The deep link owns the highlight and focus; the step has not run
+      expect(rowOf(container, 3)?.className).toContain("bg-yellow-100");
+      expect(rowOf(container, 8)?.className).not.toContain("bg-yellow-100");
+
+      act(() => {
+        vi.advanceTimersByTime(3000);
+      });
+      rerender(
+        <TranscriptSegments {...props} stepTarget={{ segmentId: 8, startTime: 35, seq: 1 }} />
+      );
+      expect(rowOf(container, 8)?.className).toContain("bg-yellow-100");
+    });
+
+    it("clears the step highlight and reports when the targeted seek failed", async () => {
+      const onStepSeekFailed = vi.fn();
+      const seekToTimestamp = vi.fn().mockResolvedValue(false);
+      vi.mocked(useTranscriptSegments).mockReturnValue({
+        ...createDefaultHookReturn(createTestSegments(5)),
+        hasNextPage: true,
+        seekToTimestamp,
+      });
+      const base = { videoId: "test-video", languageCode: "en", onStepSeekFailed };
+      const { container, rerender } = render(
+        <TranscriptSegments {...base} stepTarget={{ segmentId: 2, startTime: 5, seq: 1 }} />
+      );
+      expect(rowOf(container, 2)?.className).toContain("bg-yellow-100");
+      rerender(
+        <TranscriptSegments {...base} stepTarget={{ segmentId: 999, startTime: 4000, seq: 2 }} />
+      );
+      await act(async () => {
+        await Promise.resolve();
+      });
+      expect(onStepSeekFailed).toHaveBeenCalledWith(999);
+      expect(container.querySelector(".bg-yellow-100")).toBeNull();
+    });
+
+    it("a reposition highlights a loaded segment without scrolling", () => {
+      vi.mocked(useTranscriptSegments).mockReturnValue(
+        createDefaultHookReturn(createTestSegments(10))
+      );
+      const { container } = render(
+        <TranscriptSegments
+          videoId="test-video"
+          languageCode="en"
+          stepTarget={{ segmentId: 4, startTime: 15, seq: 1, reveal: false }}
+        />
+      );
+      act(() => {
+        vi.advanceTimersByTime(500);
+      });
+      expect(rowOf(container, 4)?.className).toContain("bg-yellow-100");
+      expect(scrollToMock).not.toHaveBeenCalled();
+    });
+
+    it("a reposition onto a segment that is not loaded seeks no page, reports no miss and highlights nothing", async () => {
+      const seekToTimestamp = vi.fn().mockResolvedValue(true);
+      const fetchNextPage = vi.fn();
+      const onStepMiss = vi.fn();
+      vi.mocked(useTranscriptSegments).mockReturnValue({
+        ...createDefaultHookReturn(createTestSegments(5)),
+        hasNextPage: true,
+        fetchNextPage,
+        seekToTimestamp,
+      });
+      const props = { videoId: "test-video", languageCode: "en", onStepMiss };
+      const { container, rerender } = render(
+        <TranscriptSegments {...props} stepTarget={{ segmentId: 2, startTime: 5, seq: 1 }} />
+      );
+      expect(rowOf(container, 2)?.className).toContain("bg-yellow-100");
+      act(() => {
+        vi.advanceTimersByTime(300); // let the first step's own scroll happen
+      });
+      scrollToMock.mockClear();
+
+      rerender(
+        <TranscriptSegments
+          {...props}
+          stepTarget={{ segmentId: 999, startTime: 4000, seq: 2, reveal: false }}
+        />
+      );
+      await act(async () => {
+        await Promise.resolve();
+        vi.advanceTimersByTime(500);
+      });
+      expect(seekToTimestamp).not.toHaveBeenCalled();
+      expect(onStepMiss).not.toHaveBeenCalled();
+      expect(scrollToMock).not.toHaveBeenCalled();
+      expect(container.querySelector(".bg-yellow-100")).toBeNull();
+
+      // The next step jumps normally
+      rerender(
+        <TranscriptSegments {...props} stepTarget={{ segmentId: 999, startTime: 4000, seq: 3 }} />
+      );
+      expect(seekToTimestamp).toHaveBeenCalledWith(4000);
+      await act(async () => {
+        await Promise.resolve();
+      });
+    });
+
+    it("reports when a segment is open for inline editing", () => {
+      const onEditBusyChange = vi.fn();
+      vi.mocked(useTranscriptSegments).mockReturnValue(
+        createDefaultHookReturn(createTestSegments(3))
+      );
+      render(
+        <TranscriptSegments
+          videoId="test-video"
+          languageCode="en"
+          onEditBusyChange={onEditBusyChange}
+        />
+      );
+      expect(onEditBusyChange).toHaveBeenLastCalledWith(false);
+
+      fireEvent.click(screen.getByRole("button", { name: /edit segment 1/i }));
+      expect(onEditBusyChange).toHaveBeenLastCalledWith(true);
     });
   });
 });

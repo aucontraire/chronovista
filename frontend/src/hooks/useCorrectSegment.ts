@@ -18,6 +18,7 @@ import {
 } from "@tanstack/react-query";
 
 import { apiFetch } from "../api/config";
+import { editedSegmentsQueryKey } from "./useEditedSegments";
 import { revertPreviewQueryKey } from "./useRevertPreview";
 import { segmentsQueryKey } from "./useTranscriptSegments";
 import type { SegmentListResponse } from "../types/transcript";
@@ -111,7 +112,9 @@ export function useCorrectSegment(
 
     onMutate: async (variables: CorrectSegmentVariables) => {
       // Cancel any in-flight segment queries to prevent cache overwrites
-      await queryClient.cancelQueries({ queryKey });
+      // Exact: the optimistic patch touches only this list. A prefix cancel would also
+      // cancel an in-flight first read of the edited list, which nothing refetches.
+      await queryClient.cancelQueries({ queryKey, exact: true });
 
       // Snapshot current cache before applying the optimistic update
       const previousData =
@@ -154,8 +157,9 @@ export function useCorrectSegment(
       if (context?.previousData !== undefined) {
         queryClient.setQueryData(queryKey, context.previousData);
       }
-      // Invalidate to ensure cache is consistent with server state
-      queryClient.invalidateQueries({ queryKey });
+      // Invalidate to ensure cache is consistent with server state. Exact: the edited
+      // segments entry is nested under this key and a failed write changes nothing there.
+      queryClient.invalidateQueries({ queryKey, exact: true });
     },
 
     onSuccess: (response, variables) => {
@@ -163,6 +167,11 @@ export function useCorrectSegment(
       // Where the next revert lands has changed (Feature 125, FR-008)
       queryClient.invalidateQueries({
         queryKey: revertPreviewQueryKey(videoId, languageCode, variables.segmentId),
+      });
+      // Counts and the filter's rows change only once the server confirms (Feature 126, FR-012):
+      // refetch rather than patch.
+      queryClient.invalidateQueries({
+        queryKey: editedSegmentsQueryKey(videoId, languageCode),
       });
 
       const { segment_state, correction } = response.data;

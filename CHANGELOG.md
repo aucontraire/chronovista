@@ -7,6 +7,40 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.141.0] - 2026-12-19
+
+Find the segments you corrected or reverted in a transcript, without scrolling through it.
+
+### Added
+
+- **Step through corrected and reverted segments** ([#463](https://github.com/aucontraire/chronovista/issues/463)).
+  The transcript toolbar shows **Corrected (N)**, **Reverted (N)** and, when there are both, **Edited (N)**, as soon as
+  the transcript opens. Choose one to jump to the first match at or after where you are reading; **Next** and
+  **Previous** step through the rest in transcript order, with the full transcript in place around each one. The video
+  follows a step if it is playing (and keeps playing) or paused (and stays paused); it is never started. The counts
+  follow your corrections and reverts without a reload. Keyboard (Enter, Shift+Enter, Escape) and screen-reader
+  announcements are covered. See
+  [Finding your corrections in a transcript](https://aucontraire.github.io/chronovista/user-guide/corrections/#finding-your-corrections-in-a-transcript).
+- **`edited_only` on `GET /api/v1/videos/{id}/transcript/segments`.** When `true`, lists only segments that are
+  corrected or have correction history. Optional and additive: without it every response is unchanged.
+
+### Fixed
+
+- **The transcript panel no longer re-renders in a loop.** The list of loaded segments was rebuilt on every render and
+  handed back to the panel, which re-rendered the page again, continuously, while a transcript was open. It is now
+  rebuilt only when the segments change.
+- **Links to a segment in the first minutes of a video now land on it.** A link into a transcript (from search, or any
+  `?seg=` link) whose segment was in the first page of the transcript left the panel at the top. The jump ran before
+  the transcript list had attached to its scroll area, and the list then scrolled back to the top. The jump now waits
+  until the list is ready, and is made by the list itself, so it also lands centred rather than a few rows too high.
+- **The transcript panel no longer scrolls itself or the page.** Its parts did not fit its height, so a jump to a
+  segment also scrolled the panel, hiding the language and view tabs, and could scroll the page. The panel's parts now
+  fit by construction, the segment list is the only thing that scrolls, and every jump scrolls only that list.
+
+### Upgrade
+
+No migration and no data change. Rebuild the app container.
+
 ## [0.140.0] - 2026-12-18
 
 A revert now works like a text editor's Undo: each one steps back one correction, until the

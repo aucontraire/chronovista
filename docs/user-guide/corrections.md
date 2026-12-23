@@ -242,6 +242,34 @@ A segment reverted all the way back reads its original text, so it no longer sho
 If a segment's history was written before 0.140.0 and needs repair, the revert is refused and the page tells you to run
 [`chronovista corrections repair-history`](data-audit.md#repair-correction-history) once.
 
+### Finding your corrections in a transcript
+
+A long transcript can hold a handful of corrected segments among thousands. On the video page, the transcript toolbar
+shows how many there are, below the search box, as soon as the transcript opens:
+
+**Corrected (3)** · **Reverted (1)** · **Edited (4)**
+
+- **Corrected**: a correction is in effect.
+- **Reverted**: corrected, then reverted all the way back to the original (the grey **Reverted** badge).
+- **Edited**: both together, in transcript order. It appears only when the transcript has both kinds.
+
+Choose one and the transcript jumps to the first match at or after where you are reading, and highlights it; the full
+transcript stays in place around it. **Next** and **Previous** step through the rest and wrap around at either end, and a
+counter says where you are, for example **2 of 3**. Choose the same button again to stop.
+
+- **Keyboard.** Tab reaches the buttons after the search box. Press Enter on the chosen button again to go to the next
+  match, Shift+Enter for the previous one, and Escape to stop.
+- **The video.** If the video is playing, it moves to the segment you step to and keeps playing; if it is paused, it moves
+  there and stays paused. A video that has not started, or has ended, is not moved, and with **Follow playback** off a
+  step only scrolls.
+- **Search.** Stepping and text search are one at a time: choosing a button clears the search, and typing a search
+  clears the button.
+- **While you edit.** The counts follow your corrections and reverts as soon as they are saved, without a reload. The
+  buttons are paused while a segment is open for editing or a revert is being confirmed.
+
+If the counts cannot be loaded, the toolbar says **Edit counts unavailable** with a **Retry** button; it never shows a
+count of 0 for a transcript it could not read.
+
 ### Basic Revert
 
 `batch-revert` finds segments whose corrected text matches the pattern and steps each of them back one correction, as a

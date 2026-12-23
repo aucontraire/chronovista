@@ -341,7 +341,7 @@ describe("TranscriptSegments - Search Navigation Scrolling", () => {
   });
 
   describe("Standard (non-virtualized) list", () => {
-    it("scrolls to and highlights the active match via scrollIntoView", () => {
+    it("scrolls to and highlights the active match by scrolling the list", () => {
       // Fewer than 50 segments stays under the virtualization threshold.
       const segments = createTestSegments(30);
       const targetIndex = 25;
@@ -357,9 +357,9 @@ describe("TranscriptSegments - Search Navigation Scrolling", () => {
         createDefaultHookReturn(segments)
       );
 
-      const scrollIntoViewMock = vi.fn();
-      Element.prototype.scrollIntoView =
-        scrollIntoViewMock as unknown as typeof Element.prototype.scrollIntoView;
+      const scrollToMock = vi.fn();
+      Element.prototype.scrollTo =
+        scrollToMock as unknown as typeof Element.prototype.scrollTo;
 
       const { container } = render(
         <TranscriptSegments
@@ -369,8 +369,8 @@ describe("TranscriptSegments - Search Navigation Scrolling", () => {
         />
       );
 
-      expect(scrollIntoViewMock).toHaveBeenCalledWith(
-        expect.objectContaining({ block: "center" })
+      expect(scrollToMock).toHaveBeenCalledWith(
+        expect.objectContaining({ top: 0 })
       );
 
       const targetRow = container.querySelector(
@@ -383,16 +383,16 @@ describe("TranscriptSegments - Search Navigation Scrolling", () => {
       expect(scrollToIndexMock).not.toHaveBeenCalled();
     });
 
-    it("does not call scrollIntoView again when the active index is unchanged", () => {
+    it("does not scroll again when the active index is unchanged", () => {
       const segments = createTestSegments(30);
 
       vi.mocked(useTranscriptSegments).mockReturnValue(
         createDefaultHookReturn(segments)
       );
 
-      const scrollIntoViewMock = vi.fn();
-      Element.prototype.scrollIntoView =
-        scrollIntoViewMock as unknown as typeof Element.prototype.scrollIntoView;
+      const scrollToMock = vi.fn();
+      Element.prototype.scrollTo =
+        scrollToMock as unknown as typeof Element.prototype.scrollTo;
 
       const { rerender } = render(
         <TranscriptSegments
@@ -402,7 +402,7 @@ describe("TranscriptSegments - Search Navigation Scrolling", () => {
         />
       );
 
-      expect(scrollIntoViewMock).toHaveBeenCalledTimes(1);
+      expect(scrollToMock).toHaveBeenCalledTimes(1);
 
       act(() => {
         rerender(
@@ -419,7 +419,7 @@ describe("TranscriptSegments - Search Navigation Scrolling", () => {
         );
       });
 
-      expect(scrollIntoViewMock).toHaveBeenCalledTimes(1);
+      expect(scrollToMock).toHaveBeenCalledTimes(1);
     });
   });
 });

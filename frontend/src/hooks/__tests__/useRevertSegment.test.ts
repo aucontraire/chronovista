@@ -16,6 +16,7 @@ import React from "react";
 
 import { apiFetch } from "../../api/config";
 import { useRevertSegment } from "../useRevertSegment";
+import { editedSegmentsQueryKey, useEditedSegments } from "../useEditedSegments";
 import { segmentsQueryKey } from "../useTranscriptSegments";
 import type { SegmentListResponse, TranscriptSegment } from "../../types/transcript";
 import type { CorrectionRevertResponse } from "../../types/corrections";
@@ -315,6 +316,7 @@ describe("useRevertSegment", () => {
 
     expect(invalidateSpy).toHaveBeenCalledWith({
       queryKey: qKey,
+      exact: true,
     });
 
     invalidateSpy.mockRestore();
@@ -335,5 +337,133 @@ describe("useRevertSegment", () => {
     expect(invalidateSpy).toHaveBeenCalledWith({
       queryKey: ["revertPreview", VIDEO_ID, LANGUAGE_CODE, 1],
     });
+  });
+
+  it("refetches the edited segments entry after a successful revert (Feature 126, FR-012)", async () => {
+    const editedKey = editedSegmentsQueryKey(VIDEO_ID, LANGUAGE_CODE);
+    queryClient.setQueryData(editedKey, { corrected: [], reverted: [], edited: [] });
+    mockedApiFetch.mockResolvedValueOnce(makeRevertApiResponse());
+
+    const { result } = renderHook(() => useRevertSegment(VIDEO_ID, LANGUAGE_CODE), {
+      wrapper: createWrapper(queryClient),
+    });
+    await act(async () => {
+      result.current.mutate({ segmentId: 1 });
+    });
+    await waitFor(() => expect(result.current.isSuccess).toBe(true));
+
+    expect(queryClient.getQueryState(editedKey)?.isInvalidated).toBe(true);
+  });
+
+  it("leaves the edited segments entry untouched when the revert fails", async () => {
+    const editedKey = editedSegmentsQueryKey(VIDEO_ID, LANGUAGE_CODE);
+    const edited = { corrected: [], reverted: [], edited: [] };
+    queryClient.setQueryData(editedKey, edited);
+    queryClient.setQueryData(
+      segmentsQueryKey(VIDEO_ID, LANGUAGE_CODE),
+      makeInfiniteData([makeSegmentListResponse([])])
+    );
+    mockedApiFetch.mockRejectedValueOnce(new Error("Revert failed"));
+
+    const { result } = renderHook(() => useRevertSegment(VIDEO_ID, LANGUAGE_CODE), {
+      wrapper: createWrapper(queryClient),
+    });
+    await act(async () => {
+      result.current.mutate({ segmentId: 1 });
+    });
+    await waitFor(() => expect(result.current.isError).toBe(true));
+
+    expect(queryClient.getQueryData(editedKey)).toBe(edited);
+    expect(queryClient.getQueryState(editedKey)?.isInvalidated).toBe(false);
+  });
+
+  it("a revert that fails while the edited list's first read is in flight still ends with a ready edited list", async () => {
+    let resolveEdited: (value: SegmentListResponse) => void = () => undefined;
+    mockedApiFetch.mockImplementation((endpoint: string) => {
+      if (endpoint.includes("edited_only=true")) {
+        return new Promise<SegmentListResponse>((resolve) => {
+          resolveEdited = resolve;
+        }) as never;
+      }
+      return Promise.reject(new Error("unexpected"));
+    });
+    const wrapper = createWrapper(queryClient);
+    const { result: edited } = renderHook(
+      () => useEditedSegments(VIDEO_ID, LANGUAGE_CODE),
+      { wrapper }
+    );
+    await waitFor(() => expect(mockedApiFetch).toHaveBeenCalledTimes(1));
+    queryClient.setQueryData(
+      segmentsQueryKey(VIDEO_ID, LANGUAGE_CODE),
+      makeInfiniteData([makeSegmentListResponse([makeSegment()])])
+    );
+
+    mockedApiFetch.mockImplementation((endpoint: string) => {
+      if (endpoint.includes("edited_only=true")) {
+        return Promise.resolve({
+          data: [],
+          pagination: { total: 0, limit: 200, offset: 0, has_more: false },
+        }) as never;
+      }
+      return Promise.reject(new Error("failure")) as never;
+    });
+    const { result } = renderHook(() => useRevertSegment(VIDEO_ID, LANGUAGE_CODE), { wrapper });
+    await act(async () => {
+      result.current.mutate({ segmentId: 1 });
+    });
+    await waitFor(() => expect(result.current.isError).toBe(true));
+    // The first read may have been dropped by the mutation; it must not stay loading.
+    await act(async () => {
+      resolveEdited({
+        data: [],
+        pagination: { total: 0, limit: 200, offset: 0, has_more: false },
+      });
+    });
+    await waitFor(() => expect(edited.current.status).toBe("ready"));
+  });
+
+  it("a revert that succeeds while the edited list's first read is in flight still ends with a ready edited list", async () => {
+    let resolveEdited: (value: SegmentListResponse) => void = () => undefined;
+    mockedApiFetch.mockImplementation((endpoint: string) => {
+      if (endpoint.includes("edited_only=true")) {
+        return new Promise<SegmentListResponse>((resolve) => {
+          resolveEdited = resolve;
+        }) as never;
+      }
+      return Promise.reject(new Error("unexpected"));
+    });
+    const wrapper = createWrapper(queryClient);
+    const { result: edited } = renderHook(
+      () => useEditedSegments(VIDEO_ID, LANGUAGE_CODE),
+      { wrapper }
+    );
+    await waitFor(() => expect(mockedApiFetch).toHaveBeenCalledTimes(1));
+    queryClient.setQueryData(
+      segmentsQueryKey(VIDEO_ID, LANGUAGE_CODE),
+      makeInfiniteData([makeSegmentListResponse([makeSegment()])])
+    );
+
+    mockedApiFetch.mockImplementation((endpoint: string) => {
+      if (endpoint.includes("edited_only=true")) {
+        return Promise.resolve({
+          data: [],
+          pagination: { total: 0, limit: 200, offset: 0, has_more: false },
+        }) as never;
+      }
+      return Promise.resolve(makeRevertApiResponse()) as never;
+    });
+    const { result } = renderHook(() => useRevertSegment(VIDEO_ID, LANGUAGE_CODE), { wrapper });
+    await act(async () => {
+      result.current.mutate({ segmentId: 1 });
+    });
+    await waitFor(() => expect(result.current.isSuccess).toBe(true));
+    // The first read may have been dropped by the mutation; it must not stay loading.
+    await act(async () => {
+      resolveEdited({
+        data: [],
+        pagination: { total: 0, limit: 200, offset: 0, has_more: false },
+      });
+    });
+    await waitFor(() => expect(edited.current.status).toBe("ready"));
   });
 });

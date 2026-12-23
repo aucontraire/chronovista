@@ -70,6 +70,24 @@ export interface CorrectionAuditRecord {
  */
 export const HISTORY_REPAIR_NOTE = "history-repair (#431)";
 
+/**
+ * The one decision of what state a segment is in (Feature 126, FR-001).
+ *
+ * - `"corrected"`: a correction is in effect now (`hasCorrection`).
+ * - `"reverted"`: none is in effect but the segment has history (invariant T8:
+ *   every correction was undone, so it reads its original text).
+ * - `null`: never touched.
+ *
+ * `hasCorrection` wins over the count, so a segment can never be both.
+ */
+export function segmentCorrectionState(
+  hasCorrection: boolean,
+  correctionCount: number
+): "corrected" | "reverted" | null {
+  if (hasCorrection) return "corrected";
+  return correctionCount > 0 ? "reverted" : null;
+}
+
 /** Where a revert would land (Feature 125, FR-008). */
 export type RevertTargetKind = "previous_correction" | "original";
 

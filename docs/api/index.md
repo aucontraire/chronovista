@@ -34,7 +34,7 @@ All endpoints except `/health` require authentication. The API shares OAuth toke
 | `/videos` | GET | List videos |
 | `/videos/{id}` | GET | Get video details |
 | `/videos/{id}/transcript` | GET | Get transcript |
-| `/videos/{id}/transcript/segments` | GET | Paginated segments |
+| `/videos/{id}/transcript/segments` | GET | Paginated segments; `edited_only=true` keeps corrected and reverted ones |
 | `/videos/{id}/transcript/languages` | GET | Available languages |
 | `/videos/{id}/transcript/segments/{seg_id}/corrections` | GET, POST | Segment correction history / submit correction |
 | `/videos/{id}/transcript/segments/{seg_id}/corrections/revert` | POST | Revert latest segment correction |

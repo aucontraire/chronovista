@@ -14,6 +14,7 @@ from chronovista.db.transcript_rules import (
     RevertTargetKind,
     UndoRecord,
     correction_undo_state,
+    edited_segment_sql,
     segment_agrees_with_history,
     segment_effective_text,
 )
@@ -431,3 +432,29 @@ class TestSegmentAgreesWithHistory:
             corrected_text="beta gamma",
             fold=normalize_segment_text,
         )
+
+
+class TestEditedSegmentSql:
+    """Feature 126 FR-001: edited = corrected or with history."""
+
+    def test_selects_the_flag_or_the_history(self) -> None:
+        """Both halves appear, joined by OR. Mutation: return ``has_history`` alone and
+        the flag disappears from the SQL (and the drifted-row integration test fails).
+        """
+        from sqlalchemy import Boolean, Column, MetaData, Table, exists, select
+        from sqlalchemy.dialects import postgresql
+
+        metadata = MetaData()
+        segments = Table(
+            "segments", metadata, Column("id"), Column("has_correction", Boolean)
+        )
+        history = Table("history", metadata, Column("segment_id"))
+        predicate = edited_segment_sql(
+            segments.c.has_correction,
+            exists().where(history.c.segment_id == segments.c.id),
+        )
+        sql = str(
+            select(segments.c.id).where(predicate).compile(dialect=postgresql.dialect())
+        )
+        assert "segments.has_correction IS true OR (EXISTS" in sql
+        assert "history.segment_id = segments.id" in sql

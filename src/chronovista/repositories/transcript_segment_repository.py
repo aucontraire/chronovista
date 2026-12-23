@@ -21,6 +21,7 @@ from sqlalchemy import (
     and_,
     delete,
     distinct,
+    exists,
     func,
     literal,
     or_,
@@ -33,10 +34,12 @@ from sqlalchemy.orm import aliased
 from sqlalchemy.sql.selectable import Subquery
 
 from chronovista.db.models import Channel as ChannelDB
+from chronovista.db.models import TranscriptCorrection as TranscriptCorrectionDB
 from chronovista.db.models import TranscriptSegment as TranscriptSegmentDB
 from chronovista.db.models import Video as VideoDB
 from chronovista.db.models import VideoTranscript as TranscriptDB
 from chronovista.db.transcript_rules import (
+    edited_segment_sql,
     effective_text_ilike_sql,
     effective_text_sql,
     language_code_matches,
@@ -1781,12 +1784,15 @@ class TranscriptSegmentRepository(
         end_time: float | None,
         offset: int,
         limit: int,
+        edited_only: bool = False,
     ) -> tuple[int, list[TranscriptSegmentDB]]:
         """List a page of segments for a video+language, with total count.
 
         Matches the language case-insensitively (RFC 5646), applies optional
         time-window filters, derives the total from the same filtered query, and
-        returns the page ordered by ``start_time`` ascending.
+        returns the page ordered by ``start_time`` ascending. With ``edited_only``
+        it keeps only edited segments (:func:`edited_segment_sql`, Feature 126); the
+        filter is on the base query, so the total counts the same rows.
 
         Parameters
         ----------
@@ -1802,6 +1808,9 @@ class TranscriptSegmentRepository(
             When set, keep segments with ``end_time <= end_time``.
         offset, limit : int
             Pagination window.
+        edited_only : bool
+            When true, keep only segments that are corrected or have correction
+            history. When false, the query is exactly as before Feature 126.
 
         Returns
         -------
@@ -1817,15 +1826,26 @@ class TranscriptSegmentRepository(
             base_query = base_query.where(TranscriptSegmentDB.start_time >= start_time)
         if end_time is not None:
             base_query = base_query.where(TranscriptSegmentDB.end_time <= end_time)
+        if edited_only:
+            base_query = base_query.where(
+                edited_segment_sql(
+                    TranscriptSegmentDB.has_correction,
+                    exists().where(
+                        TranscriptCorrectionDB.segment_id == TranscriptSegmentDB.id
+                    ),
+                )
+            )
 
         count_query = select(func.count()).select_from(base_query.subquery())
         total = (await session.execute(count_query)).scalar() or 0
 
-        paginated_query = (
-            base_query.order_by(TranscriptSegmentDB.start_time.asc())
-            .offset(offset)
-            .limit(limit)
-        )
+        ordered = base_query.order_by(TranscriptSegmentDB.start_time.asc())
+        if edited_only:
+            # The step-through control pages this list and checks it read every row
+            # once; a tie on start_time at a page boundary must not repeat or skip one.
+            # The default ordering is left as it was (Feature 126 SC-005).
+            ordered = ordered.order_by(TranscriptSegmentDB.id.asc())
+        paginated_query = ordered.offset(offset).limit(limit)
         result = await session.execute(paginated_query)
         segments = list(result.scalars().all())
         return total, segments

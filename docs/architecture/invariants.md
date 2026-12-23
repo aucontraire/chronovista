@@ -1,6 +1,6 @@
 # System invariants
 
-*Created 2026-11-25 · Last updated 2026-12-18*
+*Created 2026-11-25 · Last updated 2026-12-19*
 
 This page lists what must stay true in chronovista, whatever a feature changes. Each entry says what the rule is, why
 we know it matters, what enforces it, and how to check it on the data.
@@ -222,6 +222,11 @@ the segment is corrected exactly when a correction is in effect, and then its co
     `CORRECTION_HISTORY_NEEDS_REPAIR` (409); `chronovista corrections repair-history` puts older history right.
 - **Check:** `T8-history-derives-text`. It reports a segment whose stored state differs from what its history derives,
   and a segment whose history needs repair. Keys are segment ids.
+- **Relied on by (Feature 126):** the transcript's step-through control lists edited segments with
+  `edited_segment_sql` (`db/transcript_rules.py`): corrected, or with a correction row. Because T8 holds, that reads the
+  stored flag and whether history exists, and never replays the stack; the browser splits corrected from reverted with
+  the badge's own rule. A segment flagged corrected with no correction row is outside this check and the repair (both
+  examine segments that have rows), so the selection includes it by its flag, agreeing with its badge.
 - **Receipt:** #431. Before Feature 125 a revert undid the newest record whatever it was, so repeated reverts toggled
   between the last two texts and a segment could never return to its original. Production held 23 unlinked reverts
   and 4 segments with duplicate first corrections (measured 2026-12-17).

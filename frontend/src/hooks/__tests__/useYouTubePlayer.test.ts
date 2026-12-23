@@ -791,6 +791,95 @@ describe("useYouTubePlayer", () => {
   // T011-9: togglePlayback
   // =========================================================================
 
+  describe("seekWithoutPlay and canSeekWithoutStarting (Feature 126)", () => {
+    it("seekWithoutPlay seeks with allowSeekAhead and never calls playVideo", async () => {
+      const { result } = renderHookWithContainer(VIDEO_ID, [], queryClient);
+      await act(async () => {
+        result.current?.seekWithoutPlay(42.5);
+      });
+      expect(mockPlayerInstance.seekTo).toHaveBeenCalledWith(42.5, true);
+      expect(mockPlayerInstance.playVideo).not.toHaveBeenCalled();
+    });
+
+    it("seekTo still seeks and plays", async () => {
+      const { result } = renderHookWithContainer(VIDEO_ID, [], queryClient);
+      await act(async () => {
+        result.current?.seekTo(10);
+      });
+      expect(mockPlayerInstance.seekTo).toHaveBeenCalledWith(10, true);
+      expect(mockPlayerInstance.playVideo).toHaveBeenCalledTimes(1);
+    });
+
+    it.each([
+      [-1, false],
+      [0, false],
+      [1, true],
+      [2, true],
+      [3, true],
+      [5, false],
+    ])("canSeekWithoutStarting for player state %i is %s", async (state, expected) => {
+      const { result } = renderHookWithContainer(VIDEO_ID, [], queryClient);
+      mockPlayerInstance.getPlayerState.mockReturnValue(state);
+      let actual: boolean | undefined;
+      await act(async () => {
+        actual = result.current?.canSeekWithoutStarting();
+      });
+      expect(actual).toBe(expected);
+    });
+
+    it.each([
+      [-1, false],
+      [0, false],
+      [1, true],
+      [2, false],
+      [3, true],
+      [5, false],
+    ])("isPlayingOrBuffering for player state %i is %s", async (state, expected) => {
+      const { result } = renderHookWithContainer(VIDEO_ID, [], queryClient);
+      mockPlayerInstance.getPlayerState.mockReturnValue(state);
+      expect(result.current?.isPlayingOrBuffering()).toBe(expected);
+    });
+
+    it("isPlayingOrBuffering is false with no player", () => {
+      const { result, unmount } = renderHookWithContainer(VIDEO_ID, [], queryClient);
+      const hook = result.current;
+      unmount();
+      expect(hook?.isPlayingOrBuffering()).toBe(false);
+    });
+
+    it("reads the player state at call time, not from isPlaying", async () => {
+      const { result } = renderHookWithContainer(VIDEO_ID, [], queryClient);
+      mockPlayerInstance.getPlayerState.mockReturnValue(3);
+      expect(result.current?.isPlaying).toBe(false);
+      expect(result.current?.canSeekWithoutStarting()).toBe(true);
+      mockPlayerInstance.getPlayerState.mockReturnValue(5);
+      expect(result.current?.canSeekWithoutStarting()).toBe(false);
+    });
+
+    it("is false and a no-op between construction and onReady, when the player's methods are absent", async () => {
+      const { result } = renderHookWithContainer(VIDEO_ID, [], queryClient);
+      const methods = mockPlayerInstance as unknown as Record<string, unknown>;
+      const saved = { ...methods };
+      delete methods["getPlayerState"];
+      delete methods["seekTo"];
+      delete methods["playVideo"];
+
+      expect(result.current?.canSeekWithoutStarting()).toBe(false);
+      expect(() => result.current?.seekWithoutPlay(5)).not.toThrow();
+
+      Object.assign(methods, saved);
+      expect(result.current?.canSeekWithoutStarting()).toBe(true);
+    });
+
+    it("is false and a no-op with no player", () => {
+      const { result, unmount } = renderHookWithContainer(VIDEO_ID, [], queryClient);
+      const hook = result.current;
+      unmount();
+      expect(hook?.canSeekWithoutStarting()).toBe(false);
+      expect(() => hook?.seekWithoutPlay(5)).not.toThrow();
+    });
+  });
+
   describe("togglePlayback (T011-9)", () => {
     it("calls player.pauseVideo() when getPlayerState() returns PLAYING (1)", async () => {
       const { result } = renderHookWithContainer(VIDEO_ID, [], queryClient);

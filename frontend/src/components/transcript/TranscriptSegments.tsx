@@ -30,9 +30,10 @@
  * @module components/transcript/TranscriptSegments
  */
 
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useReducer, useRef, useState } from "react";
 import type React from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
+import { scrollWithin } from "../../utils/scrollWithin";
 
 import { useTranscriptSegments } from "../../hooks/useTranscriptSegments";
 import { useCorrectSegment } from "../../hooks/useCorrectSegment";
@@ -66,6 +67,26 @@ import {
 } from "./corrections";
 
 /**
+ * A segment to jump to on behalf of the segment-state control (Feature 126).
+ *
+ * Unlike the URL deep link, which is one-shot, a step target is re-armed by a
+ * new `seq`. Its highlight persists until the target changes or is cleared.
+ */
+export interface StepTarget {
+  segmentId: number;
+  /** Start time in seconds; the targeted seek's destination when not loaded. */
+  startTime: number;
+  /** Monotonic; a new value re-arms the jump even for the same segment. */
+  seq: number;
+  /**
+   * False for a reposition after an edit: the current segment is highlighted
+   * only if it is already loaded, and nothing scrolls, seeks a page or reports
+   * a miss. Defaults to true (a step).
+   */
+  reveal?: boolean;
+}
+
+/**
  * Props for the TranscriptSegments component.
  */
 export interface TranscriptSegmentsProps {
@@ -97,6 +118,21 @@ export interface TranscriptSegmentsProps {
    * When undefined (no player mounted), no active highlight is rendered.
    */
   activeSegmentId?: number | null | undefined;
+  /** Segment-state step target (Feature 126). Null clears the step highlight. */
+  stepTarget?: StepTarget | null | undefined;
+  /**
+   * Called when a step target's segment is still absent after the targeted
+   * seek (deleted or re-timed since the edited list was read). The step is
+   * never redirected to a nearby segment (Feature 126, R5).
+   */
+  onStepMiss?: ((segmentId: number) => void) | undefined;
+  /** Called when the targeted seek itself failed; the step highlight is cleared (Feature 126). */
+  onStepSeekFailed?: ((segmentId: number) => void) | undefined;
+  /**
+   * Reports whether a segment is open for inline editing or a revert
+   * confirmation is showing, so stepping can be disabled meanwhile (Feature 126).
+   */
+  onEditBusyChange?: ((busy: boolean) => void) | undefined;
   /**
    * Search props for client-side transcript search (Feature 042 US4).
    * When provided, segment text is rendered through TextHighlighter.
@@ -561,6 +597,22 @@ function ErrorRetry({
   );
 }
 
+/** A queued reveal of one segment in the virtualized list. */
+interface PendingReveal {
+  segmentId: number;
+  attempts: number;
+}
+
+/** Re-applications of a reveal before giving up (each is one scrollToIndex). */
+const REVEAL_MAX_ATTEMPTS = 6;
+
+/** Whether the row's centre is within a row's height of the container's centre. */
+function isRowCentred(container: HTMLElement, row: Element): boolean {
+  const box = container.getBoundingClientRect();
+  const rect = row.getBoundingClientRect();
+  return Math.abs(rect.top + rect.height / 2 - (box.top + box.height / 2)) <= 24;
+}
+
 /**
  * VirtualizedSegmentList component for rendering 500+ segments efficiently.
  *
@@ -571,6 +623,8 @@ function ErrorRetry({
 function VirtualizedSegmentList({
   segments,
   containerRef,
+  pendingRevealRef,
+  revealHandleRef,
   onScroll,
   highlightedSegmentId,
   highlightTransitionClass,
@@ -580,6 +634,10 @@ function VirtualizedSegmentList({
 }: {
   segments: TranscriptSegment[];
   containerRef: React.RefObject<HTMLDivElement | null>;
+  /** A reveal the parent has asked for and this list has not finished yet. */
+  pendingRevealRef: React.MutableRefObject<PendingReveal | null>;
+  /** Filled with this list's "apply the pending reveal" function. */
+  revealHandleRef: React.MutableRefObject<(() => void) | null>;
   onScroll: () => void;
   highlightedSegmentId: number | null;
   highlightTransitionClass: string;
@@ -602,6 +660,62 @@ function VirtualizedSegmentList({
   });
 
   const virtualItems = virtualizer.getVirtualItems();
+
+  // Apply the parent's pending reveal through the virtualizer. It is queued,
+  // never dropped: on the commit that mounts this list the virtualizer has no
+  // scroll element yet (its layout effect runs before the parent's div ref is
+  // attached), and virtual-core's scrollToIndex silently returns without one.
+  // So this waits for a laid-out list and an attached virtualizer, and keeps
+  // re-applying on later renders (size changes, scroll events) until the row
+  // sits at the centre, because a re-attach scrolls to its stale offset and a
+  // panel still expanding gives scrollToIndex too little room.
+  // "smooth" is not supported with dynamic sizes, so the jump is instant.
+  const [, forceRender] = useReducer((n: number) => n + 1, 0);
+  const forcedAttachRef = useRef(false);
+  const applyPendingReveal = () => {
+    const pending = pendingRevealRef.current;
+    if (!pending) return;
+    const index = segments.findIndex((s) => s.id === pending.segmentId);
+    if (index < 0) {
+      pendingRevealRef.current = null;
+      return;
+    }
+    const container = containerRef.current;
+    // A collapsed or still-collapsing panel: the resize re-renders this list
+    if (!container || container.clientHeight <= 0) return;
+    if (!virtualizer.scrollElement) {
+      // Attach on the next render, once the container's ref exists
+      if (!forcedAttachRef.current) {
+        forcedAttachRef.current = true;
+        forceRender();
+      }
+      return;
+    }
+    forcedAttachRef.current = false;
+    if (pending.attempts > 0) {
+      const row = container.querySelector(`[data-segment-id="${pending.segmentId}"]`);
+      if (row && isRowCentred(container, row)) {
+        pendingRevealRef.current = null;
+        return;
+      }
+    }
+    if (pending.attempts >= REVEAL_MAX_ATTEMPTS) {
+      pendingRevealRef.current = null;
+      return;
+    }
+    pending.attempts += 1;
+    virtualizer.scrollToIndex(index, { align: "center" });
+  };
+
+  useLayoutEffect(() => {
+    revealHandleRef.current = applyPendingReveal;
+    return () => {
+      revealHandleRef.current = null;
+    };
+  });
+  useEffect(() => {
+    applyPendingReveal();
+  });
 
   // Track the previously-scrolled activeSegmentIndex so we only scroll when
   // the user navigates to a *different* match (not when new pages load and
@@ -632,9 +746,8 @@ function VirtualizedSegmentList({
     prevActiveSegmentIndexRef.current = activeSegmentIndex;
 
     virtualizer.scrollToIndex(activeSegmentIndex, { align: "center" });
-    // virtualizer is intentionally omitted: @tanstack/react-virtual returns a
-    // new object reference on most renders, which would refire this effect
-    // and fight the user's own scrolling.
+    // virtualizer is intentionally omitted: the instance is stable, and this
+    // must refire only when the active match changes, not on every render.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeSegmentIndex]);
 
@@ -731,7 +844,7 @@ function StandardSegmentList({
   const prevActiveSegmentIndexRef = useRef<number | undefined>(undefined);
 
   // Scroll to the active search match. Every row is already in the DOM here
-  // (no virtualization), so a direct querySelector + scrollIntoView is all
+  // (no virtualization), so a direct querySelector + scroll within the list is all
   // that's needed — no pre-scroll-then-refine step like the deep link
   // handler uses for the virtualized case.
   const activeSegmentIndex = searchProps?.activeSegmentIndex;
@@ -749,10 +862,9 @@ function StandardSegmentList({
     const segmentId = segments[activeSegmentIndex]?.id;
     if (segmentId === undefined) return;
 
-    const el = containerRef.current?.querySelector(
-      `[data-segment-id="${segmentId}"]`
-    );
-    el?.scrollIntoView({ block: "center" });
+    const container = containerRef.current;
+    const el = container?.querySelector(`[data-segment-id="${segmentId}"]`);
+    if (container && el) scrollWithin(container, el, "center", "auto");
   }, [activeSegmentIndex, segments, containerRef]);
 
   return (
@@ -859,8 +971,23 @@ export function TranscriptSegments({
   searchProps,
   seekTo,
   activeSegmentId,
+  stepTarget,
+  onStepMiss,
+  onStepSeekFailed,
+  onEditBusyChange,
 }: TranscriptSegmentsProps) {
   const containerRef = useRef<HTMLDivElement>(null);
+  const pendingRevealRef = useRef<PendingReveal | null>(null);
+  const revealHandleRef = useRef<(() => void) | null>(null);
+  const standardScrollTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const focusTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  useEffect(
+    () => () => {
+      if (standardScrollTimerRef.current !== null) clearTimeout(standardScrollTimerRef.current);
+      if (focusTimerRef.current !== null) clearTimeout(focusTimerRef.current);
+    },
+    []
+  );
   const loadMoreRef = useRef<HTMLDivElement>(null);
   const loadPreviousRef = useRef<HTMLDivElement>(null);
   const previousLanguageRef = useRef<string>(languageCode);
@@ -888,6 +1015,17 @@ export function TranscriptSegments({
   // Track whether a targeted seek is currently in-flight
   const [deepLinkSeeking, setDeepLinkSeeking] = useState(false);
 
+  // Step-target highlight (Feature 126): persists until the target changes or clears
+  const [stepHighlightedId, setStepHighlightedId] = useState<number | null>(null);
+  const handledStepSeqRef = useRef<number | null>(null);
+  const stepSeekSeqRef = useRef<number | null>(null);
+  const [stepSeeking, setStepSeeking] = useState(false);
+  // A step waits for a pending URL deep link to complete or abort, so the two
+  // never race on the segment cache or on focus (Feature 126).
+  const [deepLinkSettled, setDeepLinkSettled] = useState(false);
+  const hasDeepLink = !!targetSegmentId || targetTimestamp != null;
+  const deepLinkHolds = hasDeepLink && !deepLinkSettled;
+
   // Reduced motion preference for highlight animation (FR-009) and segment transitions (NFR-004)
   const prefersReducedMotion = usePrefersReducedMotion();
 
@@ -895,6 +1033,13 @@ export function TranscriptSegments({
 
   /** Current edit state — controls which segment (if any) shows an inline form */
   const [editState, setEditState] = useState<SegmentEditState>({ mode: "read" });
+
+  // Stepping is disabled while an inline edit or revert confirmation is open (Feature 126)
+  const editBusy = editState.mode === "editing" || editState.mode === "confirming-revert";
+  useEffect(() => {
+    onEditBusyChange?.(editBusy);
+    return () => onEditBusyChange?.(false);
+  }, [editBusy, onEditBusyChange]);
 
   /** Screen reader announcement for correction submission (US-8) */
   const [correctionAnnouncement, setCorrectionAnnouncement] = useState("");
@@ -1034,6 +1179,39 @@ export function TranscriptSegments({
   }, [languageCode, onScrollPositionReset]);
 
   /**
+   * Scrolls the segment at `targetIndex` to the centre and highlights it.
+   * Shared by the URL deep link and the segment-state step (Feature 126).
+   */
+  const revealSegmentAt = useCallback(
+    (targetIndex: number, behavior: ScrollBehavior) => {
+      const targetSegment = segments[targetIndex];
+      if (!targetSegment) return;
+      const segmentId = targetSegment.id;
+
+      // A virtualized list owns its scroll element and its own offset, so a
+      // manual scrollTop is undone by its next size-change adjustment. Queue
+      // the reveal; the list applies it through the virtualizer once it is
+      // attached and laid out (see applyPendingReveal).
+      if (useVirtualization) {
+        pendingRevealRef.current = { segmentId, attempts: 0 };
+        revealHandleRef.current?.();
+        return;
+      }
+
+      // Standard list: every row is in the DOM (FR-005, FR-013). Scroll the
+      // list only; scrollIntoView would also move the panel and the window.
+      if (standardScrollTimerRef.current !== null) clearTimeout(standardScrollTimerRef.current);
+      standardScrollTimerRef.current = setTimeout(() => {
+        standardScrollTimerRef.current = null;
+        const container = containerRef.current;
+        const el = container?.querySelector(`[data-segment-id="${segmentId}"]`);
+        if (container && el) scrollWithin(container, el, "center", behavior);
+      }, 50);
+    },
+    [segments, useVirtualization]
+  );
+
+  /**
    * Handles the deep link scroll, highlight, focus, and cleanup sequence.
    *
    * Flow: scroll to element -> highlight -> announce -> focus -> clear after 3s
@@ -1046,38 +1224,21 @@ export function TranscriptSegments({
 
       if (targetIndex === null || segments.length === 0) {
         // No valid target -- clean up immediately
+        setDeepLinkSettled(true);
         onDeepLinkComplete?.();
         return;
       }
 
       const targetSegment = segments[targetIndex];
       if (!targetSegment) {
+        setDeepLinkSettled(true);
         onDeepLinkComplete?.();
         return;
       }
 
       const segmentId = targetSegment.id;
 
-      // For virtualized lists, the target element may not exist in the DOM yet
-      // because @tanstack/react-virtual only renders visible items. Pre-scroll
-      // the container to the approximate position so the virtualizer renders
-      // segments near the target, then refine with scrollIntoView.
-      if (useVirtualization && containerRef.current) {
-        containerRef.current.scrollTop =
-          targetIndex * VIRTUALIZATION_CONFIG.estimatedHeight;
-      }
-
-      // Scroll to target using querySelector + scrollIntoView (FR-005, FR-013)
-      // Use a longer delay for virtualized lists to allow re-render after pre-scroll
-      const scrollDelay = useVirtualization ? 150 : 50;
-      setTimeout(() => {
-        const el = containerRef.current?.querySelector(
-          `[data-segment-id="${segmentId}"]`
-        );
-        if (el) {
-          el.scrollIntoView({ behavior: "smooth", block: "center" });
-        }
-      }, scrollDelay);
+      revealSegmentAt(targetIndex, "smooth");
 
       // Set highlight after scroll starts (FR-008)
       setHighlightedSegmentId(segmentId);
@@ -1087,22 +1248,36 @@ export function TranscriptSegments({
         `Navigated to matched transcript segment at ${formatTimestamp(targetSegment.start_time)}`
       );
 
-      // Focus management (FR-015) -- focus the highlighted element after scroll settles
-      setTimeout(() => {
+      // Focus management (FR-015) -- focus the highlighted element once the
+      // row exists. A virtualized row renders only after the virtualizer has
+      // scrolled to it, so retry briefly instead of trusting one fixed delay.
+      const focusedBefore = document.activeElement;
+      const focusTarget = (attemptsLeft: number) => {
+        focusTimerRef.current = null;
+        // The user moved focus meanwhile: do not pull it back
+        if (document.activeElement !== focusedBefore) return;
         const el = containerRef.current?.querySelector(
           `[data-segment-id="${segmentId}"]`
         ) as HTMLElement | null;
-        el?.focus();
-      }, 250);
+        if (el) {
+          // preventScroll: focusing must not scroll ancestors or fight the reveal
+          el.focus({ preventScroll: true });
+        } else if (attemptsLeft > 0) {
+          focusTimerRef.current = setTimeout(() => focusTarget(attemptsLeft - 1), 50);
+        }
+      };
+      if (focusTimerRef.current !== null) clearTimeout(focusTimerRef.current);
+      focusTimerRef.current = setTimeout(() => focusTarget(20), 250);
 
       // Clear highlight after 3 seconds (FR-008, FR-009)
       setTimeout(() => {
         setHighlightedSegmentId(null);
         setDeepLinkAnnouncement("");
+        setDeepLinkSettled(true);
         onDeepLinkComplete?.(); // FR-011: triggers URL cleanup
       }, 3000);
     },
-    [segments, useVirtualization, onDeepLinkComplete]
+    [segments, revealSegmentAt, onDeepLinkComplete]
   );
 
   // Deep link scroll-to-segment with targeted seek and timestamp fallback (FR-005, FR-006, FR-007, FR-013)
@@ -1172,14 +1347,87 @@ export function TranscriptSegments({
       setHighlightedSegmentId(null);
       setDeepLinkAnnouncement("");
       deepLinkCompletedRef.current = true;
+      setDeepLinkSettled(true);
       onDeepLinkComplete?.();
     }
   }, [isExpanded, highlightedSegmentId, onDeepLinkComplete]);
 
+  // Segment-state step (Feature 126, research R5). Unlike the one-shot URL deep
+  // link, each new `seq` re-arms the jump. A loaded segment is revealed at once;
+  // otherwise it goes straight to the targeted seek (no sequential page probe,
+  // because the start time is known). If the id is still absent after the seek,
+  // the miss is reported and nothing nearby is highlighted instead.
+  const stepSeq = stepTarget?.seq;
+  const stepSegmentId = stepTarget?.segmentId;
+  const stepStartTime = stepTarget?.startTime;
+  const stepReveal = stepTarget?.reveal ?? true;
+  useEffect(() => {
+    if (stepSeq === undefined || stepSegmentId === undefined || stepStartTime === undefined) {
+      setStepHighlightedId(null);
+      return;
+    }
+    if (handledStepSeqRef.current === stepSeq) return;
+    if (deepLinkHolds) return;
+    if (!stepReveal) {
+      // A reposition moves the highlight only: no scroll, no page seek, no miss
+      handledStepSeqRef.current = stepSeq;
+      setStepHighlightedId(
+        segments.some((s) => s.id === stepSegmentId) ? stepSegmentId : null
+      );
+      return;
+    }
+    // An in-flight page fetch would rebuild the cache from the pages it held when it began
+    if (isLoading || isFetchingNextPage || isFetchingPreviousPage || stepSeeking) return;
+    if (segments.length === 0) return;
+
+    const index = segments.findIndex((s) => s.id === stepSegmentId);
+    if (index !== -1) {
+      handledStepSeqRef.current = stepSeq;
+      revealSegmentAt(index, prefersReducedMotion ? "auto" : "smooth");
+      setStepHighlightedId(stepSegmentId);
+      return;
+    }
+
+    if (stepSeekSeqRef.current !== stepSeq) {
+      stepSeekSeqRef.current = stepSeq;
+      setStepSeeking(true);
+      seekToTimestamp(stepStartTime)
+        .then((landed) => {
+          // A failed fetch says nothing about the segment: do not report a miss.
+          if (!landed) {
+            handledStepSeqRef.current = stepSeq;
+            setStepHighlightedId(null);
+            onStepSeekFailed?.(stepSegmentId);
+          }
+        })
+        .finally(() => setStepSeeking(false));
+      return;
+    }
+
+    handledStepSeqRef.current = stepSeq;
+    onStepMiss?.(stepSegmentId);
+  }, [
+    stepSeq,
+    stepSegmentId,
+    stepStartTime,
+    stepReveal,
+    segments,
+    isLoading,
+    isFetchingNextPage,
+    isFetchingPreviousPage,
+    stepSeeking,
+    deepLinkHolds,
+    seekToTimestamp,
+    revealSegmentAt,
+    prefersReducedMotion,
+    onStepMiss,
+    onStepSeekFailed,
+  ]);
+
   // Intersection Observer for infinite scroll (FR-020c)
   useEffect(() => {
     const loadMoreElement = loadMoreRef.current;
-    if (!loadMoreElement || !hasNextPage || isFetchingNextPage) return;
+    if (!loadMoreElement || !hasNextPage || isFetchingNextPage || stepSeeking) return;
 
     const observer = new IntersectionObserver(
       (entries) => {
@@ -1201,13 +1449,14 @@ export function TranscriptSegments({
     return () => {
       observer.disconnect();
     };
-  }, [hasNextPage, isFetchingNextPage, fetchNextPage]);
+  }, [hasNextPage, isFetchingNextPage, fetchNextPage, stepSeeking]);
 
   // Fetches earlier segments (bidirectional paging around a deep-link
   // window), capturing a scroll anchor first so the viewport can be restored
   // once the prepended segments render (see the useLayoutEffect below).
   const handleFetchPreviousPage = useCallback(() => {
-    if (!hasPreviousPage || isFetchingPreviousPage) return;
+    // Not during a step's targeted seek: that fetch would rebuild the window it replaces
+    if (!hasPreviousPage || isFetchingPreviousPage || stepSeeking) return;
     const container = containerRef.current;
     if (container) {
       scrollAnchorRef.current = {
@@ -1216,7 +1465,7 @@ export function TranscriptSegments({
       };
     }
     fetchPreviousPage();
-  }, [hasPreviousPage, isFetchingPreviousPage, fetchPreviousPage]);
+  }, [hasPreviousPage, isFetchingPreviousPage, fetchPreviousPage, stepSeeking]);
 
   // Restores scroll position after fetchPreviousPage prepends earlier
   // segments. Prepending grows the container's scrollHeight and shifts every
@@ -1239,6 +1488,14 @@ export function TranscriptSegments({
       container.scrollTop = anchor.scrollTop + heightDelta;
     }
   }, [segments]);
+
+  // The anchor belongs to one fetch. If that fetch ends without new segments
+  // (it failed), disarm it, or a later unrelated data change would be treated as
+  // a prepend and jump the scroll. Declared after the effect above so, when the
+  // fetch succeeds, that effect has already consumed it.
+  useLayoutEffect(() => {
+    if (!isFetchingPreviousPage) scrollAnchorRef.current = null;
+  }, [isFetchingPreviousPage]);
 
   // Intersection Observer for bidirectional infinite scroll — earlier
   // segments load when the user scrolls near the top (mirrors the bottom
@@ -1332,7 +1589,7 @@ export function TranscriptSegments({
 
     const { scrollTop, scrollHeight, clientHeight } = container;
 
-    if (hasNextPage && !isFetchingNextPage) {
+    if (hasNextPage && !isFetchingNextPage && !stepSeeking) {
       const distanceFromBottom = scrollHeight - scrollTop - clientHeight;
       if (distanceFromBottom < INFINITE_SCROLL_CONFIG.triggerDistance) {
         fetchNextPage();
@@ -1342,7 +1599,7 @@ export function TranscriptSegments({
     if (scrollTop < INFINITE_SCROLL_CONFIG.triggerDistance) {
       handleFetchPreviousPage();
     }
-  }, [hasNextPage, isFetchingNextPage, fetchNextPage, handleFetchPreviousPage]);
+  }, [hasNextPage, isFetchingNextPage, fetchNextPage, handleFetchPreviousPage, stepSeeking]);
 
   // --- Feature 035: Edit mode handlers ---
 
@@ -1598,9 +1855,8 @@ export function TranscriptSegments({
       onKeyDown={handleKeyDown}
       onScroll={handleScroll}
       className={`
-        overflow-y-auto
+        min-h-0 flex-1 overflow-y-auto
         focus:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-blue-500
-        max-h-[calc(40vh-100px)] sm:max-h-[calc(50vh-100px)] lg:max-h-[calc(60vh-100px)]
       `}
     >
       {/* Intersection observer target for bidirectional infinite scroll (earlier segments) */}
@@ -1629,8 +1885,10 @@ export function TranscriptSegments({
         <VirtualizedSegmentList
           segments={segments}
           containerRef={containerRef}
+          pendingRevealRef={pendingRevealRef}
+          revealHandleRef={revealHandleRef}
           onScroll={handleScroll}
-          highlightedSegmentId={highlightedSegmentId}
+          highlightedSegmentId={stepHighlightedId ?? highlightedSegmentId}
           highlightTransitionClass={highlightTransitionClass}
           activeSegmentId={activeSegmentId}
           editModeProps={editModeProps}
@@ -1640,7 +1898,7 @@ export function TranscriptSegments({
         <StandardSegmentList
           segments={segments}
           containerRef={containerRef}
-          highlightedSegmentId={highlightedSegmentId}
+          highlightedSegmentId={stepHighlightedId ?? highlightedSegmentId}
           highlightTransitionClass={highlightTransitionClass}
           activeSegmentId={activeSegmentId}
           editModeProps={editModeProps}

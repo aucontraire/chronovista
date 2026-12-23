@@ -19,15 +19,17 @@
  * @module components/transcript/TranscriptPanel
  */
 
-import { useCallback, useEffect, useRef, useState, type ChangeEvent, type KeyboardEvent } from "react";
+import { scrollWithin } from "../../utils/scrollWithin";
+import { useCallback, useEffect, useId, useRef, useState, type ChangeEvent, type KeyboardEvent } from "react";
 
+import { useEditedSegments, type EditedEntry } from "../../hooks/useEditedSegments";
 import { usePrefersReducedMotion } from "../../hooks/usePrefersReducedMotion";
 import { useTranscriptLanguages } from "../../hooks/useTranscriptLanguages";
 import { useTranscriptSearch } from "../../hooks/useTranscriptSearch";
 import type { TranscriptLanguage, TranscriptType, TranscriptSegment } from "../../types/transcript";
 import { LanguageSelector } from "./LanguageSelector";
 import { TranscriptFullText } from "./TranscriptFullText";
-import { TranscriptSegments } from "./TranscriptSegments";
+import { TranscriptSegments, type StepTarget } from "./TranscriptSegments";
 import { ViewModeToggle, type ViewMode } from "./ViewModeToggle";
 
 /**
@@ -67,12 +69,62 @@ interface TranscriptPanelProps {
    */
   toggleFollowPlayback?: (() => void) | undefined;
   /**
+   * Seeks the player without ever starting playback (Feature 126, FR-009).
+   * Undefined when no player is mounted.
+   */
+  seekWithoutPlay?: ((seconds: number) => void) | undefined;
+  /**
+   * True when a seek will leave the play state alone: playing, paused or
+   * buffering (Feature 126, research R6).
+   */
+  canSeekWithoutStarting?: (() => boolean) | undefined;
+  /**
+   * True while the video is playing or buffering, read at call time. With
+   * Following on, the playing segment is the current position (FR-006).
+   */
+  isPlayingOrBuffering?: (() => boolean) | undefined;
+  /**
    * Called whenever the loaded transcript segments change (e.g. on first load
    * or language switch). VideoDetailPage uses this to keep the segments array
    * passed to useYouTubePlayer up-to-date for active-segment binary search.
    */
   onSegmentsChange?: ((segments: TranscriptSegment[]) => void) | undefined;
 }
+
+/** The states the segment-state control can step through (Feature 126). */
+type StepState = "corrected" | "reverted" | "edited";
+
+/** Visual order of the buttons. */
+const STEP_STATES: readonly StepState[] = ["corrected", "reverted", "edited"];
+
+/** The control's choice and its place in that state's list, held by segment id (research R8). */
+interface StepSelection {
+  state: StepState;
+  currentId: number;
+  /** Start time of the current segment, to find "the next one" if it leaves the list. */
+  currentStart: number;
+}
+
+const STEP_STATE_LABELS: Record<StepState, string> = {
+  corrected: "Corrected",
+  reverted: "Reverted",
+  edited: "Edited",
+};
+
+/** Step announcement debounce, as search's (FR-011). */
+const STEP_ANNOUNCEMENT_DEBOUNCE_MS = 500;
+
+/** The active-segment announcement stays quiet this long after a step (FR-011). */
+const STEP_SUPPRESSES_ACTIVE_ANNOUNCEMENT_MS = 1500;
+
+const STEP_BUTTON_CLASSES = `
+  flex-shrink-0 min-w-[44px] min-h-[44px] flex items-center justify-center rounded
+  text-gray-600 hover:text-gray-900 hover:bg-gray-100
+  focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500
+  aria-disabled:opacity-40 aria-disabled:cursor-not-allowed
+`;
+
+const STEP_FAILED_MESSAGE = "Couldn't reach that segment. Try again.";
 
 /**
  * Unique ID for the transcript content region.
@@ -192,6 +244,9 @@ export function TranscriptPanel({
   seekTo,
   followPlayback,
   toggleFollowPlayback,
+  seekWithoutPlay,
+  canSeekWithoutStarting,
+  isPlayingOrBuffering,
   onSegmentsChange,
 }: TranscriptPanelProps) {
   const {
@@ -263,6 +318,20 @@ export function TranscriptPanel({
   const languageSelectorRef = useRef<HTMLDivElement>(null);
   const transcriptContentRef = useRef<HTMLDivElement>(null);
 
+  /**
+   * The element that actually scrolls the transcript: the segments list in
+   * segments view (the content region only clips there), the region itself in
+   * Full Text view. One vertical scroller, so scrolling never moves the panel
+   * or the page.
+   */
+  const getTranscriptScroller = useCallback((): HTMLElement | null => {
+    const root = transcriptContentRef.current;
+    if (!root) return null;
+    return (
+      root.querySelector<HTMLElement>('[aria-label="Transcript segments"]') ?? root
+    );
+  }, []);
+
   // Check for reduced motion preference (FR-012c)
   const prefersReducedMotion = usePrefersReducedMotion();
 
@@ -280,6 +349,66 @@ export function TranscriptPanel({
     setQuery: setSearchQuery,
     reset: resetSearch,
   } = useTranscriptSearch(loadedSegments, "");
+
+  // --- Segment-state stepping (Feature 126) ---
+  const edited = useEditedSegments(videoId, selectedLanguage);
+  const [stepSelection, setStepSelection] = useState<StepSelection | null>(null);
+  const [stepTarget, setStepTarget] = useState<StepTarget | null>(null);
+  const [stepAnnouncement, setStepAnnouncement] = useState<string>("");
+  const [editBusy, setEditBusy] = useState<boolean>(false);
+  const stepSeqRef = useRef<number>(0);
+  const stepAnnouncementTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const lastStepAtRef = useRef<number>(Number.NEGATIVE_INFINITY);
+  const consecutiveMissesRef = useRef<number>(0);
+  const lastCountsRef = useRef<{ key: string; corrected: number; reverted: number } | null>(null);
+  const stepGroupRef = useRef<HTMLDivElement>(null);
+  const stepFocusInsideRef = useRef<boolean>(false);
+  const stepSelectionRef = useRef<StepSelection | null>(null);
+  stepSelectionRef.current = stepSelection;
+  const lastStepDirectionRef = useRef<1 | -1>(1);
+  const restoreFocusRef = useRef<boolean>(false);
+  const stepHintId = useId();
+  const stepBusyHintId = useId();
+
+  // What the control offers: only states that have segments (never "(0)"), and
+  // Edited only when both states are present, otherwise it would repeat one.
+  const offeredStates = STEP_STATES.filter((state) =>
+    state === "edited" ? edited.corrected > 0 && edited.reverted > 0 : edited[state] > 0
+  );
+  const stepControlVisible = edited.status === "ready" && offeredStates.length > 0;
+  const refetchEdited = edited.refetch;
+  const stepList: EditedEntry[] = stepSelection ? edited.lists[stepSelection.state] : [];
+
+  const clearStep = useCallback(() => {
+    setStepSelection(null);
+    setStepTarget(null);
+    consecutiveMissesRef.current = 0;
+  }, []);
+
+  // Clearing the control for the user's own press keeps focus where it is. When
+  // the app clears it (list empties, language or view change) with focus inside,
+  // focus is put back after the commit so it never drops to the body.
+  const autoClearStep = useCallback(() => {
+    // Tracked by focus events: when the focused button is removed, the browser has
+    // already moved focus to the body by the time this runs, so asking the DOM is too late.
+    if (stepSelectionRef.current && stepFocusInsideRef.current) {
+      restoreFocusRef.current = true;
+    }
+    clearStep();
+  }, [clearStep]);
+
+  useEffect(() => {
+    if (!restoreFocusRef.current) return;
+    restoreFocusRef.current = false;
+    stepFocusInsideRef.current = false;
+    // Only if focus was actually lost; never pull it from somewhere the user moved it
+    const active = document.activeElement;
+    if (active && active !== document.body) return;
+    const stateButton =
+      stepGroupRef.current?.querySelector<HTMLElement>('[data-step-state][aria-pressed="true"]') ??
+      stepGroupRef.current?.querySelector<HTMLElement>("[data-step-state]");
+    (stateButton ?? searchInputRef.current ?? toggleButtonRef.current)?.focus();
+  });
 
   // Initialize selected language when languages load
   useEffect(() => {
@@ -318,21 +447,23 @@ export function TranscriptPanel({
   useEffect(() => {
     if (searchMatches.length > 0 && !wasSearchActiveRef.current) {
       wasSearchActiveRef.current = true;
-      if (transcriptContentRef.current) {
-        savedScrollTopRef.current = transcriptContentRef.current.scrollTop;
+      const scroller = getTranscriptScroller();
+      if (scroller) {
+        savedScrollTopRef.current = scroller.scrollTop;
       }
     }
-  }, [searchMatches]);
+  }, [searchMatches, getTranscriptScroller]);
 
   // Restore scroll when search is cleared (T025)
   useEffect(() => {
     if (searchQuery === "" && wasSearchActiveRef.current) {
       wasSearchActiveRef.current = false;
-      if (transcriptContentRef.current) {
-        transcriptContentRef.current.scrollTop = savedScrollTopRef.current;
+      const scroller = getTranscriptScroller();
+      if (scroller) {
+        scroller.scrollTop = savedScrollTopRef.current;
       }
     }
-  }, [searchQuery]);
+  }, [searchQuery, getTranscriptScroller]);
 
   // Reset scroll position and clear active search when language or view mode changes (T027, T028).
   // FR-015: Reset scroll to top on language/view mode switch.
@@ -361,7 +492,10 @@ export function TranscriptPanel({
     // Clear active search state (FR-025, T028).
     setSearchInputValue("");
     resetSearch();
-  }, [selectedLanguage, viewMode, resetSearch]);
+
+    // The segment-state choice belongs to one language and to the segments view (Feature 126).
+    autoClearStep();
+  }, [selectedLanguage, viewMode, resetSearch, autoClearStep]);
 
   // Update debounced aria-live search announcement (T024, FR-021: 500ms debounce)
   useEffect(() => {
@@ -400,10 +534,10 @@ export function TranscriptPanel({
   //      transition but clear the flag so the NEXT transition auto-scrolls again.
   //   2. Query for the segment row using data-segment-id within transcriptContentRef
   //      (which wraps the inner virtualized/non-virtualized scroll container).
-  //   3. scrollIntoView({ behavior: 'smooth', block: 'nearest' }) — uses 'nearest'
-  //      so a segment that's already partially visible isn't over-scrolled.
+  //   3. Scroll the scroller smoothly by the minimum distance ('nearest'), so a
+  //      segment that's already visible isn't over-scrolled and no ancestor moves.
   //
-  // Virtualization note: scrollIntoView only works for segments that are in the DOM.
+  // Virtualization note: the row lookup only works for segments that are in the DOM.
   // Segments far from the viewport are outside the virtual window and won't be rendered.
   // For the common case (video playing sequentially, next segment is adjacent), the
   // segment is always rendered because the virtualizer has an overscan of 5 rows.
@@ -423,16 +557,19 @@ export function TranscriptPanel({
     // Guard: only scroll when follow is ON, a segment is active, and segment view is shown.
     if (!followPlayback || activeSegmentId == null || viewMode !== "segments") return;
 
-    // The scrollable region is transcriptContentRef; the segment rows with
-    // data-segment-id live inside it (either directly or inside the virtualizer div).
-    const container = transcriptContentRef.current;
-    if (!container) return;
+    // Scroll only the transcript's own scroller. scrollIntoView would also
+    // scroll every ancestor and the window to reveal the row.
+    const scroller = getTranscriptScroller();
+    if (!scroller) return;
 
-    const segmentEl = container.querySelector<HTMLElement>(
+    const segmentEl = scroller.querySelector<HTMLElement>(
       `[data-segment-id="${activeSegmentId}"]`
     );
-    segmentEl?.scrollIntoView({ behavior: "smooth", block: "nearest" });
-  }, [activeSegmentId, followPlayback, viewMode]);
+    if (!segmentEl) return;
+
+    // "nearest": move only as far as needed to bring the row into view
+    scrollWithin(scroller, segmentEl, "nearest", "smooth");
+  }, [activeSegmentId, followPlayback, viewMode, getTranscriptScroller]);
 
   // --- aria-live announcement for active segment text (T015, FR-A02, 1000ms debounce) ---
   //
@@ -459,6 +596,8 @@ export function TranscriptPanel({
     }
 
     activeSegmentAnnouncementTimeoutRef.current = setTimeout(() => {
+      // A step that moves the video is announced once, by the step (Feature 126, FR-011).
+      if (Date.now() - lastStepAtRef.current < STEP_SUPPRESSES_ACTIVE_ANNOUNCEMENT_MS) return;
       setActiveSegmentAnnouncement(segment.text);
     }, 1000);
 
@@ -490,8 +629,10 @@ export function TranscriptPanel({
       const value = e.target.value;
       setSearchInputValue(value);
       setSearchQuery(value);
+      // A state and a text search are never active together (Feature 126, FR-008)
+      if (value) clearStep();
     },
-    [setSearchQuery]
+    [setSearchQuery, clearStep]
   );
 
   /**
@@ -600,6 +741,273 @@ export function TranscriptPanel({
       transcriptContentRef.current.scrollTop = 0;
     }
   }, []);
+
+  // --- Segment-state stepping (Feature 126) ---
+
+  useEffect(
+    () => () => {
+      if (stepAnnouncementTimeoutRef.current !== null) {
+        clearTimeout(stepAnnouncementTimeoutRef.current);
+      }
+    },
+    []
+  );
+
+  /**
+   * The start time of "where I am reading" (FR-006): the playing segment when
+   * Following is on and the video is playing, otherwise the first segment row
+   * at least half visible in the transcript list. Null when neither is known.
+   */
+  const getCurrentPositionStart = useCallback((): number | null => {
+    if (followPlayback && isPlayingOrBuffering?.() && activeSegmentId != null) {
+      const active = loadedSegments.find((s) => s.id === activeSegmentId);
+      if (active) return active.start_time;
+    }
+    const root = transcriptContentRef.current;
+    if (!root) return null;
+    const scroller =
+      root.querySelector<HTMLElement>('[aria-label="Transcript segments"]') ?? root;
+    // A row counts only where both the list and the panel's own scroller show it
+    const box = scroller.getBoundingClientRect();
+    const outer = root.getBoundingClientRect();
+    const visibleTop = Math.max(box.top, outer.top);
+    const visibleBottom = Math.min(box.bottom, outer.bottom);
+    let topmost = Number.POSITIVE_INFINITY;
+    let topmostId: number | null = null;
+    root.querySelectorAll<HTMLElement>("[data-segment-id]").forEach((row) => {
+      const rect = row.getBoundingClientRect();
+      if (rect.height <= 0) return;
+      const visible = Math.min(rect.bottom, visibleBottom) - Math.max(rect.top, visibleTop);
+      if (visible >= rect.height / 2 && rect.top < topmost) {
+        topmost = rect.top;
+        topmostId = Number(row.dataset["segmentId"]);
+      }
+    });
+    if (topmostId === null) return null;
+    return loadedSegments.find((s) => s.id === topmostId)?.start_time ?? null;
+  }, [followPlayback, isPlayingOrBuffering, activeSegmentId, loadedSegments]);
+
+  /** Moves the position to `list[index]`: highlight, optional video seek, debounced announcement. */
+  const goToStep = useCallback(
+    (
+      state: StepState,
+      list: EditedEntry[],
+      index: number,
+      opts: { userStep: boolean }
+    ) => {
+      const entry = list[index];
+      if (!entry) return;
+      setStepSelection({ state, currentId: entry.id, currentStart: entry.start_time });
+      stepSeqRef.current += 1;
+      setStepTarget({
+        segmentId: entry.id,
+        startTime: entry.start_time,
+        seq: stepSeqRef.current,
+        // A reposition after an edit moves the position, not the view (FR-012, US3-3)
+        reveal: opts.userStep,
+      });
+      if (!opts.userStep) return;
+
+      lastStepAtRef.current = Date.now();
+      // Like a row click, but never starting playback (FR-009, research R6)
+      if (followPlayback && seekWithoutPlay && canSeekWithoutStarting?.()) {
+        seekWithoutPlay(entry.start_time);
+      }
+      if (stepAnnouncementTimeoutRef.current !== null) {
+        clearTimeout(stepAnnouncementTimeoutRef.current);
+      }
+      stepAnnouncementTimeoutRef.current = setTimeout(() => {
+        setStepAnnouncement(
+          `${STEP_STATE_LABELS[state]} segment ${index + 1} of ${list.length}` +
+            // Under Edited the stop's own state is what tells the entries apart
+            (state === "edited" ? `, ${entry.state}` : "")
+        );
+      }, STEP_ANNOUNCEMENT_DEBOUNCE_MS);
+    },
+    [followPlayback, seekWithoutPlay, canSeekWithoutStarting]
+  );
+
+  const handleChooseState = useCallback(
+    (state: StepState) => {
+      if (editBusy) return;
+      if (stepSelection?.state === state) {
+        clearStep();
+        return;
+      }
+      const list = edited.lists[state];
+      if (list.length === 0) return;
+      // Choosing a state clears the search (FR-008)
+      if (searchInputValue || searchQuery) {
+        setSearchInputValue("");
+        resetSearch();
+      }
+      const position = getCurrentPositionStart();
+      const found = position === null ? -1 : list.findIndex((e) => e.start_time >= position);
+      consecutiveMissesRef.current = 0;
+      lastStepDirectionRef.current = 1;
+      goToStep(state, list, found === -1 ? 0 : found, { userStep: true });
+    },
+    [
+      editBusy,
+      stepSelection,
+      clearStep,
+      edited.lists,
+      searchInputValue,
+      searchQuery,
+      resetSearch,
+      getCurrentPositionStart,
+      goToStep,
+    ]
+  );
+
+  const handleStep = useCallback(
+    (direction: 1 | -1) => {
+      if (editBusy || !stepSelection || stepList.length === 0) return;
+      const current = stepList.findIndex((e) => e.id === stepSelection.currentId);
+      const next =
+        current === -1 ? 0 : (current + direction + stepList.length) % stepList.length;
+      consecutiveMissesRef.current = 0;
+      lastStepDirectionRef.current = direction;
+      goToStep(stepSelection.state, stepList, next, { userStep: true });
+    },
+    [editBusy, stepSelection, stepList, goToStep]
+  );
+
+  // A step target absent after the targeted seek (deleted or re-timed): re-read
+  // the list and move on to the next match, at most once around the list.
+  const handleStepMiss = useCallback(
+    (segmentId: number) => {
+      refetchEdited();
+      if (!stepSelection) return;
+      consecutiveMissesRef.current += 1;
+      if (stepList.length <= 1 || consecutiveMissesRef.current >= stepList.length) return;
+      const missed = stepList.findIndex((e) => e.id === segmentId);
+      // Keep going the way the user was stepping
+      const direction = lastStepDirectionRef.current;
+      const from = missed === -1 ? 0 : missed;
+      goToStep(
+        stepSelection.state,
+        stepList,
+        (from + direction + stepList.length) % stepList.length,
+        { userStep: true }
+      );
+    },
+    [refetchEdited, stepSelection, stepList, goToStep]
+  );
+
+  // The targeted seek failed: say so, keep the position so Next/Previous still work.
+  const handleStepSeekFailed = useCallback(() => {
+    if (stepAnnouncementTimeoutRef.current !== null) {
+      clearTimeout(stepAnnouncementTimeoutRef.current);
+      stepAnnouncementTimeoutRef.current = null;
+    }
+    setStepAnnouncement(STEP_FAILED_MESSAGE);
+  }, []);
+
+  const handleStepGroupKeyDown = useCallback(
+    (e: KeyboardEvent<HTMLDivElement>) => {
+      if (editBusy) return;
+      if (e.key === "Escape") {
+        if (!stepSelection) return;
+        const pressed = stepGroupRef.current?.querySelector<HTMLElement>(
+          '[aria-pressed="true"]'
+        );
+        clearStep();
+        pressed?.focus();
+        return;
+      }
+      if (e.key !== "Enter" || !stepSelection) return;
+      // Holding Enter must not run the list: ignore key repeats
+      if (e.repeat) {
+        e.preventDefault();
+        return;
+      }
+      const target = e.target as HTMLElement;
+      if (e.shiftKey) {
+        // Shift+Enter steps previous anywhere in the control
+        e.preventDefault();
+        handleStep(-1);
+        return;
+      }
+      // Enter on previous/next keeps its own meaning; on an unpressed state button it toggles
+      if (target.dataset["stepNav"] !== undefined) return;
+      if (target.dataset["stepState"] !== undefined && target.getAttribute("aria-pressed") !== "true") {
+        return;
+      }
+      e.preventDefault();
+      handleStep(1);
+    },
+    [editBusy, stepSelection, clearStep, handleStep]
+  );
+
+  // Counts (FR-011): announced once when the control first appears for a language,
+  // and once per change after an edit ("Corrected 4, Reverted 0"). Declared before
+  // the position effect below so, when a chosen state empties, "No ... segments
+  // left" is the message that stays in the region.
+  const countsKey = `${videoId}:${selectedLanguage}`;
+  const offeredCountsText = offeredStates
+    .filter((state) => state !== "edited")
+    .map((state) => `${STEP_STATE_LABELS[state]} ${edited[state]}`)
+    .join(", ");
+  useEffect(() => {
+    if (edited.status !== "ready") return;
+    const previous = lastCountsRef.current;
+    lastCountsRef.current = { key: countsKey, corrected: edited.corrected, reverted: edited.reverted };
+    if (previous === null || previous.key !== countsKey) {
+      if (stepControlVisible) setStepAnnouncement(offeredCountsText);
+    } else if (previous.corrected !== edited.corrected || previous.reverted !== edited.reverted) {
+      setStepAnnouncement(`Corrected ${edited.corrected}, Reverted ${edited.reverted}`);
+    }
+    // Fires only on a change of counts or of video+language; offeredCountsText and stepControlVisible are read at that moment on purpose.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [edited.status, edited.corrected, edited.reverted, countsKey]);
+
+  // Keep the position true as the edited list changes (FR-012, US3, research R8)
+  useEffect(() => {
+    if (!stepSelection) return;
+    if (edited.status !== "ready") {
+      autoClearStep();
+      return;
+    }
+    // Edited is only offered while both states exist. When one empties, the
+    // choice moves to the one that remains.
+    const withdrawn =
+      stepSelection.state === "edited" && (edited.corrected === 0 || edited.reverted === 0);
+    const state: StepState = withdrawn
+      ? edited.corrected > 0
+        ? "corrected"
+        : "reverted"
+      : stepSelection.state;
+    const list = edited.lists[state];
+    if (list.length === 0) {
+      autoClearStep();
+      setStepAnnouncement(`No ${stepSelection.state} segments left`);
+      return;
+    }
+    if (!withdrawn && list.some((e) => e.id === stepSelection.currentId)) return;
+    // Same segment if it is still in the set; else the next one by start time; else the first
+    const next =
+      list.find((e) => e.id === stepSelection.currentId) ??
+      list.find((e) => e.start_time > stepSelection.currentStart) ??
+      list[0];
+    if (!next) return;
+    // The pressed button changes, so a focused Edited button must hand focus over
+    if (withdrawn && stepFocusInsideRef.current) restoreFocusRef.current = true;
+    goToStep(state, list, list.indexOf(next), { userStep: false });
+  }, [
+    stepSelection,
+    edited.status,
+    edited.lists,
+    edited.corrected,
+    edited.reverted,
+    autoClearStep,
+    goToStep,
+  ]);
+
+  // "Edit counts unavailable" goes through the always-mounted status region (FR-013)
+  useEffect(() => {
+    if (edited.status === "unavailable") setStepAnnouncement("Edit counts unavailable");
+  }, [edited.status]);
 
   // Handle loading state
   if (isLoading) {
@@ -722,7 +1130,7 @@ export function TranscriptPanel({
         role="tabpanel"
         aria-hidden={!isExpanded}
         className={`
-          overflow-hidden
+          flex flex-col overflow-hidden
           ${animationClasses}
           ${
             isExpanded
@@ -735,7 +1143,7 @@ export function TranscriptPanel({
           visibility: isExpanded ? "visible" : "hidden",
         }}
       >
-        <div className="px-4 pb-4 border-t border-gray-100">
+        <div className="flex min-h-0 flex-1 flex-col px-4 pb-4 border-t border-gray-100">
           {/* Language selector tabs */}
           <div ref={languageSelectorRef} className="pt-3 pb-3">
             <LanguageSelector
@@ -959,13 +1367,129 @@ export function TranscriptPanel({
                       No matches found
                     </p>
                   )}
+
+                  {/* Segment-state control (Feature 126, FR-016): toggle buttons labelled with
+                      their counts; counter and previous/next appear once a state is chosen. */}
+                  {edited.status === "unavailable" && (
+                    <div className="mt-2 flex flex-wrap items-center gap-2 text-xs text-gray-600">
+                      <span>Edit counts unavailable</span>
+                      <button
+                        type="button"
+                        onClick={edited.refetch}
+                        className="min-w-[44px] min-h-[44px] px-3 rounded border border-gray-500 bg-white text-gray-700 hover:bg-gray-50 focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
+                      >
+                        Retry
+                      </button>
+                    </div>
+                  )}
+                  {stepControlVisible && (
+                    <div
+                      ref={stepGroupRef}
+                      role="group"
+                      aria-label="Show segments by edit state"
+                      aria-describedby={stepHintId}
+                      onKeyDown={handleStepGroupKeyDown}
+                      onFocus={() => {
+                        stepFocusInsideRef.current = true;
+                      }}
+                      onBlur={(e) => {
+                        // A blur with no destination is the browser dropping a removed element's focus
+                        if (e.relatedTarget && !e.currentTarget.contains(e.relatedTarget as Node)) {
+                          stepFocusInsideRef.current = false;
+                        }
+                      }}
+                      className="mt-2 flex flex-wrap items-center gap-2"
+                    >
+                      <span id={stepHintId} className="sr-only">
+                        Press Enter again to go to the next segment, Shift+Enter for the previous.
+                        Escape clears.
+                      </span>
+                      <span id={stepBusyHintId} className="sr-only">
+                        Unavailable while editing a segment
+                      </span>
+                      {offeredStates.map((state) => {
+                        const pressed = stepSelection?.state === state;
+                        return (
+                          <button
+                            key={state}
+                            type="button"
+                            data-step-state={state}
+                            aria-pressed={pressed}
+                            aria-disabled={editBusy || undefined}
+                            aria-describedby={editBusy ? stepBusyHintId : undefined}
+                            onClick={() => handleChooseState(state)}
+                            className={`
+                              min-w-[44px] min-h-[44px] px-3 rounded border text-xs inline-flex items-center gap-1
+                              focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500
+                              aria-disabled:opacity-40 aria-disabled:cursor-not-allowed
+                              ${
+                                pressed
+                                  ? "bg-blue-100 border-blue-700 text-blue-800 font-semibold hover:bg-blue-200"
+                                  : "bg-white border-gray-500 text-gray-700 font-medium hover:bg-gray-50"
+                              }
+                            `}
+                          >
+                            {pressed && (
+                              <svg className="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true">
+                                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={3} d="M5 13l4 4L19 7" />
+                              </svg>
+                            )}
+                            {STEP_STATE_LABELS[state]} ({edited[state]})
+                            <span className="sr-only"> segments</span>
+                          </button>
+                        );
+                      })}
+                      {stepSelection && (
+                        <>
+                          <span className="flex-shrink-0 text-xs text-gray-500 tabular-nums">
+                            {`${Math.max(
+                              0,
+                              stepList.findIndex((e) => e.id === stepSelection.currentId)
+                            ) + 1} of ${stepList.length}`}
+                          </span>
+                          <button
+                            type="button"
+                            data-step-nav="previous"
+                            onClick={() => handleStep(-1)}
+                            aria-disabled={editBusy || undefined}
+                            aria-describedby={editBusy ? stepBusyHintId : undefined}
+                            aria-keyshortcuts="Shift+Enter"
+                            aria-label={`Previous ${stepSelection.state} segment`}
+                            title="Previous (Shift+Enter)"
+                            className={STEP_BUTTON_CLASSES}
+                          >
+                            <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true">
+                              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M5 15l7-7 7 7" />
+                            </svg>
+                          </button>
+                          <button
+                            type="button"
+                            data-step-nav="next"
+                            onClick={() => handleStep(1)}
+                            aria-disabled={editBusy || undefined}
+                            aria-describedby={editBusy ? stepBusyHintId : undefined}
+                            aria-keyshortcuts="Enter"
+                            aria-label={`Next ${stepSelection.state} segment`}
+                            title="Next (Enter)"
+                            className={STEP_BUTTON_CLASSES}
+                          >
+                            <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true">
+                              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M19 9l-7 7-7-7" />
+                            </svg>
+                          </button>
+                        </>
+                      )}
+                    </div>
+                  )}
                 </div>
               )}
 
               {/* Transcript Content */}
               <div
                 ref={transcriptContentRef}
-                className="overflow-y-auto max-h-[calc(60vh-150px)] sm:max-h-[calc(50vh-150px)] lg:max-h-[calc(60vh-150px)]"
+                className={`flex min-h-0 flex-1 flex-col ${
+                  viewMode === "segments" ? "overflow-hidden" : "overflow-y-auto"
+                }`}
                 role="region"
                 aria-label="Transcript content"
                 onScroll={handleTranscriptScroll}
@@ -981,6 +1505,10 @@ export function TranscriptPanel({
                     isExpanded={isExpanded}
                     seekTo={seekTo}
                     activeSegmentId={activeSegmentId}
+                    stepTarget={stepTarget}
+                    onStepMiss={handleStepMiss}
+                    onStepSeekFailed={handleStepSeekFailed}
+                    onEditBusyChange={setEditBusy}
                     searchProps={{
                       matches: searchMatches,
                       activeMatchIndex: searchCurrentIndex,
@@ -1027,6 +1555,17 @@ export function TranscriptPanel({
         data-testid="search-announcement"
       >
         {searchAnnouncement}
+      </div>
+
+      {/* Screen reader announcement for segment-state steps and counts (Feature 126, FR-011) */}
+      <div
+        role="status"
+        aria-live="polite"
+        aria-atomic="true"
+        className="sr-only"
+        data-testid="step-announcement"
+      >
+        {stepAnnouncement}
       </div>
 
       {/* aria-live region for active segment text (T015, FR-A02, 1000ms debounce).

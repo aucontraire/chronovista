@@ -213,7 +213,14 @@ curl http://localhost:8000/api/v1/videos/dQw4w9WgXcQ/transcript/segments
 
 # Segments from 30s to 60s
 curl "http://localhost:8000/api/v1/videos/dQw4w9WgXcQ/transcript/segments?start_time=30&end_time=60"
+
+# Only edited segments: corrected, or with correction history (reverted)
+curl "http://localhost:8000/api/v1/videos/dQw4w9WgXcQ/transcript/segments?language=en&edited_only=true&limit=200"
 ```
+
+`edited_only` (default `false`) narrows the list like the other filters and combines with them; `pagination.total`
+counts the edited segments. Each item's `has_correction` and `correction_count` tell a corrected segment (`has_correction`
+true) from a reverted one (`has_correction` false, `correction_count` above 0).
 
 #### Search Transcripts
 

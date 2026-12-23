@@ -17,6 +17,7 @@ import {
 } from "@tanstack/react-query";
 
 import { apiFetch } from "../api/config";
+import { editedSegmentsQueryKey } from "./useEditedSegments";
 import { revertPreviewQueryKey } from "./useRevertPreview";
 import { segmentsQueryKey } from "./useTranscriptSegments";
 import type { SegmentListResponse } from "../types/transcript";
@@ -79,6 +80,11 @@ export function useRevertSegment(
       queryClient.invalidateQueries({
         queryKey: revertPreviewQueryKey(videoId, languageCode, variables.segmentId),
       });
+      // Counts and the filter's rows change only once the server confirms (Feature 126, FR-012):
+      // refetch rather than patch.
+      queryClient.invalidateQueries({
+        queryKey: editedSegmentsQueryKey(videoId, languageCode),
+      });
 
       const { segment_state, correction } = response.data;
 
@@ -122,7 +128,9 @@ export function useRevertSegment(
 
     onError: () => {
       // Invalidate to force a fresh fetch and ensure cache consistency
-      queryClient.invalidateQueries({ queryKey });
+      // Exact: the edited segments entry is nested under this key and a failed write
+      // changes nothing there.
+      queryClient.invalidateQueries({ queryKey, exact: true });
     },
   });
 }

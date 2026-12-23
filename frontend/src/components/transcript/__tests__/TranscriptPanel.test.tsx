@@ -286,6 +286,8 @@ function renderPanel(
 
 describe("TranscriptPanel — follow-playback toggle and auto-scroll (Feature 048)", () => {
   let scrollIntoViewMock: Mock;
+  let scrollToMock: Mock;
+  let rectSpy: ReturnType<typeof vi.spyOn>;
 
   beforeEach(() => {
     // Provide stable mock implementations for every test.
@@ -303,11 +305,47 @@ describe("TranscriptPanel — follow-playback toggle and auto-scroll (Feature 04
     // Mock scrollIntoView — not implemented in happy-dom.
     scrollIntoViewMock = vi.fn();
     Element.prototype.scrollIntoView = scrollIntoViewMock;
+
+    // Following scrolls only the transcript's own scroller (never ancestors or
+    // the window), so the scroller's scrollTo is what carries the request.
+    // Layout is absent in happy-dom: put every segment row below the scroller.
+    scrollToMock = vi.fn();
+    Element.prototype.scrollTo = scrollToMock as unknown as typeof Element.prototype.scrollTo;
+    const box = (top: number, bottom: number): DOMRect =>
+      ({ top, bottom, left: 0, right: 100, width: 100, height: bottom - top, x: 0, y: top, toJSON: () => ({}) }) as DOMRect;
+    rectSpy = vi
+      .spyOn(Element.prototype, "getBoundingClientRect")
+      .mockImplementation(function (this: Element) {
+        return this.hasAttribute("data-segment-id") ? box(500, 540) : box(0, 300);
+      });
   });
 
   afterEach(() => {
+    rectSpy.mockRestore();
     vi.clearAllMocks();
     vi.useRealTimers();
+  });
+
+  // =========================================================================
+  // Layout: the nested boxes fit by construction, with one vertical scroller
+  // =========================================================================
+
+  describe("Expanded layout", () => {
+    it("class guard: a height-capped flex column whose transcript area shrinks (jsdom has no layout; this only stops the calc() budgets returning)", () => {
+      renderPanel({});
+
+      const panel = document.getElementById("transcript-content")!;
+      expect(panel).toHaveClass("flex", "flex-col", "overflow-hidden");
+
+      const region = screen.getByRole("region", { name: /transcript content/i });
+      // The area takes the leftover height and may shrink below its content ...
+      expect(region).toHaveClass("flex-1", "min-h-0");
+      // ... and in segments view only the segments list scrolls, not the region
+      expect(region).toHaveClass("overflow-hidden");
+      expect(region).not.toHaveClass("overflow-y-auto");
+      // No fixed pixel budgets that drift from the controls above it
+      expect(region.className).not.toMatch(/calc\(/);
+    });
   });
 
   // =========================================================================
@@ -458,10 +496,46 @@ describe("TranscriptPanel — follow-playback toggle and auto-scroll (Feature 04
         );
       });
 
-      expect(scrollIntoViewMock).toHaveBeenCalledWith({
-        behavior: "smooth",
-        block: "nearest",
+      // A row below the scroller's visible box: the scroller moves down by the
+      // overshoot (540 - 300), and nothing outside it is asked to scroll.
+      expect(scrollToMock).toHaveBeenCalledWith({ top: 240, behavior: "smooth" });
+      expect(scrollIntoViewMock).not.toHaveBeenCalled();
+    });
+
+    // The sign of delta: a row above the scroller scrolls up, a partly visible
+    // row scrolls by only the hidden part, a fully visible row does not scroll.
+    it.each([
+      ["above the visible box", [-100, -60], -100],
+      ["partly below the visible box", [280, 340], 40],
+      ["fully visible", [100, 140], null],
+    ] as const)("follow scroll for a row %s", async (_name, [top, bottom], expected) => {
+      const queryClient = makeQueryClient();
+      const { rerender } = render(
+        <QueryClientProvider client={queryClient}>
+          <TranscriptPanel videoId={TEST_VIDEO_ID} followPlayback={true} toggleFollowPlayback={vi.fn()} seekTo={vi.fn()} activeSegmentId={null} />
+        </QueryClientProvider>
+      );
+      fireEvent.click(screen.getByRole("button", { name: /show transcript/i }));
+      scrollToMock.mockClear();
+      rectSpy.mockImplementation(function (this: Element) {
+        const box = (t: number, b: number): DOMRect =>
+          ({ top: t, bottom: b, left: 0, right: 100, width: 100, height: b - t, x: 0, y: t, toJSON: () => ({}) }) as DOMRect;
+        return this.hasAttribute("data-segment-id") ? box(top, bottom) : box(0, 300);
       });
+
+      await act(async () => {
+        rerender(
+          <QueryClientProvider client={queryClient}>
+            <TranscriptPanel videoId={TEST_VIDEO_ID} followPlayback={true} toggleFollowPlayback={vi.fn()} seekTo={vi.fn()} activeSegmentId={1} />
+          </QueryClientProvider>
+        );
+      });
+
+      if (expected === null) {
+        expect(scrollToMock).not.toHaveBeenCalled();
+      } else {
+        expect(scrollToMock).toHaveBeenCalledWith({ top: expected, behavior: "smooth" });
+      }
     });
 
     // =========================================================================
@@ -565,10 +639,10 @@ describe("TranscriptPanel — follow-playback toggle and auto-scroll (Feature 04
         );
       });
 
-      expect(scrollIntoViewMock).toHaveBeenCalledWith({
-        behavior: "smooth",
-        block: "nearest",
-      });
+      // A row below the scroller's visible box: the scroller moves down by the
+      // overshoot (540 - 300), and nothing outside it is asked to scroll.
+      expect(scrollToMock).toHaveBeenCalledWith({ top: 240, behavior: "smooth" });
+      expect(scrollIntoViewMock).not.toHaveBeenCalled();
     });
   });
 

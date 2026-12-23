@@ -207,6 +207,23 @@ export interface PlayerState {
 export interface PlayerControls {
   /** Seeks to `seconds` and begins playback. */
   seekTo: (seconds: number) => void;
+  /**
+   * Seeks to `seconds` without ever calling playVideo() (Feature 126). Only
+   * meaningful when canSeekWithoutStarting() is true: from an unstarted, ended
+   * or cued player the IFrame API's seekTo starts playback.
+   */
+  seekWithoutPlay: (seconds: number) => void;
+  /**
+   * True when a seek will leave the player's play state alone: the player is
+   * playing (1), paused (2) or buffering (3), read at call time. False with no
+   * player, and for unstarted (-1), ended (0) and cued (5).
+   */
+  canSeekWithoutStarting: () => boolean;
+  /**
+   * True when the player is playing (1) or buffering (3), read at call time.
+   * False with no player, before it is ready, and for every other state.
+   */
+  isPlayingOrBuffering: () => boolean;
   /** Toggles between play and pause. */
   togglePlayback: () => void;
   /** Toggles whether the transcript panel auto-scrolls during playback. */
@@ -618,6 +635,28 @@ export function useYouTubePlayer({
     player.playVideo();
   }, []);
 
+  // The player object exists from construction, but its methods only after onReady.
+  const seekWithoutPlay = useCallback((seconds: number): void => {
+    const player = playerRef.current;
+    if (player === null || typeof player.seekTo !== "function") return;
+    player.seekTo(seconds, /* allowSeekAhead */ true);
+  }, []);
+
+  const canSeekWithoutStarting = useCallback((): boolean => {
+    const player = playerRef.current;
+    if (player === null || typeof player.getPlayerState !== "function") return false;
+    const state = player.getPlayerState() as number;
+    // 1 playing, 2 paused, 3 buffering. Not the isPlaying state, which excludes buffering.
+    return state === 1 || state === 2 || state === 3;
+  }, []);
+
+  const isPlayingOrBuffering = useCallback((): boolean => {
+    const player = playerRef.current;
+    if (player === null || typeof player.getPlayerState !== "function") return false;
+    const state = player.getPlayerState() as number;
+    return state === 1 || state === 3;
+  }, []);
+
   const togglePlayback = useCallback((): void => {
     const player = playerRef.current;
     if (player === null) return;
@@ -651,6 +690,9 @@ export function useYouTubePlayer({
     followPlayback,
     // Methods
     seekTo,
+    seekWithoutPlay,
+    canSeekWithoutStarting,
+    isPlayingOrBuffering,
     togglePlayback,
     toggleFollowPlayback,
   };

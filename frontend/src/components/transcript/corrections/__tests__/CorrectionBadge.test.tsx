@@ -18,6 +18,7 @@ import { render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, it, expect, vi } from "vitest";
 import { CorrectionBadge } from "../CorrectionBadge";
+import { segmentCorrectionState } from "../../../../types/corrections";
 
 describe("CorrectionBadge", () => {
   describe("Rendering when hasCorrection is false", () => {
@@ -277,5 +278,19 @@ describe("CorrectionBadge", () => {
       // Text must be in the document and visible, not sr-only or hidden
       expect(text).toBeVisible();
     });
+  });
+});
+
+describe("segmentCorrectionState (Feature 126, FR-001)", () => {
+  it.each([
+    [true, 0, "corrected"],
+    [true, 1, "corrected"],
+    [true, 5, "corrected"],
+    [false, 1, "reverted"],
+    [false, 4, "reverted"],
+    [false, 0, null],
+    [false, -1, null],
+  ] as const)("hasCorrection=%s count=%s -> %s", (has, count, expected) => {
+    expect(segmentCorrectionState(has, count)).toBe(expected);
   });
 });

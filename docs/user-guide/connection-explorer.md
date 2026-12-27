@@ -321,10 +321,13 @@ result looks, rather than one pruned thread.
 - **"Showing N of M nodes"** tells you how much of the available neighborhood is on screen.
 - **Maximize** gives a dense neighborhood room: the graph fills the window (Esc exits), with a
   pared-down toolbar; the node cap still applies, so it's more space, not an uncapped hairball.
+- **Two entities are laid out apart.** With two entities chosen, the first is placed on the left and
+  the second on the right, and their partners settle around them: the ones both share in the band
+  between, each entity's own on its side. The layout starts from fixed positions, so the same graph
+  looks the same on every load, even after a full page reload.
 - **Your arrangement is remembered.** Move nodes or change the zoom, navigate away, and come back:
   the graph returns exactly as you left it — positions and zoom — instead of reshuffling into a fresh
-  layout. (A full page reload still re-lays out, and nodes you expanded aren't restored across
-  navigation yet.)
+  layout. (Nodes you expanded aren't restored across navigation yet.)
 
 Explore is strictly read-only: it draws only relationships already in the graph, plus the
 transcript proximity measurements below, and never infers a new one — that is a separate,
@@ -495,6 +498,45 @@ are not restored, as before.
     tags and manual links only, and is labelled that way. Connect mode and the
     `chronovista graph connect` command still show the old edge, now labelled *"mentioned in the same
     videos"* so it is not mistaken for proximity.
+
+### Finding what two entities have in common
+
+With two busy entities, the full neighborhood is too dense to see how they connect. **Only partners
+shared by both seeds** reduces it to the two of them and what they have in common.
+
+1. Choose two entities and switch to **Explore**. Turn on the layers you want compared: verified
+   relationships, shared categories, co-occurrence and transcript proximity all count.
+2. Tick **Only partners shared by both seeds**. The graph redraws with the two entities and only
+   the entities, categories and Wikidata items connected to **both**, each with its lines to each
+   of them. A partner can be connected to one entity in one way and to the other in another: for
+   example, an imported relationship to the first and transcript proximity to the second. To keep a
+   busy comparison readable, each partner has one line to each entity, however many ways they are
+   connected, and lines carry no text until you hover over or select a line or a partner. The line
+   then names every connection it stands for; the table under the graph lists each one separately.
+3. Read the count: *"14 partners shared by both"*, or *"Showing 60 of 214 partners shared by both"*
+   when there are more than the graph draws. The partners are ordered by the weaker of their two
+   transcript connections, so a partner strongly tied to both comes before one tied strongly to one
+   and weakly to the other; partners with no transcript connection follow, verified relationships
+   first, then shared categories (the more specific first), then co-occurrence.
+4. Select **See all** to open the **Shared partners** list. It pages through every shared partner,
+   25 at a time, in the same order, so none is hidden by the graph's size limit. Each row shows the
+   partner, its type, and its connection to each entity side by side: for a transcript connection,
+   its supporting videos and closest gap, any review verdict, and **Show evidence**; for a verified
+   relationship, its name; for a shared category or co-occurrence, the layer. **Add to graph** draws
+   a partner the graph left out, with its lines to both entities.
+5. Untick the box to return to the full neighborhood with the same settings.
+
+The view is kept in the page address, together with which layers are on, so a link reproduces it.
+The transcript settings (window, video range, **No direct imported relationship**, **Hide transcript
+edges of pairs I've reviewed**) apply to each entity's side separately: if a filter hides the
+transcript pair on one side, that side's connection goes, and the partner stays shared only if it has
+another visible connection to that entity. Categories with more members than the category size limit
+are not compared, and verified relationships and categories are as of the last graph export.
+
+If one of the entities is not in the exported graph, only transcript connections can be compared, and
+the view says so. Expanding a node still works with the box ticked; the nodes it adds are marked
+*added by expansion*, and a partner you add from a list that is not shared is marked *not shared by
+both*.
 
 ## See also
 

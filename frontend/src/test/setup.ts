@@ -8,8 +8,11 @@
  */
 
 import '@testing-library/jest-dom';
-import { afterEach, vi } from 'vitest';
+import { afterEach, expect, vi } from 'vitest';
+import { toHaveNoViolations } from 'jest-axe';
 import { cleanup } from '@testing-library/react';
+
+expect.extend(toHaveNoViolations);
 
 // Cleanup after each test case (e.g. clearing jsdom)
 afterEach(() => {

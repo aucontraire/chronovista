@@ -16,7 +16,7 @@ from collections.abc import Iterable
 from typing import TYPE_CHECKING, Any, Literal
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
 from chronovista.graph import Neo4jClient, serving_state
 from chronovista.models.graph_connection import (
@@ -114,6 +114,18 @@ _LAYER_RANK: dict[EdgeLayer, int] = {
 }
 
 
+def connection_rank(candidate: NeighborCandidate | None) -> tuple[int, int]:
+    """A connection's strength by the neighbourhood's own order (Feature 127, FR-010).
+
+    ``(layer rank, sort_size)``: verified before category (smaller category first) before
+    co-occurrence; no graph connection ranks last. The shared view's tie-break uses this, so its
+    notion of "strongest" is :data:`_LAYER_RANK`'s, not a copy.
+    """
+    if candidate is None:
+        return (len(_LAYER_RANK), 0)
+    return (_LAYER_RANK[candidate.layer], candidate.sort_size)
+
+
 class NeighborCandidate(BaseModel):
     """One already-layer-classified candidate neighbor for the Explore neighborhood.
 
@@ -128,6 +140,22 @@ class NeighborCandidate(BaseModel):
     name: str = ""
 
     model_config = ConfigDict(frozen=True, strict=True)
+
+
+class SeedNeighbors(BaseModel):
+    """Each seed's complete neighbours in the exported graph (Feature 127, FR-002, FR-003).
+
+    The shared view intersects these with each seed's transcript partners, so a node linked to
+    one seed in the graph and to the other in transcripts is shared; the graph alone cannot
+    decide it. ``edges`` maps a seed's ``node_key`` to its neighbours, each with every
+    visible-layer edge between them (the other seed included, so the seeds' direct edges are
+    there). ``nodes`` holds every neighbour's node; ``best`` each neighbour's strongest
+    connection to either seed by the neighbourhood's own rank, for the shared view's tie-break.
+    """
+
+    edges: dict[str, dict[str, list[GraphEdge]]] = Field(default_factory=dict)
+    nodes: dict[str, GraphNode] = Field(default_factory=dict)
+    best: dict[str, NeighborCandidate] = Field(default_factory=dict)
 
 
 def rank_and_cap_neighbors(
@@ -152,7 +180,7 @@ def rank_and_cap_neighbors(
     """
     best: dict[str, tuple[int, int, str]] = {}
     for candidate in candidates:
-        rank = (_LAYER_RANK[candidate.layer], candidate.sort_size, candidate.name)
+        rank = (*connection_rank(candidate), candidate.name)
         if candidate.node_key not in best or rank < best[candidate.node_key]:
             best[candidate.node_key] = rank
     total_distinct = len(best)
@@ -998,6 +1026,7 @@ class Neo4jGraphRepository:
             "AND ($maxcat IS NULL OR NOT (n:Category) OR n.globalSize IS NULL "
             "OR n.globalSize <= $maxcat) "
             "RETURN type(r) AS rtype, r.layer AS rlayer, elementId(n) AS n_elem, "
+            "(startNode(r) = s) AS s_src, "
             "n.entityId AS n_entity_id, n.name AS n_name, n.globalSize AS n_globalsize, "
             "CASE WHEN n:Entity THEN coalesce(n.entityType, '') "
             "ELSE head(labels(n)) END AS n_label"
@@ -1046,6 +1075,80 @@ class Neo4jGraphRepository:
                 )
             )
         return edges
+
+    def _neighbor_node(self, row: dict[str, Any]) -> GraphNode:
+        """The node for one :meth:`_neighbor_edges` row: an entity, or a category/stub bridge."""
+        is_bridge = row["n_entity_id"] is None
+        label = str(row["n_label"] or "")
+        return GraphNode(
+            entity_id=None if is_bridge else row["n_entity_id"],
+            name=str(row["n_name"] or ""),
+            label=label,
+            is_bridge=is_bridge,
+            specificity=(
+                self._specificity(row["n_globalsize"]) if label == "Category" else None
+            ),
+        )
+
+    async def seed_neighbors(
+        self,
+        seed_keys: list[str],
+        *,
+        layers: frozenset[EdgeLayer],
+        max_category_size: int | None,
+    ) -> SeedNeighbors:
+        """Each seed's complete neighbours on the visible graph layers (Feature 127).
+
+        Not capped: it uses the neighbourhood's own uncapped read (:meth:`_neighbor_edges`),
+        once per seed because its rows do not say which frontier node they came from, with the
+        same filters (:func:`edge_layer_for`, ``EXPLORE_EXCLUDED_EDGE_TYPES``, the category size
+        limit). Each row is one relationship, so the seed–neighbour edges come straight from
+        the rows: no mesh read over the neighbours, whose cost would grow with the square of
+        the shared set, and no partner–partner edge (FR-006). It runs no query of its own.
+        Transcript proximity is not in the graph; a request for it alone reads nothing.
+        """
+        wanted = frozenset(layers) - {EdgeLayer.PROXIMITY}
+        result = SeedNeighbors()
+        if not wanted:
+            return result
+        for seed in seed_keys:
+            by_neighbor: dict[str, list[GraphEdge]] = {}
+            for row in await self._neighbor_edges([seed], max_category_size):
+                rtype = str(row["rtype"])
+                if rtype in EXPLORE_EXCLUDED_EDGE_TYPES:
+                    continue
+                layer = edge_layer_for(rtype, row["rlayer"])
+                nkey = str(row["n_elem"])
+                if layer not in wanted or nkey == seed:
+                    continue
+                # Oriented as the mesh read orients edges (smaller element id first, with
+                # ``forward`` the stored direction from it), so a relationship has one identity
+                # in the shared and the full view.
+                seed_first = seed < nkey
+                by_neighbor.setdefault(nkey, []).append(
+                    GraphEdge(
+                        source_key=seed if seed_first else nkey,
+                        target_key=nkey if seed_first else seed,
+                        edge_type=rtype,
+                        layer=layer,
+                        forward=bool(row["s_src"]) == seed_first,
+                    )
+                )
+                if nkey in seed_keys:
+                    continue
+                if nkey not in result.nodes:
+                    result.nodes[nkey] = self._neighbor_node(row)
+                candidate = NeighborCandidate(
+                    node_key=nkey,
+                    layer=layer,
+                    sort_size=int(row["n_globalsize"] or 0),
+                    name=str(row["n_name"] or ""),
+                )
+                held = result.best.get(nkey)
+                if held is None or connection_rank(candidate) < connection_rank(held):
+                    result.best[nkey] = candidate
+            result.edges[seed] = by_neighbor
+        return result
 
     async def neighborhood(
         self,
@@ -1116,20 +1219,7 @@ class Neo4jGraphRepository:
             truncated = truncated or hop_trunc
             new_frontier: list[str] = []
             for nkey in kept_keys:
-                row = row_by_key[nkey]
-                is_bridge = row["n_entity_id"] is None
-                label = str(row["n_label"] or "")
-                nodes[nkey] = GraphNode(
-                    entity_id=None if is_bridge else row["n_entity_id"],
-                    name=str(row["n_name"] or ""),
-                    label=label,
-                    is_bridge=is_bridge,
-                    specificity=(
-                        self._specificity(row["n_globalsize"])
-                        if label == "Category"
-                        else None
-                    ),
-                )
+                nodes[nkey] = self._neighbor_node(row_by_key[nkey])
                 kept.add(nkey)
                 new_frontier.append(nkey)
             frontier = new_frontier

@@ -15,11 +15,13 @@ from __future__ import annotations
 from collections.abc import Collection, Sequence
 from uuid import UUID
 
+from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from chronovista.models.connection_evidence import (
     ProximityEdgeDetail,
     ProximityLayerSummary,
+    ProximityPartner,
     ProximitySettings,
 )
 from chronovista.models.graph_connection import (
@@ -28,6 +30,10 @@ from chronovista.models.graph_connection import (
     GraphEdge,
     GraphNode,
     GraphSubgraph,
+    SharedConnection,
+    SharedPartner,
+    SharedPartnerPage,
+    SharedSummary,
     SubgraphNode,
 )
 from chronovista.repositories.named_entity_repository import NamedEntityRepository
@@ -35,6 +41,8 @@ from chronovista.repositories.neo4j_graph_repository import (
     DEFAULT_EXPLORE_LAYERS,
     EntityNotInGraphError,
     Neo4jGraphRepository,
+    SeedNeighbors,
+    connection_rank,
 )
 from chronovista.services import proximity_service
 
@@ -67,6 +75,38 @@ def cap_proximity_partners(
         size -= 1
 
 
+# The order layers are listed in a shared summary: the order Explore offers them.
+_LAYER_ORDER = (
+    EdgeLayer.VERIFIED,
+    EdgeLayer.CATEGORY,
+    EdgeLayer.CO_OCCURRENCE,
+    EdgeLayer.PROXIMITY,
+)
+
+
+def _proximity_edge(
+    seed: UUID,
+    seed_key: str,
+    partner: ProximityPartner,
+    partner_key: str,
+) -> GraphEdge:
+    """A transcript edge between a seed and one of its partners, in canonical order."""
+    pair = proximity_edge_key(seed, partner.entity_id)
+    key_of = {seed: seed_key, partner.entity_id: partner_key}
+    return GraphEdge(
+        source_key=key_of[pair[0]],
+        target_key=key_of[pair[1]],
+        edge_type="PROXIMITY",
+        layer=EdgeLayer.PROXIMITY,
+        proximity=ProximityEdgeDetail(
+            video_count=partner.video_count,
+            closest_gap_seconds=partner.closest_gap_seconds,
+            verdict=partner.verdict,
+            updating=partner.updating,
+        ),
+    )
+
+
 def proximity_edge_key(a: UUID, b: UUID) -> tuple[UUID, UUID]:
     """One transcript edge per pair, whichever entity was explored (Feature 123, FR-001).
 
@@ -74,6 +114,14 @@ def proximity_edge_key(a: UUID, b: UUID) -> tuple[UUID, UUID]:
     B–A read from B are the same edge.
     """
     return (a, b) if a < b else (b, a)
+
+
+class _SharedRead(BaseModel):
+    """What the shared view read: the ordered page, the seeds' nodes and their direct edges."""
+
+    page: SharedPartnerPage
+    seed_nodes: list[SubgraphNode]
+    direct_edges: list[GraphEdge]
 
 
 class AmbiguousEntityError(LookupError):
@@ -170,15 +218,30 @@ class ConnectionService:
         session: AsyncSession | None = None,
         proximity: ProximitySettings | None = None,
         proximity_limit: int = 60,
+        shared: bool = False,
     ) -> GraphSubgraph:
         """Explore-mode neighborhood subgraph (Feature 115), with the transcript layer (Feature 123).
 
         Without ``EdgeLayer.PROXIMITY`` this is a read-only passthrough: the repository owns the
         Cypher, ranking and assembly, and nothing changes. With it, :meth:`_with_proximity` merges
         each seed's transcript partners, read from Postgres in ``session``, into the graph's
-        layers.
+        layers. With ``shared`` (Feature 127) it is :meth:`_shared_subgraph`: the two seeds and
+        the first ``limit`` partners they share; ``radius`` and ``proximity_limit`` do not apply
+        there.
         """
         wanted = layers if layers is not None else DEFAULT_EXPLORE_LAYERS
+        if shared:
+            if session is None:
+                raise ValueError("the shared view reads Postgres: pass a session")
+            return await self._shared_subgraph(
+                seeds,
+                session=session,
+                layers=wanted,
+                max_category_size=max_category_size,
+                proximity=proximity or ProximitySettings(),
+                limit=min(limit, max(0, ceiling - 2)),
+                ceiling=ceiling,
+            )
         if EdgeLayer.PROXIMITY not in wanted:
             return await self._repository.neighborhood(
                 seeds,
@@ -337,20 +400,8 @@ class ConnectionService:
                 if pair in drawn:
                     continue
                 drawn.add(pair)
-                key_of = {seed: seed_keys[seed], partner.entity_id: partner.node_key}
                 edges.append(
-                    GraphEdge(
-                        source_key=key_of[pair[0]],
-                        target_key=key_of[pair[1]],
-                        edge_type="PROXIMITY",
-                        layer=EdgeLayer.PROXIMITY,
-                        proximity=ProximityEdgeDetail(
-                            video_count=partner.video_count,
-                            closest_gap_seconds=partner.closest_gap_seconds,
-                            verdict=partner.verdict,
-                            updating=partner.updating,
-                        ),
-                    )
+                    _proximity_edge(seed, seed_keys[seed], partner, partner.node_key)
                 )
             summaries.append(page.summary.model_copy(update={"shown": shown}))
 
@@ -368,6 +419,243 @@ class ConnectionService:
             at_ceiling=base.at_ceiling or shrunk or len(nodes) >= ceiling,
             proximity=summaries,
         )
+
+    async def shared_partners(
+        self,
+        seeds: Sequence[UUID],
+        *,
+        session: AsyncSession,
+        layers: frozenset[EdgeLayer],
+        max_category_size: int | None,
+        proximity: ProximitySettings,
+        use_graph: bool = True,
+    ) -> SharedPartnerPage:
+        """Every partner two seeds share, in the shared view's order: the ONE home (Feature 127).
+
+        A partner is shared when it is connected to each seed on at least one visible layer; the
+        two connections may be on different layers (FR-002), so the intersection is taken here,
+        across both stores. Complete, not capped (FR-003): the graph side reads each seed's
+        uncapped neighbours (:meth:`Neo4jGraphRepository.seed_neighbors`), the transcript side
+        each seed's every matched partner (:func:`proximity_service.entity_partners` with
+        ``limit=None``), so its values are the layer's and the panel's (P4). The transcript
+        layer's filters apply per seed: a filter that hides one side's pair removes only that
+        connection. A seed outside the exported graph can be compared on transcripts only, and a
+        seed that is not live (merged or deprecated) on graph layers only; ``unavailable_layers``
+        says which. ``use_graph=False`` (a transcript-only request while the graph is
+        unavailable or rebuilding) reads nothing from the graph, so partners are keyed
+        ``entity:<uuid>``.
+
+        Order (FR-010, FR-011): the weaker of the two transcript connections, more videos first
+        (a side without one counts 0); then the strongest other connection to either seed, by
+        the neighbourhood's own rank (:func:`connection_rank`); then the name, case-insensitive;
+        then the entity id, or the graph key for a category or Wikidata item. So the same data
+        and settings always give the same order, and page one of the list is what the graph
+        draws. Read-only, meant to run inside one snapshot.
+        """
+        read = await self._shared_read(
+            seeds,
+            session=session,
+            layers=layers,
+            max_category_size=max_category_size,
+            proximity=proximity,
+            use_graph=use_graph,
+        )
+        return read.page
+
+    async def _shared_read(
+        self,
+        seeds: Sequence[UUID],
+        *,
+        session: AsyncSession,
+        layers: frozenset[EdgeLayer],
+        max_category_size: int | None,
+        proximity: ProximitySettings,
+        use_graph: bool = True,
+    ) -> _SharedRead:
+        """The reads behind :meth:`shared_partners`, with the seeds' own nodes and direct edges."""
+        a, b = self._two_seeds(seeds)
+        seed_nodes = (
+            await self._repository.nodes_for_entities([a, b]) if use_graph else {}
+        )
+        live = await NamedEntityRepository().live_summaries(session, [a, b])
+        for seed in (a, b):
+            if seed not in seed_nodes and seed not in live:
+                raise EntityNotInGraphError(seed, kind="id")
+        keys = {
+            seed: seed_nodes[seed][0] if seed in seed_nodes else f"entity:{seed}"
+            for seed in (a, b)
+        }
+        graph_layers = frozenset(layers) - {EdgeLayer.PROXIMITY}
+        present = [seed for seed in (a, b) if seed in seed_nodes]
+        graph = (
+            await self._repository.seed_neighbors(
+                [keys[seed] for seed in present],
+                layers=graph_layers,
+                max_category_size=max_category_size,
+            )
+            if present and graph_layers
+            else SeedNeighbors()
+        )
+        reach: dict[UUID, dict[str, list[GraphEdge]]] = {
+            seed: {k: list(v) for k, v in graph.edges.get(keys[seed], {}).items()}
+            for seed in (a, b)
+        }
+        nodes = dict(graph.nodes)
+
+        summaries: list[ProximityLayerSummary] = []
+        if EdgeLayer.PROXIMITY in layers:
+            pages = {
+                seed: await proximity_service.entity_partners(
+                    session, entity_id=seed, settings=proximity, limit=None
+                )
+                for seed in (a, b)
+                if seed in live
+            }
+            in_graph = (
+                await self._repository.nodes_for_entities(
+                    sorted({p.entity_id for page in pages.values() for p in page.items})
+                )
+                if use_graph
+                else {}
+            )
+            for seed, page in pages.items():
+                summaries.append(page.summary)
+                for partner in page.items:
+                    if partner.entity_id in keys:
+                        partner_key = keys[partner.entity_id]
+                    elif partner.entity_id in in_graph:
+                        partner_key, node = in_graph[partner.entity_id]
+                        nodes.setdefault(partner_key, node)
+                    else:
+                        partner_key = f"entity:{partner.entity_id}"
+                        nodes.setdefault(
+                            partner_key,
+                            GraphNode(
+                                entity_id=partner.entity_id,
+                                name=partner.name,
+                                label=partner.entity_type,
+                                is_bridge=False,
+                            ),
+                        )
+                    reach[seed].setdefault(partner_key, []).append(
+                        _proximity_edge(seed, keys[seed], partner, partner_key)
+                    )
+
+        seed_keys = set(keys.values())
+        shared_keys = (set(reach[a]) & set(reach[b])) - seed_keys
+
+        def order(row: SharedPartner) -> tuple[int, tuple[int, int], str, str]:
+            node = row.node
+            weaker = min(row.to_a.transcript_videos, row.to_b.transcript_videos)
+            stable = str(node.entity_id) if node.entity_id is not None else row.node_key
+            return (
+                -weaker,
+                connection_rank(graph.best.get(row.node_key)),
+                node.name.casefold(),
+                stable,
+            )
+
+        items = sorted(
+            (
+                SharedPartner(
+                    node_key=key,
+                    node=nodes[key],
+                    to_a=SharedConnection(seed_entity_id=a, edges=reach[a][key]),
+                    to_b=SharedConnection(seed_entity_id=b, edges=reach[b][key]),
+                )
+                for key in shared_keys
+            ),
+            key=order,
+        )
+        compared = [layer for layer in _LAYER_ORDER if layer in layers]
+        unavailable = [
+            layer
+            for layer in compared
+            if (layer in graph_layers and len(present) < 2)
+            or (layer is EdgeLayer.PROXIMITY and len(live) < 2)
+        ]
+        # The seeds' direct edges, each once: the graph's from one side (an undirected read
+        # returns each from both), the transcript edge from whichever side read it.
+        direct = list(reach[a].get(keys[b], []))
+        if not any(edge.proximity is not None for edge in direct):
+            direct += [e for e in reach[b].get(keys[a], []) if e.proximity is not None]
+        seed_subnodes = []
+        for seed in (a, b):
+            if seed in seed_nodes:
+                node = seed_nodes[seed][1]
+            else:
+                name, entity_type = live[seed]
+                node = GraphNode(entity_id=seed, name=name, label=entity_type)
+            seed_subnodes.append(SubgraphNode(node_key=keys[seed], node=node))
+        return _SharedRead(
+            page=SharedPartnerPage(
+                summary=SharedSummary(
+                    seeds=[a, b],
+                    total=len(items),
+                    shown=len(items),
+                    layers=compared,
+                    unavailable_layers=unavailable,
+                    proximity=summaries,
+                ),
+                items=items,
+                limit=max(1, len(items)),
+                total=len(items),
+            ),
+            seed_nodes=seed_subnodes,
+            direct_edges=direct,
+        )
+
+    async def _shared_subgraph(
+        self,
+        seeds: Sequence[UUID],
+        *,
+        session: AsyncSession,
+        layers: frozenset[EdgeLayer],
+        max_category_size: int | None,
+        proximity: ProximitySettings,
+        limit: int,
+        ceiling: int,
+    ) -> GraphSubgraph:
+        """The shared view's graph (FR-006, FR-009): the seeds and the first ``limit`` partners.
+
+        Only seed–seed and seed–partner edges are drawn, never partner–partner: the view shows
+        each partner's two connections. ``shared_first_page`` repeats the drawn partners, so the
+        companion list's first page costs no second read.
+        """
+        read = await self._shared_read(
+            seeds,
+            session=session,
+            layers=layers,
+            max_category_size=max_category_size,
+            proximity=proximity,
+        )
+        page = read.page
+        drawn = page.items[:limit]
+        nodes = {node.node_key: node for node in read.seed_nodes}
+        edges = list(read.direct_edges)
+        for partner in drawn:
+            nodes[partner.node_key] = SubgraphNode(
+                node_key=partner.node_key, node=partner.node
+            )
+            edges.extend(partner.to_a.edges)
+            edges.extend(partner.to_b.edges)
+        return GraphSubgraph(
+            nodes=list(nodes.values()),
+            edges=edges,
+            truncated=len(drawn) < len(page.items),
+            total_available=len(page.items),
+            seeds=list(page.summary.seeds),
+            at_ceiling=len(nodes) >= ceiling,
+            proximity=page.summary.proximity,
+            shared=page.summary.model_copy(update={"shown": len(drawn)}),
+            shared_first_page=drawn,
+        )
+
+    @staticmethod
+    def _two_seeds(seeds: Sequence[UUID]) -> tuple[UUID, UUID]:
+        if len(seeds) != 2 or seeds[0] == seeds[1]:
+            raise ValueError("the shared view compares two different seeds")
+        return seeds[0], seeds[1]
 
     @staticmethod
     def _apply_coincidence_policy(result: GraphConnection) -> GraphConnection:

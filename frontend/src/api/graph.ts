@@ -418,6 +418,47 @@ export interface GraphSubgraph {
   at_ceiling: boolean;
   /** One summary per explored seed when the proximity layer was requested. */
   proximity?: ProximityLayerSummary[];
+  /** Set exactly when the request had `shared=true` (Feature 127). */
+  shared?: SharedSummary | null;
+  /** The partners the graph draws, as list rows; set exactly with `shared`. */
+  shared_first_page?: SharedPartner[] | null;
+}
+
+// --- Shared partners of two seeds (Feature 127) -----------------------------
+// Mirrors `SharedSummary`, `SharedPartner` and `SharedConnection` in `models/graph_connection.py`.
+
+export interface SharedSummary {
+  /** The two seeds, in the order of the request. */
+  seeds: string[];
+  total: number;
+  shown: number;
+  /** The visible layers the shared set was computed on. */
+  layers: EdgeLayer[];
+  /** Graph layers that could not be compared because a seed is outside the exported graph. */
+  unavailable_layers: EdgeLayer[];
+  proximity: ProximityLayerSummary[];
+}
+
+/** One seed's edges to a partner. Map to seeds by `seed_entity_id`, never by position. */
+export interface SharedConnection {
+  seed_entity_id: string;
+  edges: GraphEdge[];
+}
+
+export interface SharedPartner {
+  node_key: string;
+  node: GraphNode;
+  to_a: SharedConnection;
+  to_b: SharedConnection;
+}
+
+export interface SharedPartnerPage {
+  summary: SharedSummary;
+  items: SharedPartner[];
+  limit: number;
+  offset: number;
+  /** The same count as `summary.total`, as ProximityPartnerPage carries one. */
+  total?: number;
 }
 
 /** Request-side proximity settings; `maxVideos: null` means "Any". */
@@ -449,6 +490,8 @@ export interface NeighborhoodParams {
   proximity?: ProximityRequest | undefined;
   /** Transcript partners drawn per explored seed; sent only with the proximity layer. */
   proximityLimit?: number | undefined;
+  /** Reduce the graph to the two seeds and the partners connected to both (Feature 127). */
+  shared?: boolean | undefined;
 }
 
 function setProximitySettings(params: URLSearchParams, p: ProximityRequest): void {
@@ -460,7 +503,7 @@ function setProximitySettings(params: URLSearchParams, p: ProximityRequest): voi
 }
 
 export async function fetchNeighborhood(
-  { seeds, radius, limit, ceiling, edgeTypes, maxCategorySize, proximity, proximityLimit }: NeighborhoodParams,
+  { seeds, radius, limit, ceiling, edgeTypes, maxCategorySize, proximity, proximityLimit, shared }: NeighborhoodParams,
   signal?: AbortSignal,
 ): Promise<GraphSubgraph> {
   const params = new URLSearchParams();
@@ -472,7 +515,9 @@ export async function fetchNeighborhood(
   if (maxCategorySize !== undefined) {
     params.set("max_category_size", String(maxCategorySize));
   }
-  if (edgeTypes?.includes("proximity")) {
+  if (shared) params.set("shared", "true");
+  // A shared request reads the transcript partners whether or not the layer is drawn.
+  if (shared || edgeTypes?.includes("proximity")) {
     setProximitySettings(params, proximity ?? DEFAULT_PROXIMITY_REQUEST);
     if (proximityLimit !== undefined) params.set("proximity_limit", String(proximityLimit));
   }
@@ -515,6 +560,32 @@ export async function fetchProximityPair(
   const params = new URLSearchParams({ a, b });
   setProximitySettings(params, settings);
   return apiFetch<ProximityPairStatus>(`/graph/proximity/pair?${params.toString()}`, {
+    timeout: 30000,
+    ...(signal !== undefined ? { externalSignal: signal } : {}),
+  });
+}
+
+export interface SharedPartnersParams {
+  seeds: string[];
+  edgeTypes?: string[] | undefined;
+  maxCategorySize?: number | undefined;
+  settings: ProximityRequest;
+  limit?: number | undefined;
+  offset?: number | undefined;
+}
+
+export async function fetchSharedPartners(
+  { seeds, edgeTypes, maxCategorySize, settings, limit, offset }: SharedPartnersParams,
+  signal?: AbortSignal,
+): Promise<SharedPartnerPage> {
+  const params = new URLSearchParams();
+  for (const seed of seeds) params.append("seed", seed);
+  for (const t of edgeTypes ?? []) params.append("edge_types", t);
+  if (maxCategorySize !== undefined) params.set("max_category_size", String(maxCategorySize));
+  setProximitySettings(params, settings);
+  if (limit !== undefined) params.set("limit", String(limit));
+  if (offset !== undefined) params.set("offset", String(offset));
+  return apiFetch<SharedPartnerPage>(`/graph/shared-partners?${params.toString()}`, {
     timeout: 30000,
     ...(signal !== undefined ? { externalSignal: signal } : {}),
   });

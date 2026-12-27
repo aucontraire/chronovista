@@ -12,7 +12,8 @@ import userEvent from "@testing-library/user-event";
 import { ExplorePanel } from "../ExplorePanel";
 import { MaximizeOverlay } from "../MaximizeOverlay";
 import { fake } from "./fakeCytoscape";
-import { fixtureSubgraph } from "./fixtures";
+import { PANEL_STATE, fixtureSubgraph } from "./fixtures";
+import { StatefulPanel } from "./StatefulPanel";
 
 vi.mock("cytoscape-fcose", () => ({ default: {} }));
 vi.mock("cytoscape", async () => (await import("./fakeCytoscape")).fakeCytoscapeModule);
@@ -57,7 +58,7 @@ describe("maximize: same cy instance, resize + fit", () => {
     render(
       <>
         <button type="button">Outside control</button>
-        <ExplorePanel proximityOn={false} onProximityOnChange={vi.fn()} onProximityChange={vi.fn()} seeds={["a", "b"]} />
+        <StatefulPanel proximityOn={false} onProximityOnChange={vi.fn()} onProximityChange={vi.fn()} seeds={["a", "b"]} />
       </>,
     );
     await waitFor(() => expect(fake.layoutCalls).toHaveLength(1));
@@ -182,11 +183,11 @@ describe("maximize: same cy instance, resize + fit", () => {
 
   it("renders graphs up to the 250-node ceiling (above Connect's 150 default) and hides beyond it", () => {
     withSubgraph(198); // 200 nodes
-    const { unmount } = render(<ExplorePanel proximityOn={false} onProximityOnChange={vi.fn()} onProximityChange={vi.fn()} seeds={["a"]} />);
+    const { unmount } = render(<StatefulPanel proximityOn={false} onProximityOnChange={vi.fn()} onProximityChange={vi.fn()} seeds={["a"]} />);
     expect(screen.getByTestId("connection-graph")).toBeInTheDocument();
     unmount();
     withSubgraph(258); // 260 nodes
-    render(<ExplorePanel proximityOn={false} onProximityOnChange={vi.fn()} onProximityChange={vi.fn()} seeds={["a"]} />);
+    render(<ExplorePanel {...PANEL_STATE} proximityOn={false} onProximityOnChange={vi.fn()} onProximityChange={vi.fn()} seeds={["a"]} />);
     expect(screen.getByTestId("graph-too-large")).toBeInTheDocument();
   });
 });

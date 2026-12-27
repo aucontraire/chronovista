@@ -628,6 +628,36 @@ class TestEntityPartners:
         }
         assert all(p.node_key == f"entity:{p.entity_id}" for p in at_120.items)
 
+    async def test_no_limit_returns_every_matched_partner_in_order(
+        self, db_session: AsyncSession
+    ) -> None:
+        # Feature 127 (research R4): the shared view intersects complete partner sets, so
+        # `limit=None` must return every matched partner, in the page order an int limit uses.
+        a = await seed_entity(db_session)
+        partners = [await seed_entity(db_session) for _ in range(3)]
+        for count, partner in zip((1, 3, 2), partners, strict=True):
+            for _ in range(count):
+                await seed_timed_comentions(
+                    db_session,
+                    entity_a=a,
+                    entity_b=partner,
+                    video_id=_video(),
+                    moments=[(10.0, 12.0)],
+                )
+
+        everything = await proximity_service.entity_partners(
+            db_session, entity_id=a, settings=ProximitySettings(), limit=None
+        )
+        first_two = await proximity_service.entity_partners(
+            db_session, entity_id=a, settings=ProximitySettings(), limit=2
+        )
+
+        assert [p.video_count for p in everything.items] == [3, 2, 1]
+        assert (everything.total, everything.summary.shown) == (3, 3)
+        assert everything.limit == 3
+        assert first_two.items == everything.items[:2]
+        assert first_two.summary.shown == 2
+
     async def test_a_merged_partner_is_never_drawn(
         self, db_session: AsyncSession
     ) -> None:

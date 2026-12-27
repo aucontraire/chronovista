@@ -12,13 +12,16 @@ export interface FakeDef {
   group: string;
   data: Record<string, unknown>;
   classes?: string;
+  /** Where a node is added; a layout's starting point. */
+  position?: { x: number; y: number };
 }
 
 interface FakeEl {
   id: () => string;
   classNames: string;
-  data: (patch: Record<string, unknown>) => void;
+  data: (arg: Record<string, unknown> | string) => unknown;
   classes: (next: string) => void;
+  selected: () => boolean;
   position: () => { x: number; y: number };
   addClass: (c: string) => void;
   removeClass: (c: string) => void;
@@ -80,6 +83,7 @@ class Coll {
   remove() {
     this.items.forEach((e) => this.store.delete(e.id()));
   }
+
   not(sel: string) {
     const cls = sel.replace(".", "");
     return new Coll(
@@ -106,9 +110,11 @@ const factory = vi.fn(() => {
       isNode: () => boolean;
       data: (k: string) => unknown;
       renderedPosition: () => { x: number; y: number };
+      id: () => string;
     };
   }) => void;
   const handlers = new Map<string, { selector: string | undefined; fn: Handler }[]>();
+  const selectedIds = new Set<string>();
   const view = { pan: { x: 0, y: 0 }, zoom: 1 };
   const all = (group?: string) =>
     new Coll(
@@ -129,7 +135,8 @@ const factory = vi.fn(() => {
         const el: FakeEl = {
           id: () => id,
           classNames: def.classes ?? "",
-          data: (patch) => void Object.assign(def.data, patch),
+          data: (arg) => (typeof arg === "string" ? def.data[arg] : void Object.assign(def.data, arg)),
+          selected: () => selectedIds.has(id),
           classes: (next) => void (el.classNames = next),
           position: () => positions.get(id) ?? { x: 0, y: 0 },
           addClass: (c) => {
@@ -140,6 +147,7 @@ const factory = vi.fn(() => {
           },
           hasClass: (c) => el.classNames.split(" ").includes(c),
         };
+        if (def.position) positions.set(id, def.position);
         store.set(id, { def, el });
         cy.added.push(def);
       }
@@ -159,6 +167,8 @@ const factory = vi.fn(() => {
     setPosition: (id, pos) => void positions.set(id, pos),
     setViewport: (v) => void Object.assign(view, v),
     emit(event, id) {
+      if (id && event === "select") selectedIds.add(id);
+      if (id && event === "unselect") selectedIds.delete(id);
       const def = id ? store.get(id)?.def : undefined;
       const isEdge = def?.group === "edges";
       for (const { selector, fn } of handlers.get(event) ?? []) {
@@ -169,6 +179,7 @@ const factory = vi.fn(() => {
           target: {
             isNode: () => def?.group === "nodes",
             data: (k: string) => def?.data[k],
+            id: () => id ?? "",
             renderedPosition: () => (id ? positions.get(id) : undefined) ?? { x: 0, y: 0 },
           },
         });

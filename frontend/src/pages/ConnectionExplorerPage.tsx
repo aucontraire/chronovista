@@ -24,9 +24,15 @@ import { GraphModeToggle } from "../components/graph/GraphModeToggle";
 import type { GraphMode } from "../components/graph/GraphModeToggle";
 import { NodeTypeLegend } from "../components/graph/NodeTypeLegend";
 import { EvidencePanel } from "../components/graph/EvidencePanel";
-import { buildConnectionModel, hasKnowledgeBaseConnection } from "../components/graph/connectionModel";
+import {
+  DEFAULT_CATEGORY_SIZE,
+  buildConnectionModel,
+  hasKnowledgeBaseConnection,
+} from "../components/graph/connectionModel";
 import { DEFAULT_PROXIMITY_WINDOW, PROXIMITY_WINDOWS } from "../api/graph";
+import { DEFAULT_ENABLED_LAYERS, EDGE_LAYERS } from "../components/graph/EdgeLayerControls";
 import type {
+  EdgeLayer,
   GraphConnection,
   GraphNode,
   ProximityRequest,
@@ -38,7 +44,6 @@ import { useEntityDetail } from "../hooks/useEntityDetail";
 const TABLE_ID = "connection-table";
 const MIN_HOPS = 3;
 const MAX_HOPS = 6; // mirror the server cap (/graph/connect max_hops le=6)
-const DEFAULT_CATEGORY_SIZE = 500;
 const DEFAULT_MIN_VIDEOS = 1;
 /** Far beyond any real video count, so a hand-edited address cannot ask for an absurd range. */
 const MAX_VIDEO_PARAM = 10000;
@@ -55,6 +60,25 @@ function parseVideoCount(raw: string | null): number | null {
   if (raw === null || !/^\d+$/.test(raw)) return null;
   const n = Number(raw);
   return n >= 1 && n <= MAX_VIDEO_PARAM ? n : null;
+}
+
+/** The layers `layers=` can carry; the transcript layer stays `px=1`. */
+const LISTED_LAYERS = EDGE_LAYERS.filter((l) => l !== "proximity");
+
+/**
+ * The visible non-proximity layers from the address (FR-008a). Absent, or listing nothing known,
+ * is the default; an empty list is "none". Unknown values are ignored.
+ */
+function parseLayers(raw: string | null): ReadonlySet<EdgeLayer> {
+  if (raw === null) return DEFAULT_ENABLED_LAYERS;
+  if (raw === "") return new Set();
+  const listed = new Set(raw.split(",").filter((v) => LISTED_LAYERS.some((l) => l === v)));
+  if (listed.size === 0) return DEFAULT_ENABLED_LAYERS;
+  return new Set(LISTED_LAYERS.filter((l) => listed.has(l)));
+}
+
+function sameLayers(a: ReadonlySet<EdgeLayer>, b: ReadonlySet<EdgeLayer>): boolean {
+  return a.size === b.size && [...a].every((l) => b.has(l));
 }
 
 /**
@@ -241,6 +265,23 @@ export function ConnectionExplorerPage() {
     setSearchParams(params, { replace: true, preventScrollReset: true });
   }
 
+  const layers = useMemo(() => parseLayers(searchParams.get("layers")), [searchParams]);
+  // The shared view needs two distinct seeds; the address alone cannot make it on for one.
+  const sharedOn = searchParams.get("shared") === "1" && a !== null && b !== null && a !== b;
+
+  function setLayers(next: ReadonlySet<EdgeLayer>) {
+    const params = new URLSearchParams(searchParams);
+    if (sameLayers(next, DEFAULT_ENABLED_LAYERS)) params.delete("layers");
+    else params.set("layers", LISTED_LAYERS.filter((l) => next.has(l)).join(","));
+    setSearchParams(params, { replace: true, preventScrollReset: true });
+  }
+
+  function setShared(on: boolean) {
+    const params = new URLSearchParams(searchParams);
+    setFlag(params, "shared", on);
+    setSearchParams(params, { replace: true, preventScrollReset: true });
+  }
+
   function showEvidence(entityAId: string, entityBId: string) {
     const params = new URLSearchParams(searchParams);
     params.set("ea", entityAId);
@@ -289,6 +330,8 @@ export function ConnectionExplorerPage() {
     // A new pair of seeds is a new graph; the old evidence pair belonged to the old one.
     next.delete("ea");
     next.delete("eb");
+    // The shared view belongs to the pair too.
+    next.delete("shared");
     setSearchParams(next, { preventScrollReset: true });
     if (id && name) setNames((prev) => ({ ...prev, [id]: name }));
   }
@@ -447,6 +490,10 @@ export function ConnectionExplorerPage() {
       {exploring && (
         <ExplorePanel
           seeds={exploreSeeds}
+          layers={layers}
+          onLayersChange={setLayers}
+          shared={sharedOn}
+          onSharedChange={setShared}
           maxCategorySize={maxCategorySize}
           enabled={!knownUnservable}
           proximity={proximity}

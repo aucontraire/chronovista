@@ -10,8 +10,8 @@ import type { GraphSubgraph } from "../../../api/graph";
 import { toCytoscapeElements } from "../ConnectionGraph";
 import { buildSubgraphModel } from "../connectionModel";
 import { EdgeLayerControls, DEFAULT_ENABLED_LAYERS } from "../EdgeLayerControls";
-import { ExplorePanel } from "../ExplorePanel";
 import { fixtureSubgraph } from "./fixtures";
+import { StatefulPanel } from "./StatefulPanel";
 
 const hookMock = vi.fn();
 vi.mock("../../../hooks/useNeighborhood", async (importOriginal) => ({
@@ -104,12 +104,12 @@ describe("ExplorePanel layer toggles", () => {
   });
 
   it("does not request co-occurrence until it is switched on", () => {
-    render(<ExplorePanel proximityOn={false} onProximityOnChange={vi.fn()} onProximityChange={vi.fn()} seeds={["a", "b"]} />);
+    render(<StatefulPanel proximityOn={false} onProximityOnChange={vi.fn()} onProximityChange={vi.fn()} seeds={["a", "b"]} />);
     expect(lastEdgeTypes()).toEqual(["verified", "category"]);
   });
 
   it("toggling a layer adds or removes exactly that layer", () => {
-    render(<ExplorePanel proximityOn={false} onProximityOnChange={vi.fn()} onProximityChange={vi.fn()} seeds={["a", "b"]} />);
+    render(<StatefulPanel proximityOn={false} onProximityOnChange={vi.fn()} onProximityChange={vi.fn()} seeds={["a", "b"]} />);
     fireEvent.click(screen.getByRole("checkbox", { name: /co-occurrence \(titles/i }));
     expect(lastEdgeTypes()).toEqual(["verified", "category", "co_occurrence"]);
     fireEvent.click(screen.getByRole("checkbox", { name: /verified relationships/i }));
@@ -117,7 +117,7 @@ describe("ExplorePanel layer toggles", () => {
   });
 
   it("never sends an empty edge_types (the server would default it) when all layers are off", () => {
-    render(<ExplorePanel proximityOn={false} onProximityOnChange={vi.fn()} onProximityChange={vi.fn()} seeds={["a", "b"]} />);
+    render(<StatefulPanel proximityOn={false} onProximityOnChange={vi.fn()} onProximityChange={vi.fn()} seeds={["a", "b"]} />);
     fireEvent.click(screen.getByRole("checkbox", { name: /verified relationships/i }));
     fireEvent.click(screen.getByRole("checkbox", { name: /shared categories/i }));
     expect(hookMock.mock.calls.at(-1)?.[1]).toMatchObject({ enabled: false });
@@ -126,7 +126,7 @@ describe("ExplorePanel layer toggles", () => {
   });
 
   it("labels each table row with its layer, not Connect's wording", () => {
-    render(<ExplorePanel proximityOn={false} onProximityOnChange={vi.fn()} onProximityChange={vi.fn()} seeds={["a", "b"]} />);
+    render(<StatefulPanel proximityOn={false} onProximityOnChange={vi.fn()} onProximityChange={vi.fn()} seeds={["a", "b"]} />);
     const table = screen.getByRole("table", { name: /trust layer/i });
     expect(within(table).queryByText(/knowledge-base path/i)).not.toBeInTheDocument();
     expect(within(table).getByText(/^Verified relationship/)).toBeInTheDocument();

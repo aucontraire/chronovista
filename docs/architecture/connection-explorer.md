@@ -310,6 +310,34 @@ Three design points matter here:
 The full design, including why the old edge was replaced and the measured costs, is in
 [The graph layer](transcript-proximity.md#the-graph-layer-transcript-partners-in-explore).
 
+### The shared view (Feature 127)
+
+With two seeds, `shared=true` on the neighbourhood draws the seeds and only the nodes adjacent to
+both, and `GET /graph/shared-partners` pages the same set. A partner can be an entity, a shared
+category or a shared Wikidata item, and its two connections may be on different layers, so the
+intersection cannot be taken in either store alone:
+
+- **One home.** `ConnectionService.shared_partners` reads each seed's complete neighbours from the
+  graph (`seed_neighbors`, built on the neighbourhood's own uncapped read, so the node filter and the
+  category size limit stay in one place) and each seed's every matched transcript partner
+  (`entity_partners` with no limit), and intersects them. The drawing and the list both come from
+  it, so page one of the list is what the graph draws.
+- **Complete, then capped.** The set is taken before any display cap, so the cap can never hide a
+  shared partner; the view says "showing n of N" and the list reaches the rest.
+- **Per-side filters.** The transcript layer's filters apply to each seed's pairs before the
+  intersection, so a filter removes only the connection it hides.
+- **Order.** The weaker of the two transcript connections first, then the strongest other connection
+  by the neighbourhood's own rank (`connection_rank`), then name, then id: the same data always gives
+  the same order.
+- **One behaviour with the panel.** Transcript values come from `entity_partners` unchanged, so P4
+  holds for every edge drawn; a fitness guard pins `entity_partners`' three callers.
+- **A stable layout.** With two seeds, the browser starts the force layout from fixed positions
+  (seed one left, seed two right, shared nodes between) with the seeds pinned, so the same graph and
+  canvas size give the same picture. One-seed and Connect layouts are unchanged.
+
+Without `shared`, the neighbourhood response is byte-for-byte what it was: the two new fields are
+left out when empty.
+
 ## Where the graph runs: dev vs production
 
 The two surfaces read two different Neo4j instances, and conflating them is the easy mistake:

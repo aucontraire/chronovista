@@ -171,3 +171,61 @@ describe("useExpansions", () => {
     expect(limits).toEqual([10, 60]);
   });
 });
+
+describe("useNeighborhood shared view (Feature 127)", () => {
+  beforeEach(() => {
+    fetchHood.mockReset();
+  });
+
+  it("sends shared, and a shared and a full request do not share a cache entry", async () => {
+    fetchHood.mockResolvedValue(fixtureSubgraph(1));
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const wrap = ({ children }: { children: ReactNode }) => (
+      <QueryClientProvider client={client}>{children}</QueryClientProvider>
+    );
+    const { result, rerender } = renderHook(
+      ({ shared }: { shared: boolean }) => useNeighborhood(["e2", "e1"], { edgeTypes: ["verified"], shared }),
+      { wrapper: wrap, initialProps: { shared: false } },
+    );
+    await vi.waitFor(() => expect(result.current.subgraph).toBeDefined());
+    rerender({ shared: true });
+    await vi.waitFor(() => expect(fetchHood).toHaveBeenCalledTimes(2));
+    expect(fetchHood.mock.calls[0]![0]).toMatchObject({ seeds: ["e1", "e2"], shared: false });
+    expect(fetchHood.mock.calls[1]![0]).toMatchObject({ seeds: ["e1", "e2"], shared: true });
+  });
+
+  it("keeps a shared and a full request apart when the transcript layer is on", async () => {
+    fetchHood.mockResolvedValue(fixtureSubgraph(1));
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const wrap = ({ children }: { children: ReactNode }) => (
+      <QueryClientProvider client={client}>{children}</QueryClientProvider>
+    );
+    const { result, rerender } = renderHook(
+      ({ shared }: { shared: boolean }) =>
+        useNeighborhood(["e1", "e2"], { edgeTypes: ["verified", "proximity"], shared }),
+      { wrapper: wrap, initialProps: { shared: false } },
+    );
+    await vi.waitFor(() => expect(result.current.subgraph).toBeDefined());
+    rerender({ shared: true });
+    await vi.waitFor(() => expect(fetchHood).toHaveBeenCalledTimes(2));
+    rerender({ shared: false });
+    // The full request is cached: coming back does not read again.
+    await vi.waitFor(() => expect(result.current.isPlaceholderData).toBe(false));
+    expect(fetchHood).toHaveBeenCalledTimes(2);
+  });
+
+  it("polls on a pending seed named only in the shared summary", () => {
+    const g: GraphSubgraph = {
+      ...fixtureSubgraph(1),
+      shared: {
+        seeds: ["e1", "e2"],
+        total: 1,
+        shown: 1,
+        layers: ["proximity"],
+        unavailable_layers: [],
+        proximity: [summary({ pending_transcripts: 1 })],
+      },
+    };
+    expect(proximityRefetchInterval(g)).toBe(PENDING_REFETCH_MS);
+  });
+});

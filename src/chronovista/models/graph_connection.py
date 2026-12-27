@@ -22,8 +22,10 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
+    SerializerFunctionWrapHandler,
     computed_field,
     field_validator,
+    model_serializer,
     model_validator,
 )
 
@@ -451,6 +453,101 @@ class SubgraphNode(BaseModel):
     model_config = ConfigDict(strict=True)
 
 
+class SharedConnection(BaseModel):
+    """One seed's connection to one shared partner (Feature 127).
+
+    ``edges`` holds every visible-layer edge between the seed and the partner; a proximity edge
+    carries the transcript layer's :class:`ProximityEdgeDetail`, read through the same partner
+    read the evidence panel agrees with (P4).
+    """
+
+    seed_entity_id: UUID
+    edges: list[GraphEdge] = Field(min_length=1)
+
+    model_config = ConfigDict(strict=True)
+
+    @property
+    def transcript_videos(self) -> int:
+        """Supporting videos of the transcript edge, or 0 when this side has none."""
+        for edge in self.edges:
+            if edge.proximity is not None:
+                return edge.proximity.video_count
+        return 0
+
+
+class SharedPartner(BaseModel):
+    """A node connected to both seeds on the visible layers (Feature 127, FR-002).
+
+    It can be an entity, a category both seeds belong to, or a Wikidata item both link to.
+    ``to_a`` and ``to_b`` are keyed by ``seed_entity_id``: clients map them by id, never by
+    position, because the request's seed order is not the page's.
+    """
+
+    node_key: str
+    node: GraphNode
+    to_a: SharedConnection
+    to_b: SharedConnection
+
+    model_config = ConfigDict(strict=True)
+
+    @model_validator(mode="after")
+    def _sides_are_different_seeds(self) -> Self:
+        if self.to_a.seed_entity_id == self.to_b.seed_entity_id:
+            raise ValueError("a shared partner's two connections belong to two seeds")
+        for edge in (*self.to_a.edges, *self.to_b.edges):
+            if self.node_key not in (edge.source_key, edge.target_key):
+                raise ValueError(
+                    "every edge of a shared partner has the partner as one end"
+                )
+        return self
+
+
+class SharedSummary(BaseModel):
+    """What the shared view compared and found (Feature 127, FR-007, FR-020).
+
+    ``total`` counts every shared partner under the settings. ``shown`` is how many the graph
+    draws on the neighbourhood, and how many this page holds on the companion list, as on the
+    transcript layer's list.
+    ``unavailable_layers`` names layers that could not be compared because a seed is outside
+    the exported graph. ``proximity`` holds each seed's transcript summary when that layer is
+    visible, so pending and failing transcripts are disclosed as the layer discloses them.
+    """
+
+    # A two-item list, not a tuple: strict mode rejects a JSON list for a tuple field.
+    seeds: list[UUID] = Field(min_length=2, max_length=2)
+    total: int = Field(ge=0)
+    shown: int = Field(ge=0)
+    layers: list[EdgeLayer] = Field(default_factory=list)
+    unavailable_layers: list[EdgeLayer] = Field(default_factory=list)
+    proximity: list[ProximityLayerSummary] = Field(default_factory=list)
+
+    model_config = ConfigDict(strict=True)
+
+    @model_validator(mode="after")
+    def _check(self) -> Self:
+        if self.seeds[0] == self.seeds[1]:
+            raise ValueError("the shared view compares two different seeds")
+        if self.shown > self.total:
+            raise ValueError("shown cannot exceed total")
+        return self
+
+
+class SharedPartnerPage(BaseModel):
+    """A page of shared partners, in the shared view's order (the companion list).
+
+    ``total`` repeats ``summary.total`` at the top level, as :class:`ProximityPartnerPage` has
+    it, so paging code reads one shape for both lists.
+    """
+
+    summary: SharedSummary
+    items: list[SharedPartner] = Field(default_factory=list)
+    limit: int = Field(ge=1)
+    offset: int = Field(default=0, ge=0)
+    total: int = Field(default=0, ge=0)
+
+    model_config = ConfigDict(strict=True)
+
+
 class GraphSubgraph(BaseModel):
     """A bounded neighborhood subgraph around one or more seed entities (Feature 115).
 
@@ -468,8 +565,24 @@ class GraphSubgraph(BaseModel):
     at_ceiling: bool = False
     # Feature 123: one summary per explored seed when the proximity layer was requested.
     proximity: list[ProximityLayerSummary] = Field(default_factory=list)
+    # Feature 127: set only for a `shared=true` request. `shared_first_page` is the companion
+    # list's first page, the same partners as drawn, so opening the list costs no second read.
+    shared: SharedSummary | None = None
+    shared_first_page: list[SharedPartner] | None = None
 
     model_config = ConfigDict(strict=True)
+
+    # No return annotation on purpose: Pydantic then keeps the model's own serialization
+    # schema (an `Any` annotation would publish an empty response schema in OpenAPI).
+    @model_serializer(mode="wrap")
+    def _omit_absent_shared_view(self, handler: SerializerFunctionWrapHandler):  # type: ignore[no-untyped-def]
+        """A response that is not the shared view serialises exactly as before Feature 127."""
+        data = handler(self)
+        if isinstance(data, dict):
+            for key in ("shared", "shared_first_page"):
+                if data.get(key) is None:
+                    data.pop(key, None)
+        return data
 
     @model_validator(mode="after")
     def _check(self) -> Self:

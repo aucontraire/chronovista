@@ -44,6 +44,7 @@ function NodeCell({ node }: { node: ModelNode | undefined }) {
         {node.name}
       </span>
       {marker && <span className="text-slate-500">{marker}</span>}
+      {node.mark && <span className="text-slate-500">{` (${node.mark})`}</span>}
     </>
   );
 }

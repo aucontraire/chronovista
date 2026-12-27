@@ -7,6 +7,50 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.142.0] - 2026-12-24
+
+See what two entities have in common in the Connection Explorer, without the rest of their
+neighbourhood in the way.
+
+### Added
+
+- **Only partners shared by both seeds** ([#443](https://github.com/aucontraire/chronovista/issues/443)).
+  With two entities in Explore, a new checkbox reduces the graph to the two of them and the
+  entities, categories and Wikidata items connected to both, on whichever layers are on. A
+  partner can be linked to one entity in one way and to the other in another, for example by an
+  imported relationship to one and by transcripts to the other. The count says how many there
+  are ("Showing n of N" when there are more than the graph draws), and a list pages through all
+  of them, so none is hidden by the graph's size limit. To stay readable, each partner has one
+  line to each entity, and lines show their connections only when hovered or selected. Each entry
+  in the list shows its connection to each
+  entity side by side, and each transcript connection opens its passages. The setting, and which
+  layers are on, are kept in the page address. See
+  [Finding what two entities have in common](https://aucontraire.github.io/chronovista/user-guide/connection-explorer/#finding-what-two-entities-have-in-common).
+- **`shared` on `GET /api/v1/graph/neighborhood`, and `GET /api/v1/graph/shared-partners`.** With
+  `shared=true` and two seeds, the neighbourhood holds the two seeds and the first `limit`
+  partners they share, with `shared` (counts) and `shared_first_page`; the new endpoint pages
+  through every shared partner in the same order. Optional and additive: without `shared`, every
+  neighbourhood response is unchanged.
+
+### Changed
+
+- **Two entities are laid out apart, the same way every time.** In Explore, the first entity is
+  placed on the left and the second on the right, with the partners they share settling between
+  them, instead of a random layout that often put two busy entities close together. The same
+  graph looks the same on every load, so a view can be shown again exactly. One-entity and
+  Connect layouts are unchanged.
+
+### Fixed
+
+- **Screen readers hear the new count when you change what Explore shows.** Turning a layer on
+  or off, or ticking or unticking "Only partners shared by both", now announces the new count
+  once it has loaded, for example "Showing 60 of 154 nodes". Before, turning a layer on or off
+  announced nothing, and the shared count could go unannounced.
+
+### Upgrade
+
+No migration and no data change. Rebuild the app container.
+
 ## [0.141.0] - 2026-12-19
 
 Find the segments you corrected or reverted in a transcript, without scrolling through it.

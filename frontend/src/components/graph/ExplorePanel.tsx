@@ -16,6 +16,7 @@ import type {
   ProximityLayerSummary,
   ProximityPartner,
   ProximityRequest,
+  SharedPartner,
 } from "../../api/graph";
 import { useExpansions, useNeighborhood } from "../../hooks/useNeighborhood";
 import { useProximityPairs } from "../../hooks/useProximityPartners";
@@ -23,18 +24,24 @@ import { ConnectionGraph } from "./ConnectionGraph";
 import { ConnectionTable } from "./ConnectionTable";
 import { NodeTypeLegend } from "./NodeTypeLegend";
 import { MaximizeOverlay } from "./MaximizeOverlay";
-import { DEFAULT_ENABLED_LAYERS, EDGE_LAYERS, EdgeLayerControls } from "./EdgeLayerControls";
+import { EDGE_LAYERS, EdgeLayerControls } from "./EdgeLayerControls";
+import { ToggleRow } from "./ToggleRow";
+import { SharedPartnerList, buttonClass } from "./SharedPartnerList";
 import {
+  DEFAULT_CATEGORY_SIZE,
   NO_FILTER,
   buildSubgraphModel,
   computeHiddenIds,
   isOutsideSettings,
   mergeExpansions,
   partnerPinSubgraph,
+  sharedPinSubgraph,
+  sharedRowOutside,
   withoutHidden,
 } from "./connectionModel";
+import type { NodeMark, SharedJudgement } from "./connectionModel";
 import { failedDisclosure, pendingSentence, plural } from "./proximityCopy";
-import { ProximityLayerControls } from "./ProximityLayerControls";
+import { ProximityLayerControls, videosPhrase } from "./ProximityLayerControls";
 import { AddedPartners, ProximityPartnerList } from "./ProximityPartnerList";
 import { RelationshipFilter } from "./RelationshipFilter";
 
@@ -53,6 +60,12 @@ interface ExplorePanelProps {
   proximityOn: boolean;
   onProximityOnChange: (on: boolean) => void;
   onProximityChange: (next: ProximityRequest) => void;
+  /** The visible graph layers other than transcript proximity; the page keeps them in the address. */
+  layers: ReadonlySet<EdgeLayer>;
+  onLayersChange: (next: ReadonlySet<EdgeLayer>) => void;
+  /** Feature 127: show only the partners both seeds share. Offered with exactly two distinct seeds. */
+  shared: boolean;
+  onSharedChange: (on: boolean) => void;
   /**
    * Opens the evidence for a pair of entities (a tapped proximity edge, or a row's button). The
    * owner moves focus to the evidence.
@@ -66,8 +79,21 @@ interface Pin {
   partner: ProximityPartner;
 }
 
+// Lower-case wording for the empty-state sentence; the legend's LAYER_LABELS are title-case and longer.
+const SHARED_LAYER_NAMES: Record<EdgeLayer, string> = {
+  verified: "verified relationships",
+  category: "shared categories",
+  co_occurrence: "co-occurrence",
+  proximity: "transcript proximity",
+};
+
+const SHARED_HELP =
+  "Shows the two seeds and only the entities, categories and Wikidata items connected to both, on the layers that are on.";
+const SHARED_ORDER = "Ordered by the weaker of the two transcript connections, then by relationship kind.";
+
 const pinKey = (pin: Pin) => `${pin.seedEntityId}|${pin.partner.entity_id}`;
 const NO_PINS: ReadonlyMap<string, Pin> = new Map();
+const NO_SHARED_PINS: ReadonlyMap<string, SharedPartner> = new Map();
 
 /** The notice for an explored entity whose proximity layer has no partners to draw; null when it has. */
 function proximityStateNotice(summary: ProximityLayerSummary, name: string): string | null {
@@ -165,6 +191,32 @@ function EntityNotices({
   );
 }
 
+/**
+ * The panel's one persistent live region for the node count (research R11). It is always mounted
+ * (a region inserted together with its text is often not spoken by real screen readers) and speaks
+ * only when the settled count sentence changes, never because the panel re-rendered. `text` is
+ * null while the answer is not settled (loading, or placeholder data from the previous query), and
+ * empty when there is nothing to say; neither is spoken. The first settled count of the plain view is
+ * a baseline, not an announcement; the first one of the shared view (`speakFirst`) is spoken. The visible sentences are separate and not live.
+ */
+function CountAnnouncer({ text, speakFirst }: { text: string | null; speakFirst: boolean }) {
+  const [announcement, setAnnouncement] = useState("");
+  const previous = useRef<string | null | undefined>(undefined);
+  useEffect(() => {
+    if (text === null || text === "") return;
+    const first = previous.current === undefined;
+    previous.current = text;
+    if (!first || speakFirst) setAnnouncement(text);
+  }, [text]);
+  return (
+    <p role="status" className="sr-only" data-testid="count-announcement">
+      {announcement}
+    </p>
+  );
+}
+
+const countSentence = (n: number) => `${n} ${n === 1 ? "partner" : "partners"} shared by both`;
+
 export function ExplorePanel({
   seeds,
   maxCategorySize,
@@ -173,18 +225,23 @@ export function ExplorePanel({
   proximityOn,
   onProximityOnChange,
   onProximityChange,
+  layers: pageLayers,
+  onLayersChange,
+  shared,
+  onSharedChange,
   onShowEvidence,
 }: ExplorePanelProps) {
   // Toggling a layer re-queries with the new `edge_types`. The graph is updated in place
   // (incremental mode pins surviving nodes), so the view is not reset (FR-020), and
   // co-occurrence is not fetched until enabled (FR-007).
-  const [localLayers, setLayers] = useState<ReadonlySet<EdgeLayer>>(DEFAULT_ENABLED_LAYERS);
+  const twoSeeds = seeds.length === 2 && seeds[0] !== seeds[1];
+  const sharedActive = shared && twoSeeds;
   const layers = useMemo(() => {
-    const next = new Set(localLayers);
+    const next = new Set(pageLayers);
     next.delete("proximity");
     if (proximityOn) next.add("proximity");
     return next;
-  }, [localLayers, proximityOn]);
+  }, [pageLayers, proximityOn]);
   const edgeTypes = EDGE_LAYERS.filter((l) => layers.has(l));
   const noLayers = edgeTypes.length === 0;
   const queryOptions = {
@@ -194,6 +251,7 @@ export function ExplorePanel({
     ceiling: NODE_CEILING,
     // An empty `edge_types` means "server default", not "nothing": never send it.
     enabled: enabled && !noLayers,
+    shared: sharedActive,
   };
   const {
     subgraph: base,
@@ -202,6 +260,7 @@ export function ExplorePanel({
     failure,
     refetch,
   } = useNeighborhood(seeds, queryOptions);
+  // The shared view's settings are the transcript layer's, whether or not it is drawn.
 
   // Expanded entities accumulate client-side, scoped to the current seeds. Each one is a
   // neighborhood query (so it honours the enabled layers) merged into the base view.
@@ -213,26 +272,85 @@ export function ExplorePanel({
   }>({ seedKey, ids: [], rooms: new Map() });
   const expandedIds = expansion.seedKey === seedKey ? expansion.ids : [];
   const rooms = expansion.seedKey === seedKey ? expansion.rooms : undefined;
-  const expansions = useExpansions(expandedIds, queryOptions, rooms);
+  // An expansion is one entity's neighbourhood, never a shared view.
+  const expansions = useExpansions(expandedIds, { ...queryOptions, shared: false }, rooms);
 
   // Added partners belong to the explored entities, so a new set of them drops every one (as it
   // drops expansions); the companion list shut with them.
-  const [added, setAdded] = useState<{
+  interface Added {
     seedKey: string;
     pins: ReadonlyMap<string, Pin>;
     listFor: string | null;
-  }>({ seedKey, pins: NO_PINS, listFor: null });
-  if (added.seedKey !== seedKey) setAdded({ seedKey, pins: NO_PINS, listFor: null });
-  const pins = added.seedKey === seedKey ? added.pins : NO_PINS;
-  const listFor = added.seedKey === seedKey ? added.listFor : null;
+    /** Partners added from the shared list, by node key. */
+    sharedPins: ReadonlyMap<string, SharedPartner>;
+    sharedListOpen: boolean;
+  }
+  const emptyAdded = (key: string): Added => ({
+    seedKey: key,
+    pins: NO_PINS,
+    listFor: null,
+    sharedPins: NO_SHARED_PINS,
+    sharedListOpen: false,
+  });
+  const [addedState, setAdded] = useState<Added>(emptyAdded(seedKey));
+  if (addedState.seedKey !== seedKey) setAdded(emptyAdded(seedKey));
+  const added = addedState.seedKey === seedKey ? addedState : emptyAdded(seedKey);
+  const pins = added.pins;
+  const listFor = added.listFor;
+  const sharedPins = added.sharedPins;
+  const sharedListOpen = added.sharedListOpen && sharedActive;
   const proximityOnNow = layers.has("proximity");
   const settings = proximity ?? DEFAULT_PROXIMITY_REQUEST;
   const pinList = useMemo(() => [...pins.values()], [pins]);
-  // Each added partner as the current settings see it, read as the evidence panel reads it (P4).
-  const pairStatuses = useProximityPairs(
-    proximityOnNow ? pinList.map((p) => ({ a: p.seedEntityId, b: p.partner.entity_id })) : [],
-    settings,
+  // Each added shared partner's transcript sides as the current settings see them (P4): both seeds,
+  // whatever it had when added, so turning the layer on later has the answer ready.
+  const sharedPinList = useMemo(() => [...sharedPins.values()], [sharedPins]);
+  const sharedPinPairs = useMemo(
+    () =>
+      proximityOnNow && sharedActive
+        ? sharedPinList.flatMap((row) => {
+            const partnerId = row.node.entity_id;
+            return partnerId === null
+              ? []
+              : [row.to_a, row.to_b].map((c) => ({ a: c.seed_entity_id, b: partnerId }));
+          })
+        : [],
+    [sharedPinList, proximityOnNow, sharedActive],
   );
+  // A partner added from one seed's transcript list is "not shared by both" only if the other seed
+  // does not connect to it either, so the other seed's pair is read too.
+  const otherSeedPairs = useMemo(
+    () =>
+      proximityOnNow && sharedActive
+        ? pinList.flatMap((p) => {
+            const other = seeds.find((id) => id !== p.seedEntityId);
+            return other === undefined ? [] : [{ a: other, b: p.partner.entity_id }];
+          })
+        : [],
+    [pinList, proximityOnNow, sharedActive, seeds],
+  );
+  // Each added partner as the current settings see it, read as the evidence panel reads it (P4).
+  // One read for every added partner: the single-seed ones, then the shared ones' sides, then the others'.
+  const pinPairs = proximityOnNow ? pinList.map((p) => ({ a: p.seedEntityId, b: p.partner.entity_id })) : [];
+  const allStatuses = useProximityPairs([...pinPairs, ...sharedPinPairs, ...otherSeedPairs], settings);
+  const pairStatuses = useMemo(() => allStatuses.slice(0, pinPairs.length), [allStatuses, pinPairs.length]);
+  const sharedPinStatuses = useMemo(
+    () => allStatuses.slice(pinPairs.length, pinPairs.length + sharedPinPairs.length),
+    [allStatuses, pinPairs.length, sharedPinPairs.length],
+  );
+  const otherSeedStatuses = useMemo(
+    () => allStatuses.slice(pinPairs.length + sharedPinPairs.length),
+    [allStatuses, pinPairs.length, sharedPinPairs.length],
+  );
+  const judgement: SharedJudgement = useMemo(() => {
+    const byPair = new Map(sharedPinPairs.map((p, i) => [`${p.a}|${p.b}`, sharedPinStatuses[i]]));
+    return {
+      layers,
+      proximityOn: proximityOnNow,
+      statusOf: (seed, partner) => byPair.get(`${seed}|${partner}`),
+      seedKeyOf: (seed) => base?.nodes.find((n) => n.node.entity_id === seed)?.node_key ?? `entity:${seed}`,
+    };
+  }, [layers, proximityOnNow, sharedPinPairs, sharedPinStatuses, base]);
 
   // Expansions merge first; what they were given decides what the graph draws, what the list calls
   // "In graph", which summaries speak and whether the ceiling is reached. Added partners merge
@@ -272,6 +390,33 @@ export function ExplorePanel({
         })
       : [];
     const withPins = mergeExpansions(expanded.subgraph, pinGraphs, NODE_CEILING);
+    const sharedPinGraphs = sharedActive ? sharedPinList.map((row) => sharedPinSubgraph(row, judgement)) : [];
+    const withSharedPins = mergeExpansions(withPins.subgraph, sharedPinGraphs, NODE_CEILING);
+
+    // FR-006a: what the shared view would not have drawn, and why it is drawn. Nothing is marked
+    // while the previous request's data is still on screen: it is not this view's answer.
+    const marks = new Map<string, NodeMark>();
+    if (sharedActive && !isPlaceholderData) {
+      const baseKeys = new Set(base.nodes.map((n) => n.node_key));
+      const sharedKeys = new Set([...(base.shared_first_page ?? []).map((r) => r.node_key), ...sharedPins.keys()]);
+      accepted.forEach((g) => {
+        for (const n of g.nodes) if (!baseKeys.has(n.node_key)) marks.set(n.node_key, "added by expansion");
+      });
+      pinList.forEach((pin, i) => {
+        if (!withPins.accepted[i]) return;
+        const key = keyOfEntity(pin.partner.entity_id);
+        const other = otherSeedStatuses[i];
+        // Only when the other seed's pair is read and neither it nor the drawn set connects it.
+        if (!baseKeys.has(key) && !marks.has(key) && !sharedKeys.has(key) && other !== undefined && !other.matches) {
+          marks.set(key, "not shared by both");
+        }
+      });
+      sharedPinList.forEach((row, i) => {
+        if (withSharedPins.accepted[i] && !baseKeys.has(row.node_key) && !marks.has(row.node_key) && sharedRowOutside(row, judgement)) {
+          marks.set(row.node_key, "outside current settings");
+        }
+      });
+    }
 
     // Pairs the graph draws without any added partner, so the list offers "Add" only for the rest.
     const drawnPairs = new Set<string>();
@@ -290,14 +435,16 @@ export function ExplorePanel({
       for (const s of g.proximity ?? []) if (!byEntity.has(s.entity_id)) byEntity.set(s.entity_id, s);
     }
     return {
-      subgraph: withPins.subgraph,
+      subgraph: withSharedPins.subgraph,
+      marks,
+      drawnKeys: new Set(withSharedPins.subgraph.nodes.map((n) => n.node_key)),
       refusedExpansions: expanded.refused,
-      atCeiling: expanded.refused > 0 || withPins.subgraph.nodes.length >= NODE_CEILING,
+      atCeiling: expanded.refused > 0 || withSharedPins.subgraph.nodes.length >= NODE_CEILING,
       pinsAccepted: withPins.accepted,
       drawnPairs,
       summaries: [...byEntity.values()],
     };
-  }, [base, expansions.results, pinList, pairStatuses, proximityOnNow]);
+  }, [base, expansions.results, pinList, pairStatuses, otherSeedStatuses, proximityOnNow, sharedActive, sharedPinList, sharedPins, judgement, isPlaceholderData]);
   const drawnPairs = merge?.drawnPairs;
   const summaries = merge?.summaries ?? [];
   const subgraph = merge?.subgraph;
@@ -322,29 +469,36 @@ export function ExplorePanel({
       onProximityOnChange(!proximityOn);
       return;
     }
-    setLayers((prev) => {
-      const next = new Set(prev);
-      if (next.has(layer)) next.delete(layer);
-      else next.add(layer);
-      return next;
-    });
+    const next = new Set(pageLayers);
+    if (next.has(layer)) next.delete(layer);
+    else next.add(layer);
+    onLayersChange(next);
   }
   const tableRef = useRef<HTMLDivElement>(null);
   const controlsRef = useRef<HTMLDivElement>(null);
   const seeAllButtons = useRef(new Map<string, HTMLButtonElement>());
   const listHeadingRef = useRef<HTMLHeadingElement>(null);
+  const sharedSeeAllRef = useRef<HTMLButtonElement>(null);
   const [listFocusRequest, setListFocusRequest] = useState(0);
   useEffect(() => {
     if (listFocusRequest > 0) listHeadingRef.current?.focus();
   }, [listFocusRequest]);
   const [addedAnnouncement, setAddedAnnouncement] = useState("");
+  // The per-seed transcript list belongs to the full view; the shared view has its own list.
+  useEffect(() => {
+    if (sharedActive) setAdded((prev) => (prev.listFor === null ? prev : { ...prev, listFor: null }));
+  }, [sharedActive]);
 
   // The control that had focus is gone (its row, its button, its list); keep focus inside the panel.
   function focusSurvivor(preferred?: HTMLElement | null) {
     const firstControl = controlsRef.current?.querySelector<HTMLElement>("input:not([disabled]), button:not([disabled])");
     (preferred ?? firstControl ?? tableRef.current)?.focus();
   }
-  const model = useMemo(() => (subgraph ? buildSubgraphModel(subgraph) : null), [subgraph]);
+  const nodeMarks = merge?.marks;
+  const model = useMemo(
+    () => (subgraph ? buildSubgraphModel(subgraph, nodeMarks) : null),
+    [subgraph, nodeMarks],
+  );
 
   // Focus filters. One computation decides what is hidden; the canvas hides exactly those ids in
   // place, and the table is built from the model minus the same ids — one model, two views.
@@ -413,6 +567,16 @@ export function ExplorePanel({
     setMaximized(false);
   }
 
+  const sharedControl = twoSeeds && (
+    <div data-testid="shared-control">
+      <ToggleRow checked={shared} onChange={() => onSharedChange(!shared)} describedBy="shared-help" className="text-sm">
+        Only partners shared by both seeds
+      </ToggleRow>
+      <p id="shared-help" className="ml-6 text-xs text-slate-600">
+        {SHARED_HELP}
+      </p>
+    </div>
+  );
   const proximityControls = layers.has("proximity") && (
     <ProximityLayerControls
       settings={settings}
@@ -458,19 +622,71 @@ export function ExplorePanel({
     refused: merge?.pinsAccepted[i] === false,
   }));
   const setListFor = (entityId: string | null) =>
-    setAdded((prev) => ({ seedKey, pins: prev.seedKey === seedKey ? prev.pins : NO_PINS, listFor: entityId }));
+    setAdded((prev) => ({ ...(prev.seedKey === seedKey ? prev : emptyAdded(seedKey)), listFor: entityId }));
   const setPins = (update: (pins: Map<string, Pin>) => void) =>
     setAdded((prev) => {
-      const next = new Map(prev.seedKey === seedKey ? prev.pins : NO_PINS);
+      const cur = prev.seedKey === seedKey ? prev : emptyAdded(seedKey);
+      const next = new Map(cur.pins);
       update(next);
-      return { seedKey, pins: next, listFor: prev.seedKey === seedKey ? prev.listFor : null };
+      return { ...cur, pins: next };
     });
+  const setSharedPins = (update: (pins: Map<string, SharedPartner>) => void) =>
+    setAdded((prev) => {
+      const cur = prev.seedKey === seedKey ? prev : emptyAdded(seedKey);
+      const next = new Map(cur.sharedPins);
+      update(next);
+      return { ...cur, sharedPins: next };
+    });
+  const setSharedListOpen = (open: boolean) =>
+    setAdded((prev) => ({ ...(prev.seedKey === seedKey ? prev : emptyAdded(seedKey)), sharedListOpen: open }));
 
-  const countText = subgraph
+  const sharedSummary = sharedActive ? (base?.shared ?? null) : null;
+  const sharedFailed = sharedActive && failure?.kind === "error";
+  const categoryLimit = maxCategorySize ?? DEFAULT_CATEGORY_SIZE;
+  const emptySentence = sharedSummary
+    ? `No partners shared by both under the current settings: ${sharedSummary.layers.map((l) => SHARED_LAYER_NAMES[l]).join(", ")}${
+        sharedSummary.layers.includes("proximity")
+          ? `; ${settings.window} s; ${videosPhrase(settings.minVideos, settings.maxVideos)}`
+          : ""
+      }.`
+    : "";
+  const sharedCountText = sharedSummary
+    ? sharedSummary.total === 0
+      ? emptySentence
+      : sharedSummary.shown < sharedSummary.total
+        ? `Showing ${sharedSummary.shown} of ${sharedSummary.total} partners shared by both`
+        : countSentence(sharedSummary.total)
+    : "";
+  // Which seed lost which layer, told apart: a seed outside the exported graph is keyed by its
+  // entity id alone; a seed that is not a live entity has no transcript summary.
+  const seedName = (id: string) => base?.nodes.find((n) => n.node.entity_id === id)?.node.name ?? "a seed";
+  const absentFromGraph = seeds.filter((id) =>
+    base?.nodes.some((n) => n.node.entity_id === id && n.node_key.startsWith("entity:")),
+  );
+  const notLive = seeds.filter((id) => !sharedSummary?.proximity.some((p) => p.entity_id === id));
+  const who = (ids: string[]) =>
+    ids.length === 0 ? "one of the seeds isn't" : `${ids.map(seedName).join(" and ")} ${ids.length > 1 ? "aren't" : "isn't"}`;
+  const unavailableSentence = (() => {
+    const lost = sharedSummary?.unavailable_layers ?? [];
+    const parts: string[] = [];
+    if (lost.some((l) => l !== "proximity")) {
+      parts.push(`Verified relationships and shared categories can't be compared: ${who(absentFromGraph)} in the exported graph.`);
+    }
+    if (lost.includes("proximity")) {
+      parts.push(`Transcript proximity can't be compared: ${who(notLive)} a live library entity.`);
+    }
+    return parts.length > 0 ? parts.join(" ") : null;
+  })();
+
+  const countText = sharedSummary
+    ? sharedCountText
+    : subgraph
     ? subgraph.total_available > subgraph.nodes.length
       ? `Showing ${subgraph.nodes.length} of ${subgraph.total_available} nodes`
       : `Showing all ${subgraph.nodes.length} ${subgraph.nodes.length === 1 ? "node" : "nodes"}`
     : "";
+  // Spoken only once settled: a refetch keeps the previous data as a placeholder, and its count is stale.
+  const announcedCount = isLoading || isPlaceholderData ? null : sharedFailed ? "Shared partners unavailable." : countText;
 
   if (seeds.length === 0) {
     return (
@@ -487,8 +703,10 @@ export function ExplorePanel({
         <div ref={controlsRef} className="space-y-3">
           <EdgeLayerControls enabled={layers} onToggle={toggleLayer} />
           {proximityControls}
+          {sharedControl}
         </div>
       )}
+      <CountAnnouncer text={announcedCount} speakFirst={sharedActive} />
       <p role="status" className="sr-only" data-testid="added-announcement">
         {addedAnnouncement}
       </p>
@@ -523,7 +741,16 @@ export function ExplorePanel({
           not the same as having no neighbors.
         </p>
       )}
-      {failure?.kind === "error" && (
+      {sharedFailed && (
+        // Not an alert: the pair's status region already announces it.
+        <p data-testid="shared-unavailable" className="rounded-lg border border-red-200 bg-red-50 p-3 text-sm text-red-800">
+          Shared partners unavailable.{" "}
+          <button type="button" onClick={refetch} className={buttonClass}>
+            Retry
+          </button>
+        </p>
+      )}
+      {failure?.kind === "error" && !sharedFailed && (
         <p role="alert" data-testid="explore-error" className="rounded-lg border border-red-200 bg-red-50 p-3 text-sm text-red-800">
           Couldn&apos;t load the neighborhood.{" "}
           <button type="button" onClick={refetch} className="underline">
@@ -534,10 +761,44 @@ export function ExplorePanel({
 
       {!noLayers && subgraph && model && (
         <div aria-busy={isPlaceholderData} className="space-y-3">
-          <p className="text-sm text-slate-700" data-testid="explore-count">
-            {countText}
-            {hiddenNodeCount > 0 && ` (${hiddenNodeCount} hidden by filters)`}
-          </p>
+          {sharedFailed ? null : sharedSummary ? (
+            <div className="space-y-1 text-sm text-slate-700" data-testid="shared-notices">
+              <p data-testid="shared-count">
+                {sharedCountText}{" "}
+                {sharedSummary.total > 0 && (
+                  <button
+                    ref={sharedSeeAllRef}
+                    type="button"
+                    onClick={() => {
+                      setSharedListOpen(true);
+                      setListFocusRequest((n) => n + 1);
+                    }}
+                    className={buttonClass}
+                  >
+                    See all {sharedSummary.total} <span className="sr-only">shared partners</span>
+                  </button>
+                )}
+                {hiddenNodeCount > 0 && ` (${hiddenNodeCount} hidden by filters)`}
+              </p>
+              {sharedSummary.total > 0 && (
+                <p id="shared-order" data-testid="shared-order">
+                  {SHARED_ORDER}
+                </p>
+              )}
+              {unavailableSentence && <p data-testid="shared-unavailable-layers">{unavailableSentence}</p>}
+              {layers.has("category") && (
+                <p className="text-xs text-slate-600">Categories with more than {categoryLimit} members aren&apos;t compared.</p>
+              )}
+              {(layers.has("verified") || layers.has("category")) && (
+                <p className="text-xs text-slate-600">Verified relationships and categories are as of the last graph export.</p>
+              )}
+            </div>
+          ) : (
+            <p className="text-sm text-slate-700" data-testid="explore-count">
+              {countText}
+              {hiddenNodeCount > 0 && ` (${hiddenNodeCount} hidden by filters)`}
+            </p>
+          )}
           {proximityNotices}
           {addedPartners.length > 0 && layers.has("proximity") && (
             <AddedPartners
@@ -572,6 +833,32 @@ export function ExplorePanel({
               }}
             />
           )}
+          {sharedListOpen && twoSeeds && seeds[0] !== undefined && seeds[1] !== undefined && (
+            <SharedPartnerList
+              seeds={[seeds[0], seeds[1]]}
+              seedNames={[nameOf(seeds[0]), nameOf(seeds[1])]}
+              edgeTypes={edgeTypes}
+              maxCategorySize={maxCategorySize}
+              settings={settings}
+              first={base?.shared && base.shared_first_page && !isPlaceholderData ? { summary: base.shared, items: base.shared_first_page } : undefined}
+              awaitingFirst={isPlaceholderData}
+              describedBy="shared-order"
+              addedKeys={new Set(sharedPins.keys())}
+              isDrawn={(row) => merge?.drawnKeys.has(row.node_key) === true}
+              isOutside={(row) => sharedRowOutside(row, judgement)}
+              onAdd={(row) => {
+                setSharedPins((next) => void next.set(row.node_key, row));
+                setAddedAnnouncement(`${row.node.name} added to the graph.`);
+              }}
+              onRemove={(row) => setSharedPins((next) => void next.delete(row.node_key))}
+              onShowEvidence={onShowEvidence}
+              headingRef={listHeadingRef}
+              onClose={() => {
+                focusSurvivor(sharedSeeAllRef.current);
+                setSharedListOpen(false);
+              }}
+            />
+          )}
           {expansions.pending > 0 && (
             <p role="status" className="text-sm text-slate-500" data-testid="explore-expanding">
               Expanding…
@@ -603,6 +890,11 @@ export function ExplorePanel({
           >
             Maximize graph
           </button>
+          {base?.shared && (
+            <p data-testid="shared-graph-help" className="text-xs text-slate-600">
+              Hover or select a line or partner to see its connections. The table below lists every connection.
+            </p>
+          )}
           <MaximizeOverlay
             maximized={maximized}
             onExit={exitMaximize}
@@ -635,6 +927,7 @@ export function ExplorePanel({
                 </div>
                 <EdgeLayerControls enabled={layers} onToggle={toggleLayer} />
                 {proximityControls}
+                {sharedControl}
                 <NodeTypeLegend
                   model={model}
                   hiddenKinds={hiddenKinds}
@@ -654,7 +947,19 @@ export function ExplorePanel({
               fitToken={fitToken}
               maxRenderedNodes={NODE_CEILING}
               hiddenIds={hiddenIds}
-              layoutKey={`explore|${seedKey}`}
+              sharedView={Boolean(base?.shared)}
+              {...(twoSeeds && seeds[0] !== undefined && seeds[1] !== undefined
+                ? { seedOrder: [seeds[0], seeds[1]] as [string, string] }
+                : {})}
+              // Two seeds: the arrangement is ordered (swapping the seeds mirrors the picture, so
+              // the other order must not restore it) and each state of the shared view is its own.
+              // The state is the one of the data on screen, not of the control: while the other
+              // state's data still shows, its arrangement is not saved under this key.
+              layoutKey={
+                twoSeeds
+                  ? `explore|${seeds[0]}>${seeds[1]}|${base?.shared ? "shared" : "full"}`
+                  : `explore|${seedKey}`
+              }
               summary={`Neighborhood graph of ${visibleModel?.nodes.length ?? model.nodes.length} entities and ${visibleModel?.edges.length ?? model.edges.length} relationships. The table below lists the same relationships.`}
             />
           </MaximizeOverlay>

@@ -42,9 +42,11 @@ from chronovista.models.graph_connection import (
     GraphConnection,
     GraphSubgraph,
     ServingHealth,
+    SharedPartnerPage,
 )
 from chronovista.repositories.named_entity_repository import NamedEntityRepository
 from chronovista.repositories.neo4j_graph_repository import (
+    DEFAULT_EXPLORE_LAYERS,
     EntityNotInGraphError,
     Neo4jGraphRepository,
 )
@@ -242,6 +244,21 @@ def proximity_settings(
     )
 
 
+def _parse_layers(edge_types: list[str] | None) -> frozenset[EdgeLayer] | None:
+    """The requested layers, or ``None`` for the server default; 422 for an unknown name."""
+    if edge_types is None:
+        return None
+    try:
+        return frozenset(EdgeLayer(value) for value in edge_types)
+    except ValueError as exc:
+        raise APIValidationError(
+            message=(
+                "edge_types must be layer names: verified, category, co_occurrence, "
+                "proximity."
+            )
+        ) from exc
+
+
 async def _require_live(session: AsyncSession, entity_id: UUID) -> None:
     """404 unless ``entity_id`` is an active, unmerged entity of the library."""
     if entity_id not in await NamedEntityRepository().live_summaries(
@@ -290,6 +307,17 @@ async def graph_neighborhood(
         le=250,
         description="proximity: partners drawn per explored seed (shrinks first at the ceiling)",
     ),
+    shared: bool = Query(
+        False,
+        description=(
+            "only the partners both seeds share (needs exactly two seeds): the seeds, the "
+            "first `limit` shared partners and their edges to each seed. With it, `limit` is "
+            "the number of shared partners drawn (at most `ceiling` - 2), and `radius` and "
+            "`proximity_limit` do not apply. Every graph layer needs a servable graph (503 "
+            "otherwise), as the neighbourhood always does; the companion list "
+            "`/graph/shared-partners` can serve transcript-only comparisons without it"
+        ),
+    ),
     repo: Neo4jGraphRepository = Depends(get_graph_repository),
     session: AsyncSession = Depends(get_db),
 ) -> GraphSubgraph:
@@ -304,27 +332,24 @@ async def graph_neighborhood(
     read-only snapshot, as the evidence panel reads; a seed absent from the graph but live in
     the library is then served its partners alone instead of a 404. The layer's settings
     (:func:`proximity_settings`) apply only to it, and are validated whatever the layers.
+
+    With ``shared`` (Feature 127) it draws the two seeds and only the partners connected to
+    both, on any of the requested layers, from each seed's complete partner set; ``shared``
+    and ``shared_first_page`` describe them. Exactly two distinct seeds are required (422
+    otherwise). Without it, the response is unchanged.
     """
     if not seed:
         raise APIValidationError(message="At least one seed entity id is required.")
     seed = list(dict.fromkeys(seed))
+    if shared and len(seed) != 2:
+        raise APIValidationError(
+            message="shared needs exactly two different seed entity ids."
+        )
     if ceiling < limit:
         raise APIValidationError(
             message="ceiling must be greater than or equal to limit."
         )
-    layers: frozenset[EdgeLayer] | None
-    if edge_types is None:
-        layers = None
-    else:
-        try:
-            layers = frozenset(EdgeLayer(value) for value in edge_types)
-        except ValueError as exc:
-            raise APIValidationError(
-                message=(
-                    "edge_types must be layer names: verified, category, co_occurrence, "
-                    "proximity."
-                )
-            ) from exc
+    layers = _parse_layers(edge_types)
     # Servability gate (FR-010): never serve from a non-servable graph.
     try:
         servable = await repo.is_servable()
@@ -335,7 +360,8 @@ async def graph_neighborhood(
             "The connection graph is rebuilding or not yet loaded."
         )
     with_proximity = layers is not None and EdgeLayer.PROXIMITY in layers
-    if with_proximity:
+    reads_postgres = with_proximity or shared
+    if reads_postgres:
         await proximity_service.begin_read_snapshot(session)
     service = ConnectionService(repo)
     try:
@@ -346,9 +372,10 @@ async def graph_neighborhood(
             ceiling=ceiling,
             layers=layers,
             max_category_size=max_category_size,
-            session=session if with_proximity else None,
+            session=session if reads_postgres else None,
             proximity=settings,
             proximity_limit=proximity_limit,
+            shared=shared,
         )
     except GraphUnavailableError as exc:
         raise GraphUnavailableAPIError(
@@ -359,7 +386,7 @@ async def graph_neighborhood(
             "The id is valid but is not in the current graph (the graph may be older "
             "than the library)."
         )
-        if with_proximity:
+        if reads_postgres:
             hint += " It is not a live library entity either."
         raise NotFoundError(
             resource_type="Entity", identifier=str(exc.identifier), hint=hint
@@ -419,4 +446,88 @@ async def proximity_pair(
     await _require_live(session, a)
     return await proximity_service.pair_status(
         session, entity_id=a, partner_id=b, settings=settings
+    )
+
+
+@router.get(
+    "/graph/shared-partners",
+    response_model=SharedPartnerPage,
+    summary="Every partner two seeds share, paged in the shared view's order",
+)
+async def shared_partners(
+    seed: list[UUID] = Query(..., description="exactly two seed entity ids"),
+    edge_types: list[str] | None = Query(
+        None,
+        description=(
+            "layers to compare: verified, category, co_occurrence, proximity "
+            "(default: verified + category, as the neighbourhood)"
+        ),
+    ),
+    max_category_size: int = Query(
+        500, ge=1, description="categories with more members are not compared"
+    ),
+    settings: ProximitySettings = Depends(proximity_settings),
+    limit: int = Query(25, ge=1, le=100),
+    offset: int = Query(0, ge=0),
+    repo: Neo4jGraphRepository = Depends(get_graph_repository),
+    session: AsyncSession = Depends(get_db),
+) -> SharedPartnerPage:
+    """The shared view's companion list (Feature 127, FR-012).
+
+    Same set, order and settings as ``/graph/neighborhood?shared=true``: page 1 with
+    ``limit`` equal to the neighbourhood's holds exactly the partners it draws. Each page reads
+    the complete set again, as the transcript layer's list does. Exactly two distinct seeds
+    (422 otherwise); 503 when a graph layer is asked and the graph is not servable (a
+    transcript-only list is still served, reading nothing from the graph); 404 for a seed in
+    neither the graph nor the library. Read in one read-only snapshot.
+    """
+    seed = list(dict.fromkeys(seed))
+    if len(seed) != 2:
+        raise APIValidationError(
+            message="shared partners need exactly two different seed entity ids."
+        )
+    layers = _parse_layers(edge_types) or DEFAULT_EXPLORE_LAYERS
+    try:
+        servable = await repo.is_servable()
+    except GraphUnavailableError as exc:
+        if layers - {EdgeLayer.PROXIMITY}:
+            raise GraphUnavailableAPIError(
+                "The connection graph is unavailable."
+            ) from exc
+        servable = False
+    if not servable and layers - {EdgeLayer.PROXIMITY}:
+        raise GraphUnavailableAPIError(
+            "The connection graph is rebuilding or not yet loaded."
+        )
+    await proximity_service.begin_read_snapshot(session)
+    try:
+        page = await ConnectionService(repo).shared_partners(
+            seed,
+            session=session,
+            layers=layers,
+            max_category_size=max_category_size,
+            proximity=settings,
+            # A transcript-only list still works while the graph is down or rebuilding: it
+            # then reads nothing from the graph (a half-loaded one would give wrong keys).
+            use_graph=servable,
+        )
+    except GraphUnavailableError as exc:
+        raise GraphUnavailableAPIError(
+            "The connection graph became unavailable."
+        ) from exc
+    except EntityNotInGraphError as exc:
+        raise NotFoundError(
+            resource_type="Entity",
+            identifier=str(exc.identifier),
+            hint="The id is in neither the current graph nor the library.",
+        ) from exc
+    items = page.items[offset : offset + limit]
+    return page.model_copy(
+        update={
+            "items": items,
+            "limit": limit,
+            "offset": offset,
+            "total": len(page.items),
+            "summary": page.summary.model_copy(update={"shown": len(items)}),
+        }
     )

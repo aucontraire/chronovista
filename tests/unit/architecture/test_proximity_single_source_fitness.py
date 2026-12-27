@@ -187,3 +187,36 @@ def test_every_passage_panel_reader_goes_through_the_qualifying_helper() -> None
     assert "_qualifying_anchors(" in inspect.getsource(
         eppr.EntityPairProximityRepository.entity_partner_videos
     )
+
+
+# Feature 127: an entity's transcript partners have one home, `entity_partners`. The graph
+# layer (the neighbourhood), its companion list (the router) and the shared view
+# (`shared_partners`) all read through it, so its order, settings and P4 counts cannot drift
+# between them. Three call sites trigger the single-source rule: this pins the exact count.
+_PARTNERS = "entity_partners("
+_EXPECTED_PARTNER_CALL_SITES = {
+    "api/routers/graph.py": 1,
+    "services/connection_service.py": 2,
+}
+
+
+def _partner_call_sites() -> dict[str, int]:
+    counts: dict[str, int] = {}
+    for path in _SRC.rglob("*.py"):
+        if "docs" in path.relative_to(_SRC).parts:
+            continue
+        source = path.read_text(encoding="utf-8")
+        n = source.count(_PARTNERS) - source.count(f"def {_PARTNERS}")
+        if n:
+            counts[path.relative_to(_SRC).as_posix()] = n
+    return counts
+
+
+def test_entity_partners_has_exactly_its_three_readers() -> None:
+    assert _partner_call_sites() == _EXPECTED_PARTNER_CALL_SITES, (
+        "entity_partners call sites changed. The graph layer, its companion list and the "
+        "shared view read an entity's transcript partners through this one home. A new "
+        "reader that rolls its own read can disagree with the evidence panel (P4); a reader "
+        "that stopped calling it no longer shares the order and settings. Update the map "
+        "deliberately."
+    )

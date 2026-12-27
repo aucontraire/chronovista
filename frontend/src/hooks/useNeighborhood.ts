@@ -32,7 +32,8 @@ interface UseNeighborhoodReturn {
 
 /** Poll every 3 s while any summary has transcripts being recomputed; failures alone do not poll. */
 export function proximityRefetchInterval(data: GraphSubgraph | undefined): number | false {
-  return data?.proximity?.some((p) => p.pending_transcripts > 0) ? PENDING_REFETCH_MS : false;
+  const summaries = [...(data?.proximity ?? []), ...(data?.shared?.proximity ?? [])];
+  return summaries.some((p) => p.pending_transcripts > 0) ? PENDING_REFETCH_MS : false;
 }
 
 /** Mirrors the server's default `limit`: no request asks for more than this many nodes of one kind. */
@@ -51,13 +52,14 @@ export function expansionSplit(room: number): { limit: number; proximityLimit: n
 }
 
 function neighborhoodQuery(seeds: string[], options: UseNeighborhoodOptions) {
-  const { enabled = true, radius, limit, ceiling, edgeTypes, maxCategorySize, proximity, proximityLimit } =
+  const { enabled = true, radius, limit, ceiling, edgeTypes, maxCategorySize, proximity, proximityLimit, shared = false } =
     options;
   // Seed order is not meaningful; sort so equal sets share a cache entry.
   const seedKey = [...seeds].sort();
   const edgeKey = edgeTypes ? [...edgeTypes].sort() : null;
-  // The settings only shape the response when the layer is requested.
-  const proximityKey = edgeKey?.includes("proximity") ? (proximity ?? DEFAULT_PROXIMITY_REQUEST) : null;
+  // The settings only shape the response when the layer is requested, or the shared set reads it.
+  const proximityKey =
+    shared || edgeKey?.includes("proximity") ? (proximity ?? DEFAULT_PROXIMITY_REQUEST) : null;
   return {
     queryKey: [
       "graphNeighborhood",
@@ -69,6 +71,7 @@ function neighborhoodQuery(seeds: string[], options: UseNeighborhoodOptions) {
       maxCategorySize ?? null,
       proximityKey,
       proximityKey ? (proximityLimit ?? null) : null,
+      shared,
     ],
     queryFn: ({ signal }: { signal: AbortSignal }) =>
       fetchNeighborhood(
@@ -81,6 +84,7 @@ function neighborhoodQuery(seeds: string[], options: UseNeighborhoodOptions) {
           maxCategorySize,
           proximity: proximityKey ?? undefined,
           proximityLimit: proximityKey ? proximityLimit : undefined,
+          shared,
         },
         signal,
       ),

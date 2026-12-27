@@ -22,7 +22,7 @@ import { DEFAULT_PROXIMITY_REQUEST } from "../../../api/graph";
 import type { ConnectionModel } from "../connectionModel";
 import { toCytoscapeElements } from "../ConnectionGraph";
 import { ExplorePanel, NODE_CEILING } from "../ExplorePanel";
-import { fixtureSubgraph } from "./fixtures";
+import { PANEL_STATE, fixtureSubgraph, sharedSubgraphFixture } from "./fixtures";
 
 const hookMock = vi.fn();
 let expansionResults: (GraphSubgraph | undefined)[] = [];
@@ -71,7 +71,7 @@ describe("ExplorePanel", () => {
 
   it("renders a subgraph of >=10 nodes across >=2 trust layers, carrying each backend layer", () => {
     hookMock.mockReturnValue(result({ subgraph: fixtureSubgraph(12) }));
-    render(<ExplorePanel proximityOn={false} onProximityOnChange={vi.fn()} onProximityChange={vi.fn()} seeds={["a", "b"]} />);
+    render(<ExplorePanel {...PANEL_STATE} proximityOn={false} onProximityOnChange={vi.fn()} onProximityChange={vi.fn()} seeds={["a", "b"]} />);
 
     const props = graphProps.at(-1);
     expect(props?.updateMode).toBe("incremental");
@@ -92,28 +92,47 @@ describe("ExplorePanel", () => {
 
   it("shows 'showing N of M' only when more neighbors exist than are rendered", () => {
     hookMock.mockReturnValue(result({ subgraph: fixtureSubgraph(12, 340) }));
-    const { rerender } = render(<ExplorePanel proximityOn={false} onProximityOnChange={vi.fn()} onProximityChange={vi.fn()} seeds={["a"]} />);
+    const { rerender } = render(<ExplorePanel {...PANEL_STATE} proximityOn={false} onProximityOnChange={vi.fn()} onProximityChange={vi.fn()} seeds={["a"]} />);
     expect(screen.getByTestId("explore-count")).toHaveTextContent("Showing 14 of 340 nodes");
 
     hookMock.mockReturnValue(result({ subgraph: fixtureSubgraph(12) }));
-    rerender(<ExplorePanel proximityOn={false} onProximityOnChange={vi.fn()} onProximityChange={vi.fn()} seeds={["a"]} />);
+    rerender(<ExplorePanel {...PANEL_STATE} proximityOn={false} onProximityOnChange={vi.fn()} onProximityChange={vi.fn()} seeds={["a"]} />);
     expect(screen.getByTestId("explore-count")).toHaveTextContent("Showing all 14 nodes");
   });
 
-  it("keys the remembered arrangement by the seeds, so another pair never restores it", () => {
+  it("keys the remembered arrangement by the ordered seeds and the shared state, so another pair never restores it", () => {
     hookMock.mockReturnValue(result({ subgraph: fixtureSubgraph(5) }));
-    const { rerender } = render(<ExplorePanel proximityOn={false} onProximityOnChange={vi.fn()} onProximityChange={vi.fn()} seeds={["a", "b"]} />);
+    const panel = (seeds: string[], shared = false) => (
+      <ExplorePanel {...PANEL_STATE} shared={shared} proximityOn={false} onProximityOnChange={vi.fn()} onProximityChange={vi.fn()} seeds={seeds} />
+    );
+    const { rerender } = render(panel(["a", "b"]));
     const first = graphProps.at(-1)?.layoutKey;
-    expect(first).toBeTruthy();
-    rerender(<ExplorePanel proximityOn={false} onProximityOnChange={vi.fn()} onProximityChange={vi.fn()} seeds={["b", "a"]} />);
-    expect(graphProps.at(-1)?.layoutKey).toBe(first); // same pair, any order
-    rerender(<ExplorePanel proximityOn={false} onProximityOnChange={vi.fn()} onProximityChange={vi.fn()} seeds={["a", "c"]} />);
+    expect(first).toBe("explore|a>b|full");
+    // Deliberately order-dependent since Feature 127: seed one sits left and seed two right, so
+    // swapping the seeds mirrors the picture and must not restore the other order's arrangement.
+    // (The request and its cache stay order-independent; see useNeighborhood.)
+    rerender(panel(["b", "a"]));
+    expect(graphProps.at(-1)?.layoutKey).toBe("explore|b>a|full");
+    rerender(panel(["a", "c"]));
     expect(graphProps.at(-1)?.layoutKey).not.toBe(first);
+    // Each state of the shared view is remembered on its own, named by the data on screen: the
+    // control alone (the full graph still showing) does not change the key.
+    rerender(panel(["a", "b"], true));
+    expect(graphProps.at(-1)?.layoutKey).toBe(first);
+    hookMock.mockReturnValue(result({ subgraph: sharedSubgraphFixture(2) }));
+    rerender(panel(["a", "b"], true));
+    expect(graphProps.at(-1)?.layoutKey).toBe("explore|a>b|shared");
+    hookMock.mockReturnValue(result({ subgraph: fixtureSubgraph(5) }));
+    rerender(panel(["a", "b"], false));
+    expect(graphProps.at(-1)?.layoutKey).toBe(first);
+    // One seed keeps today's key.
+    rerender(panel(["a"]));
+    expect(graphProps.at(-1)?.layoutKey).toBe("explore|a");
   });
 
   it("shows a loading state", () => {
     hookMock.mockReturnValue(result({ isLoading: true }));
-    render(<ExplorePanel proximityOn={false} onProximityOnChange={vi.fn()} onProximityChange={vi.fn()} seeds={["a"]} />);
+    render(<ExplorePanel {...PANEL_STATE} proximityOn={false} onProximityOnChange={vi.fn()} onProximityChange={vi.fn()} seeds={["a"]} />);
     expect(screen.getByTestId("explore-loading")).toBeInTheDocument();
   });
 
@@ -121,7 +140,7 @@ describe("ExplorePanel", () => {
     hookMock.mockReturnValue(
       result({ subgraph: fixtureSubgraph(10), failure: { kind: "error" } }),
     );
-    render(<ExplorePanel proximityOn={false} onProximityOnChange={vi.fn()} onProximityChange={vi.fn()} seeds={["a"]} />);
+    render(<ExplorePanel {...PANEL_STATE} proximityOn={false} onProximityOnChange={vi.fn()} onProximityChange={vi.fn()} seeds={["a"]} />);
     expect(screen.getByTestId("explore-error")).toBeInTheDocument();
     expect(screen.getByTestId("connection-graph")).toBeInTheDocument();
     expect(screen.getByRole("table")).toBeInTheDocument();
@@ -129,14 +148,14 @@ describe("ExplorePanel", () => {
 
   it("distinguishes graph-unavailable from a generic error", () => {
     hookMock.mockReturnValue(result({ failure: { kind: "unavailable" } }));
-    render(<ExplorePanel proximityOn={false} onProximityOnChange={vi.fn()} onProximityChange={vi.fn()} seeds={["a"]} />);
+    render(<ExplorePanel {...PANEL_STATE} proximityOn={false} onProximityOnChange={vi.fn()} onProximityChange={vi.fn()} seeds={["a"]} />);
     expect(screen.getByTestId("explore-unavailable")).toBeInTheDocument();
     expect(screen.queryByTestId("explore-error")).not.toBeInTheDocument();
   });
 
   it("seeds the hook with the given entities and the default layers", () => {
     hookMock.mockReturnValue(result());
-    render(<ExplorePanel proximityOn={false} onProximityOnChange={vi.fn()} onProximityChange={vi.fn()} seeds={["a", "b"]} maxCategorySize={500} />);
+    render(<ExplorePanel {...PANEL_STATE} proximityOn={false} onProximityOnChange={vi.fn()} onProximityChange={vi.fn()} seeds={["a", "b"]} maxCategorySize={500} />);
     expect(hookMock).toHaveBeenCalledWith(
       ["a", "b"],
       expect.objectContaining({ edgeTypes: ["verified", "category"], maxCategorySize: 500 }),
@@ -149,7 +168,7 @@ describe("ExplorePanel", () => {
       const onOn = vi.fn();
       const onChange = vi.fn();
       const { rerender } = render(
-        <ExplorePanel seeds={["a", "b"]} proximityOn={false} onProximityOnChange={onOn} onProximityChange={onChange} />,
+        <ExplorePanel {...PANEL_STATE} seeds={["a", "b"]} proximityOn={false} onProximityOnChange={onOn} onProximityChange={onChange} />,
       );
       expect(screen.queryByTestId("proximity-controls")).not.toBeInTheDocument();
       expect(hookMock.mock.calls.at(-1)?.[1].edgeTypes).not.toContain("proximity");
@@ -158,7 +177,7 @@ describe("ExplorePanel", () => {
       expect(onOn).toHaveBeenCalledWith(true);
 
       rerender(
-        <ExplorePanel seeds={["a", "b"]} proximityOn onProximityOnChange={onOn} onProximityChange={onChange} />,
+        <ExplorePanel {...PANEL_STATE} seeds={["a", "b"]} proximityOn onProximityOnChange={onOn} onProximityChange={onChange} />,
       );
       expect(hookMock.mock.calls.at(-1)?.[1].edgeTypes).toContain("proximity");
       expect(screen.getByTestId("proximity-controls")).toBeInTheDocument();
@@ -196,19 +215,19 @@ describe("ExplorePanel", () => {
       hookMock.mockReturnValue(result({ subgraph: proximitySubgraph() }));
       const onOn = vi.fn();
       const { rerender } = render(
-        <ExplorePanel proximityOn={false} onProximityOnChange={onOn} onProximityChange={vi.fn()} seeds={["a"]} />,
+        <ExplorePanel {...PANEL_STATE} proximityOn={false} onProximityOnChange={onOn} onProximityChange={vi.fn()} seeds={["a"]} />,
       );
       expect(hookMock.mock.calls.at(-1)?.[1].edgeTypes).not.toContain("proximity");
       fireEvent.click(screen.getByRole("checkbox", { name: /transcript proximity/i }));
       expect(onOn).toHaveBeenCalledWith(true);
       expect(hookMock.mock.calls.at(-1)?.[1].edgeTypes).not.toContain("proximity");
-      rerender(<ExplorePanel proximityOn onProximityOnChange={onOn} onProximityChange={vi.fn()} seeds={["a"]} />);
+      rerender(<ExplorePanel {...PANEL_STATE} proximityOn onProximityOnChange={onOn} onProximityChange={vi.fn()} seeds={["a"]} />);
       expect(hookMock.mock.calls.at(-1)?.[1].edgeTypes).toContain("proximity");
     });
 
     it("renders the edge with its video count and the entity: node with its name", () => {
       hookMock.mockReturnValue(result({ subgraph: proximitySubgraph() }));
-      render(<ExplorePanel proximityOn={false} onProximityOnChange={vi.fn()} onProximityChange={vi.fn()} seeds={["a"]} />);
+      render(<ExplorePanel {...PANEL_STATE} proximityOn={false} onProximityOnChange={vi.fn()} onProximityChange={vi.fn()} seeds={["a"]} />);
       const row = within(screen.getByRole("table", { name: /Relationships in the neighborhood/ })).getByRole("row", { name: /Ilsa Varga/ });
       expect(row).toHaveTextContent("3 videos");
       expect(row).toHaveTextContent("Transcript proximity");
@@ -218,7 +237,7 @@ describe("ExplorePanel", () => {
 
     it("no longer mentions transcripts in the co-occurrence label", () => {
       hookMock.mockReturnValue(result({ subgraph: proximitySubgraph() }));
-      render(<ExplorePanel proximityOn={false} onProximityOnChange={vi.fn()} onProximityChange={vi.fn()} seeds={["a"]} />);
+      render(<ExplorePanel {...PANEL_STATE} proximityOn={false} onProximityOnChange={vi.fn()} onProximityChange={vi.fn()} seeds={["a"]} />);
       const label = screen.getByRole("checkbox", {
         name: /co-occurrence \(titles, descriptions, tags, manual\)/i,
       });
@@ -233,7 +252,7 @@ describe("ExplorePanel", () => {
         edges: [proximityEdge(`entity:${PARTNER_ID}`, "key-a", 3)],
       };
       expansionResults = [expansion];
-      render(<ExplorePanel proximityOn={false} onProximityOnChange={vi.fn()} onProximityChange={vi.fn()} seeds={["a"]} />);
+      render(<ExplorePanel {...PANEL_STATE} proximityOn={false} onProximityOnChange={vi.fn()} onProximityChange={vi.fn()} seeds={["a"]} />);
       expect(graphProps.at(-1)?.model.edges).toHaveLength(1);
       expect(within(screen.getByRole("table")).getAllByRole("row")).toHaveLength(2);
     });
@@ -305,7 +324,7 @@ describe("ExplorePanel", () => {
     }
 
     const renderOn = (props: Record<string, unknown> = {}) =>
-      render(<ExplorePanel onProximityChange={vi.fn()} seeds={["a", "b"]} proximityOn onProximityOnChange={vi.fn()} {...props} />);
+      render(<ExplorePanel {...PANEL_STATE} onProximityChange={vi.fn()} seeds={["a", "b"]} proximityOn onProximityOnChange={vi.fn()} {...props} />);
 
     it.each([
       ["not_computed", {}, "Proximity not computed yet for Entity A; this updates automatically."],
@@ -328,7 +347,7 @@ describe("ExplorePanel", () => {
       expect(screen.getByTestId("proximity-announcement")).toBeEmptyDOMElement();
       unmount();
       hookMock.mockReturnValue(withSummaries(summary({ state: "no_transcript" })));
-      render(<ExplorePanel proximityOn={false} onProximityOnChange={vi.fn()} onProximityChange={vi.fn()} seeds={["a", "b"]} />);
+      render(<ExplorePanel {...PANEL_STATE} proximityOn={false} onProximityOnChange={vi.fn()} onProximityChange={vi.fn()} seeds={["a", "b"]} />);
       expect(screen.queryByText(/no transcript mentions/)).not.toBeInTheDocument();
     });
 
@@ -360,7 +379,7 @@ describe("ExplorePanel", () => {
       expect(screen.getByTestId("explore-count").parentElement).toHaveAttribute("aria-busy", "true");
 
       hookMock.mockReturnValue(withSummaries(summary()));
-      rerender(<ExplorePanel onProximityChange={vi.fn()} seeds={["a", "b"]} proximityOn onProximityOnChange={vi.fn()} />);
+      rerender(<ExplorePanel {...PANEL_STATE} onProximityChange={vi.fn()} seeds={["a", "b"]} proximityOn onProximityOnChange={vi.fn()} />);
       expect(screen.queryByTestId("explore-updating")).not.toBeInTheDocument();
       expect(screen.getByTestId("explore-count").parentElement).not.toHaveAttribute("aria-busy", "true");
     });
@@ -369,7 +388,7 @@ describe("ExplorePanel", () => {
       const live = () => screen.getAllByTestId("proximity-announcement");
       const rerenderWith = (rerender: (ui: ReactElement) => void, ...proximity: ProximityLayerSummary[]) => {
         hookMock.mockReturnValue(withSummaries(...proximity));
-        rerender(<ExplorePanel onProximityChange={vi.fn()} seeds={["a", "b"]} proximityOn onProximityOnChange={vi.fn()} />);
+        rerender(<ExplorePanel {...PANEL_STATE} onProximityChange={vi.fn()} seeds={["a", "b"]} proximityOn onProximityOnChange={vi.fn()} />);
       };
 
       it("is silent at first, announces a state change, and does not announce a ticking count", () => {
@@ -589,7 +608,7 @@ describe("ExplorePanel", () => {
         );
         const next: ProximityRequest = { ...DEFAULT_PROXIMITY_REQUEST, window: 15, minVideos: 4 };
         rerender(
-          <ExplorePanel onProximityChange={vi.fn()} seeds={["a", "b"]} proximityOn onProximityOnChange={vi.fn()} proximity={next} />,
+          <ExplorePanel {...PANEL_STATE} onProximityChange={vi.fn()} seeds={["a", "b"]} proximityOn onProximityOnChange={vi.fn()} proximity={next} />,
         );
         expect(pairsHook).toHaveBeenLastCalledWith([{ a: SEED_ID, b: PARTNER_ID }], next);
         expect(proximityEdges()).toHaveLength(1);
@@ -606,7 +625,7 @@ describe("ExplorePanel", () => {
         addPartner();
         pairsHook.mockImplementation((pairs: unknown[]) => pairs.map(() => undefined));
         rerender(
-          <ExplorePanel onProximityChange={vi.fn()} seeds={["a", "b"]} proximityOn onProximityOnChange={vi.fn()} proximity={{ ...DEFAULT_PROXIMITY_REQUEST, window: 120 }} />,
+          <ExplorePanel {...PANEL_STATE} onProximityChange={vi.fn()} seeds={["a", "b"]} proximityOn onProximityOnChange={vi.fn()} proximity={{ ...DEFAULT_PROXIMITY_REQUEST, window: 120 }} />,
         );
         expect(proximityEdges()[0]?.proximity).toMatchObject({ uncounted: true });
         expect(proximityEdges()[0]?.proximity).not.toHaveProperty("outside_settings");
@@ -622,7 +641,7 @@ describe("ExplorePanel", () => {
           pairs.map(() => pairStatus({ partner: partner({ video_count: 9, updating: true }) })),
         );
         rerender(
-          <ExplorePanel onProximityChange={vi.fn()} seeds={["a", "b"]} proximityOn onProximityOnChange={vi.fn()} proximity={{ ...DEFAULT_PROXIMITY_REQUEST, window: 120 }} />,
+          <ExplorePanel {...PANEL_STATE} onProximityChange={vi.fn()} seeds={["a", "b"]} proximityOn onProximityOnChange={vi.fn()} proximity={{ ...DEFAULT_PROXIMITY_REQUEST, window: 120 }} />,
         );
         expect(proximityEdges()[0]?.proximity).toMatchObject({ video_count: 9, updating: true });
         expect(screen.queryByText("outside current settings")).not.toBeInTheDocument();
@@ -635,7 +654,7 @@ describe("ExplorePanel", () => {
           pairs.map(() => pairStatus({ partner: partner({ video_count: 1 }), matches: false })),
         );
         rerender(
-          <ExplorePanel onProximityChange={vi.fn()} seeds={["a", "b"]} proximityOn onProximityOnChange={vi.fn()} proximity={{ ...DEFAULT_PROXIMITY_REQUEST, minVideos: 2 }} />,
+          <ExplorePanel {...PANEL_STATE} onProximityChange={vi.fn()} seeds={["a", "b"]} proximityOn onProximityOnChange={vi.fn()} proximity={{ ...DEFAULT_PROXIMITY_REQUEST, minVideos: 2 }} />,
         );
         expect(proximityEdges()[0]?.proximity).toMatchObject({ video_count: 1, outside_settings: true });
         expect(proximityEdges()[0]?.proximity).not.toHaveProperty("uncounted");
@@ -724,20 +743,20 @@ describe("ExplorePanel", () => {
         addPartner();
         expect(proximityEdges()).toHaveLength(1);
 
-        rerender(<ExplorePanel onProximityChange={vi.fn()} seeds={["a", "c"]} proximityOn onProximityOnChange={vi.fn()} />);
+        rerender(<ExplorePanel {...PANEL_STATE} onProximityChange={vi.fn()} seeds={["a", "c"]} proximityOn onProximityOnChange={vi.fn()} />);
         expect(proximityEdges()).toHaveLength(0);
         expect(screen.queryByTestId("added-partners")).not.toBeInTheDocument();
         expect(screen.queryByTestId("proximity-partner-list")).not.toBeInTheDocument();
 
         // Coming back to the first pair does not bring them back either.
-        rerender(<ExplorePanel onProximityChange={vi.fn()} seeds={["a", "b"]} proximityOn onProximityOnChange={vi.fn()} />);
+        rerender(<ExplorePanel {...PANEL_STATE} onProximityChange={vi.fn()} seeds={["a", "b"]} proximityOn onProximityOnChange={vi.fn()} />);
         expect(proximityEdges()).toHaveLength(0);
       });
 
       it("hides the added partners' edges while the layer is off", () => {
         const { rerender } = open();
         addPartner();
-        rerender(<ExplorePanel onProximityChange={vi.fn()} seeds={["a", "b"]} proximityOn={false} onProximityOnChange={vi.fn()} />);
+        rerender(<ExplorePanel {...PANEL_STATE} onProximityChange={vi.fn()} seeds={["a", "b"]} proximityOn={false} onProximityOnChange={vi.fn()} />);
         expect(proximityEdges()).toHaveLength(0);
       });
 
@@ -771,7 +790,7 @@ describe("ExplorePanel", () => {
           const { rerender } = open();
           addPartner();
           hookMock.mockReturnValue(withSummaries(summary({ shown: 3, matched: 3 })));
-          rerender(<ExplorePanel onProximityChange={vi.fn()} seeds={["a", "b"]} proximityOn onProximityOnChange={vi.fn()} />);
+          rerender(<ExplorePanel {...PANEL_STATE} onProximityChange={vi.fn()} seeds={["a", "b"]} proximityOn onProximityOnChange={vi.fn()} />);
           expect(screen.queryByRole("button", { name: /^See all/ })).not.toBeInTheDocument();
           fireEvent.click(screen.getByRole("button", { name: "Close list" }));
           expect(screen.getAllByRole("checkbox")[0]).toHaveFocus();
@@ -782,7 +801,7 @@ describe("ExplorePanel", () => {
           addPartner();
           fireEvent.click(screen.getByRole("button", { name: "Close list" }));
           hookMock.mockReturnValue(withSummaries(summary({ shown: 3, matched: 3 })));
-          rerender(<ExplorePanel onProximityChange={vi.fn()} seeds={["a", "b"]} proximityOn onProximityOnChange={vi.fn()} />);
+          rerender(<ExplorePanel {...PANEL_STATE} onProximityChange={vi.fn()} seeds={["a", "b"]} proximityOn onProximityOnChange={vi.fn()} />);
           fireEvent.click(addedRemove("Ilsa Varga"));
           expect(screen.getAllByRole("checkbox")[0]).toHaveFocus();
         });
@@ -839,7 +858,7 @@ describe("ExplorePanel", () => {
           }),
         );
         const onShowEvidence = vi.fn();
-        render(<ExplorePanel proximityOn={false} onProximityOnChange={vi.fn()} onProximityChange={vi.fn()} seeds={["a"]} onShowEvidence={onShowEvidence} />);
+        render(<ExplorePanel {...PANEL_STATE} proximityOn={false} onProximityOnChange={vi.fn()} onProximityChange={vi.fn()} seeds={["a"]} onShowEvidence={onShowEvidence} />);
         graphProps.at(-1)!.onEdgeSelect!(SEED_ID, PARTNER_ID);
         expect(onShowEvidence).toHaveBeenCalledWith(SEED_ID, PARTNER_ID);
         fireEvent.click(screen.getByRole("button", { name: /Show evidence/ }));
@@ -871,7 +890,7 @@ describe("ExplorePanel", () => {
           }),
         );
         const onShowEvidence = vi.fn();
-        render(<ExplorePanel proximityOn={false} onProximityOnChange={vi.fn()} onProximityChange={vi.fn()} seeds={["a"]} onShowEvidence={onShowEvidence} />);
+        render(<ExplorePanel {...PANEL_STATE} proximityOn={false} onProximityOnChange={vi.fn()} onProximityChange={vi.fn()} seeds={["a"]} onShowEvidence={onShowEvidence} />);
         fireEvent.click(screen.getByRole("button", { name: "Maximize graph" }));
         expect(screen.getByRole("dialog")).toBeInTheDocument();
 
@@ -884,9 +903,86 @@ describe("ExplorePanel", () => {
 
       it("has no Evidence column for a graph with no proximity edge", () => {
         hookMock.mockReturnValue(result({ subgraph: fixtureSubgraph(3) }));
-        render(<ExplorePanel proximityOn={false} onProximityOnChange={vi.fn()} onProximityChange={vi.fn()} seeds={["a"]} onShowEvidence={vi.fn()} />);
+        render(<ExplorePanel {...PANEL_STATE} proximityOn={false} onProximityOnChange={vi.fn()} onProximityChange={vi.fn()} seeds={["a"]} onShowEvidence={vi.fn()} />);
         expect(screen.queryByRole("columnheader", { name: "Evidence" })).not.toBeInTheDocument();
       });
+    });
+  });
+
+  describe("count live region", () => {
+    const panel = (shared = false, seeds = ["a", "b"]) => (
+      <ExplorePanel {...PANEL_STATE} shared={shared} proximityOn={false} onProximityOnChange={vi.fn()} onProximityChange={vi.fn()} seeds={seeds} />
+    );
+    const region = () => screen.getByTestId("count-announcement");
+
+    it("is present and empty on first render, before any toggle, with shared off", () => {
+      hookMock.mockReturnValue(result({ subgraph: fixtureSubgraph(4) }));
+      render(panel());
+      expect(region()).toBeEmptyDOMElement();
+    });
+
+    it("speaks the new node count once the data settles, not while it is a placeholder", () => {
+      hookMock.mockReturnValue(result({ subgraph: fixtureSubgraph(4) }));
+      const { rerender } = render(panel());
+      // The layer changed; the previous subgraph is kept as a placeholder while it refetches.
+      hookMock.mockReturnValue(result({ subgraph: fixtureSubgraph(7), isPlaceholderData: true }));
+      rerender(panel());
+      expect(region()).toBeEmptyDOMElement();
+      hookMock.mockReturnValue(result({ subgraph: fixtureSubgraph(9) }));
+      rerender(panel());
+      expect(region()).toHaveTextContent("Showing all 11 nodes");
+    });
+
+    it("keeps one element through full to shared and back, speaking the shared sentence, never the stale node count", () => {
+      hookMock.mockReturnValue(result({ subgraph: fixtureSubgraph(4) }));
+      const { rerender } = render(panel());
+      const node = region();
+      // Ticking shared: the old full-view data is still on screen as a placeholder.
+      hookMock.mockReturnValue(result({ subgraph: fixtureSubgraph(4), isPlaceholderData: true }));
+      rerender(panel(true));
+      expect(region()).toBeEmptyDOMElement();
+      hookMock.mockReturnValue(result({ subgraph: sharedSubgraphFixture(2) }));
+      rerender(panel(true));
+      expect(region()).toBe(node);
+      expect(region()).toHaveTextContent("2 partners shared by both");
+      expect(region()).not.toHaveTextContent("nodes");
+      hookMock.mockReturnValue(result({ subgraph: fixtureSubgraph(4) }));
+      rerender(panel(false));
+      expect(region()).toBe(node);
+      expect(region()).toHaveTextContent("Showing all 6 nodes");
+    });
+
+    it("does not re-set its text for a re-render with identical data", () => {
+      hookMock.mockReturnValue(result({ subgraph: fixtureSubgraph(4) }));
+      const { rerender } = render(panel());
+      hookMock.mockReturnValue(result({ subgraph: fixtureSubgraph(9) }));
+      rerender(panel());
+      const text = region().firstChild;
+      expect(text).not.toBeNull();
+      hookMock.mockReturnValue(result({ subgraph: fixtureSubgraph(9) }));
+      rerender(panel());
+      expect(region().firstChild).toBe(text);
+    });
+
+    it("is the only live region carrying the count", () => {
+      hookMock.mockReturnValue(result({ subgraph: fixtureSubgraph(4) }));
+      const { rerender } = render(panel());
+      hookMock.mockReturnValue(result({ subgraph: fixtureSubgraph(9) }));
+      rerender(panel());
+      const carriers = screen.getAllByRole("status").filter((el) => /nodes/.test(el.textContent ?? ""));
+      expect(carriers).toEqual([region()]);
+    });
+
+    it("stays mounted, and keeps speaking, while the graph is maximized", () => {
+      hookMock.mockReturnValue(result({ subgraph: fixtureSubgraph(4) }));
+      const { rerender } = render(panel(false, ["a"]));
+      const node = region();
+      fireEvent.click(screen.getByRole("button", { name: "Maximize graph" }));
+      expect(region()).toBe(node);
+      hookMock.mockReturnValue(result({ subgraph: fixtureSubgraph(9) }));
+      rerender(panel(false, ["a"]));
+      expect(region()).toBe(node);
+      expect(region()).toHaveTextContent("Showing all 11 nodes");
     });
   });
 

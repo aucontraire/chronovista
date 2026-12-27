@@ -45,7 +45,7 @@ function presetOf(settings: ProximityRequest): PresetKey | "" {
   );
 }
 
-function videosPhrase(min: number, max: number | null): string {
+export function videosPhrase(min: number, max: number | null): string {
   if (max === null) return min === 1 ? "any number of videos" : `${min} or more videos`;
   if (min === max) return min === 1 ? "1 video" : `${min} videos`;
   return `${min}–${max} videos`;

@@ -260,13 +260,17 @@ describe("ConnectionExplorerPage", () => {
       expect(Object.keys(props).sort()).toEqual(
         [
           "enabled",
+          "layers",
           "maxCategorySize",
+          "onLayersChange",
           "onProximityChange",
           "onProximityOnChange",
+          "onSharedChange",
           "onShowEvidence",
           "proximity",
           "proximityOn",
           "seeds",
+          "shared",
         ],
       );
       // Only the seeds and the settings reach the panel as data, and none of it names the entity.

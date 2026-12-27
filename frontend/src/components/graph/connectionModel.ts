@@ -21,12 +21,19 @@ import type {
   ProximityEdgeDetail,
   ProximityPairStatus,
   ProximityPartner,
+  SharedPartner,
   VerdictCategory,
 } from "../../api/graph";
 import { VERDICT_BADGES } from "../relationship/RelationshipCandidateRow";
 import { plural } from "./proximityCopy";
 
 export type NodeRole = "endpoint-a" | "endpoint-b" | "category" | "bridge" | "entity";
+
+/**
+ * Why a drawn node is there when the shared view would not have drawn it (Feature 127, FR-006a).
+ * The graph's label and the table both read it.
+ */
+export type NodeMark = "added by expansion" | "not shared by both" | "outside current settings";
 
 export interface ModelNode {
   id: string;
@@ -35,6 +42,8 @@ export interface ModelNode {
   role: NodeRole;
   /** Explore only: the entity to navigate/expand by (the id above is the graph wiring key). */
   entityId?: string | null;
+  /** Explore, shared view only: a deliberate addition, and why it is not part of the shared set. */
+  mark?: NodeMark;
   /** Server specificity, passed through untouched (FR-008). */
   specificity: number | null;
   /** Pixel diameter; category nodes scale with the server's log-specificity. */
@@ -63,6 +72,8 @@ export interface ModelEdge {
   layer?: EdgeLayer;
   /** Explore only: the proximity layer's per-pair detail, set exactly on proximity edges. */
   proximity?: ProximityEdgeDetail;
+  /** Shared view only: the visible edges this one stands for, strongest first (graph-only merge). */
+  parallel?: ModelEdge[];
 }
 
 export interface ConnectionModel {
@@ -286,6 +297,49 @@ export function collapseParallelOverlays(edges: ModelEdge[]): ModelEdge[] {
   return out;
 }
 
+/**
+ * Strongest first: verified, then category, then co-occurrence (the backend's `_LAYER_RANK`, which
+ * orders the shared partners), then transcript proximity, which that order does not rank.
+ */
+const MERGE_RANK: Record<EdgeLayer, number> = {
+  verified: 0,
+  category: 1,
+  co_occurrence: 2,
+  proximity: 3,
+};
+
+function mergeRank(e: ModelEdge): number {
+  return e.layer === undefined ? Object.keys(MERGE_RANK).length : MERGE_RANK[e.layer];
+}
+
+/**
+ * Graph-only (the shared view): every edge between the same two nodes, in either direction, becomes
+ * ONE edge. It takes the strongest member's look and ends, its label lists every member's wording
+ * in that order, and `parallel` keeps the members (the tap target still needs a proximity one).
+ * The table keeps every edge. Callers pass only the visible edges, so a hidden type is left out.
+ */
+export function mergeParallelEdges(edges: ModelEdge[]): ModelEdge[] {
+  const groups = new Map<string, ModelEdge[]>();
+  for (const e of edges) {
+    const key = [e.source, e.target].sort().join("|");
+    const group = groups.get(key);
+    if (group) group.push(e);
+    else groups.set(key, [e]);
+  }
+  return [...groups].map(([key, members]) => {
+    const ranked = [...members].sort((a, b) => mergeRank(a) - mergeRank(b));
+    const winner = ranked[0] as ModelEdge;
+    const label = [
+      ...new Set(
+        ranked
+          .map((m) => (m.proximity ? proximityEdgeLabel(m.proximity) : m.relationship))
+          .filter((text) => text !== ""),
+      ),
+    ].join(" · ");
+    return { ...winner, id: `pair:${key}`, relationship: label, parallel: ranked };
+  });
+}
+
 /** Layer-accurate wording for Explore (FR-006); the table and legend both read this. */
 export const LAYER_LABELS: Record<EdgeLayer, string> = {
   verified: "Verified relationship (knowledge base)",
@@ -318,12 +372,16 @@ const LAYER_KIND: Record<EdgeLayer, ExploreKind> = {
   proximity: "transcript_proximity",
 };
 
-export function buildSubgraphModel(subgraph: GraphSubgraph): ConnectionModel {
+export function buildSubgraphModel(
+  subgraph: GraphSubgraph,
+  marks?: ReadonlyMap<string, NodeMark>,
+): ConnectionModel {
   const [seedA, seedB] = subgraph.seeds;
   const isSeed = (seed: string | undefined, key: string, entityId: string | null) =>
     seed !== undefined && (seed === key || seed === entityId);
 
   const nodes: ModelNode[] = subgraph.nodes.map(({ node_key, node }) => {
+    const mark = marks?.get(node_key);
     let role: NodeRole = "entity";
     let size = DEFAULT_SIZE;
     if (isSeed(seedA, node_key, node.entity_id)) {
@@ -346,6 +404,7 @@ export function buildSubgraphModel(subgraph: GraphSubgraph): ConnectionModel {
       specificity: node.specificity,
       size,
       entityId: node.entity_id,
+      ...(mark !== undefined ? { mark } : {}),
     };
   });
 
@@ -478,6 +537,83 @@ export function partnerPinSubgraph(
     seeds: [],
     at_ceiling: false,
   };
+}
+
+/** The category size limit the server applies when none is given. */
+export const DEFAULT_CATEGORY_SIZE = 500;
+
+/** What the current view settings say about an added shared partner: the one judgement the graph and the list share. */
+export interface SharedJudgement {
+  /** The visible layers other than the transcript layer, plus it when it is on. */
+  layers: ReadonlySet<EdgeLayer>;
+  proximityOn: boolean;
+  /** The seed-partner pair as the current settings read it (P4); undefined until known. */
+  statusOf: (seedEntityId: string, partnerEntityId: string) => ProximityPairStatus | undefined;
+  /** The node key a seed is drawn under. */
+  seedKeyOf: (seedEntityId: string) => string;
+}
+
+/**
+ * One seed's connection to an added shared partner under the current settings: the edges to draw
+ * (a layer that is off, or a category over the limit, draws none; the transcript edge is the
+ * pair's current one, not the one the partner had when it was added) and whether it still counts
+ * as a connection.
+ */
+export function currentConnection(
+  row: SharedPartner,
+  side: SharedPartner["to_a"],
+  j: SharedJudgement,
+): { edges: GraphEdge[]; connected: boolean } {
+  // A category connection is NOT re-judged against a lowered category size limit here: the size is
+  // only on the server (the log-specificity is never recomputed in the browser). The shared view is
+  // re-read when the limit changes, so drawn partners are right; a partner added from the list keeps
+  // its category edge until it is removed.
+  const edges = side.edges.filter((e) => e.layer !== "proximity" && j.layers.has(e.layer));
+  let connected = edges.length > 0;
+  const partnerId = row.node.entity_id;
+  if (j.proximityOn && partnerId !== null) {
+    const status = j.statusOf(side.seed_entity_id, partnerId);
+    const stored = side.edges.find((e) => e.layer === "proximity");
+    if (status?.partner) {
+      const flags = status.matches ? {} : { outside_settings: true };
+      const drawn = partnerPinSubgraph(j.seedKeyOf(side.seed_entity_id), { ...status.partner, node_key: row.node_key }, flags);
+      edges.push(...drawn.edges);
+      connected = connected || status.matches;
+    } else if (status === undefined && stored?.proximity) {
+      // Not read yet: keep what it had, without a count.
+      edges.push({ ...stored, proximity: { ...stored.proximity, uncounted: true } });
+      connected = true;
+    }
+  }
+  return { edges, connected };
+}
+
+/** True when the current settings no longer connect an added shared partner to both seeds. */
+export function sharedRowOutside(row: SharedPartner, j: SharedJudgement): boolean {
+  return !(currentConnection(row, row.to_a, j).connected && currentConnection(row, row.to_b, j).connected);
+}
+
+/**
+ * A shared partner the user added from the shared list, as a one-node expansion carrying its
+ * edges to both seeds as the current settings see them, so it merges through
+ * {@link mergeExpansions} like any other.
+ */
+export function sharedPinSubgraph(row: SharedPartner, j: SharedJudgement): GraphSubgraph {
+  return {
+    nodes: [{ node_key: row.node_key, node: row.node }],
+    edges: [...currentConnection(row, row.to_a, j).edges, ...currentConnection(row, row.to_b, j).edges],
+    truncated: false,
+    total_available: 1,
+    seeds: [],
+    at_ceiling: false,
+  };
+}
+
+/** What kind of thing a shared partner is: its entity type, or "Category" / "Wikidata item". */
+export function partnerTypeLabel(node: SharedPartner["node"]): string {
+  if (node.label === "Category") return "Category";
+  if (node.label === "WikidataItem") return "Wikidata item";
+  return node.label || "Entity";
 }
 
 // --- Focus filters (node kinds + relationship types) --------------------------------------

@@ -110,3 +110,44 @@ describe("fetchNeighborhood proximity_limit", () => {
     expect(mockedApiFetch.mock.calls[1]?.[0]).not.toContain("proximity_limit");
   });
 });
+
+describe("fetchNeighborhood shared (Feature 127)", () => {
+  it("sends shared=true and the proximity settings even when the transcript layer is not requested", async () => {
+    await fetchNeighborhood({
+      seeds: ["a", "b"],
+      edgeTypes: ["verified"],
+      shared: true,
+      proximity: { ...DEFAULT_PROXIMITY_REQUEST, window: 60, minVideos: 2 },
+    });
+    const url = String(mockedApiFetch.mock.calls[0]?.[0]);
+    expect(url).toContain("shared=true");
+    expect(url).toContain("window=60");
+    expect(url).toContain("min_videos=2");
+    expect(url).not.toContain("edge_types=proximity");
+  });
+
+  it("sends neither shared nor proximity settings for a plain request", async () => {
+    await fetchNeighborhood({ seeds: ["a"], edgeTypes: ["verified"] });
+    const url = String(mockedApiFetch.mock.calls[0]?.[0]);
+    expect(url).not.toContain("shared");
+    expect(url).not.toContain("window=");
+  });
+});
+
+describe("fetchSharedPartners", () => {
+  it("repeats seed and edge_types, and sends the settings and paging", async () => {
+    const { fetchSharedPartners } = await import("../graph");
+    await fetchSharedPartners({
+      seeds: ["a", "b"],
+      edgeTypes: ["verified", "proximity"],
+      maxCategorySize: 40,
+      settings: DEFAULT_PROXIMITY_REQUEST,
+      limit: 25,
+      offset: 50,
+    });
+    const url = String(mockedApiFetch.mock.calls[0]?.[0]);
+    expect(url.startsWith("/graph/shared-partners?seed=a&seed=b&edge_types=verified&edge_types=proximity")).toBe(true);
+    expect(url).toContain("max_category_size=40");
+    expect(url).toContain("limit=25&offset=50");
+  });
+});

@@ -25,6 +25,7 @@ import { usePrefersReducedMotion } from "../../hooks/usePrefersReducedMotion";
 import {
   MAX_RENDERED_NODES,
   collapseParallelOverlays,
+  mergeParallelEdges,
   proximityEdgeLabel,
 } from "./connectionModel";
 import type { ConnectionModel } from "./connectionModel";
@@ -38,12 +39,24 @@ export function edgeColor(edgeType: string): string {
   return PALETTE[hash % PALETTE.length] ?? "#475569";
 }
 
-export function toCytoscapeElements(model: ConnectionModel): ElementDefinition[] {
+export interface ElementOptions {
+  /**
+   * The shared view (Feature 127): one edge per node pair, built from the edges not in `hiddenIds`,
+   * with its label hidden until the edge or one of its ends is hovered or selected.
+   */
+  mergeParallel?: boolean;
+  hiddenIds?: ReadonlySet<string> | undefined;
+}
+
+export function toCytoscapeElements(
+  model: ConnectionModel,
+  options: ElementOptions = {},
+): ElementDefinition[] {
   const nodes: ElementDefinition[] = model.nodes.map((n) => ({
     group: "nodes",
     data: {
       id: n.id,
-      label: n.name,
+      label: n.mark ? `${n.name} (${n.mark})` : n.name,
       size: n.size,
       role: n.role,
       ...(n.entityId ? { entityId: n.entityId } : {}),
@@ -56,24 +69,34 @@ export function toCytoscapeElements(model: ConnectionModel): ElementDefinition[]
   }));
   // Connect collapses parallel co-occurrence edges; Explore edges (which carry a backend layer)
   // are never merged, so each layer stays an independent edge (FR-023).
-  const edgeModels = [
-    ...collapseParallelOverlays(model.edges.filter((e) => e.layer === undefined)),
-    ...model.edges.filter((e) => e.layer !== undefined),
-  ];
+  const { mergeParallel = false, hiddenIds } = options;
+  const edgeModels = mergeParallel
+    ? mergeParallelEdges(
+        model.edges.filter(
+          (e) => !(hiddenIds?.has(e.id) || hiddenIds?.has(e.source) || hiddenIds?.has(e.target)),
+        ),
+      )
+    : [
+        ...collapseParallelOverlays(model.edges.filter((e) => e.layer === undefined)),
+        ...model.edges.filter((e) => e.layer !== undefined),
+      ];
   const entityIdOf = new Map(model.nodes.map((n) => [n.id, n.entityId]));
-  const edges: ElementDefinition[] = edgeModels.map((e) => ({
+  const edges: ElementDefinition[] = edgeModels.map((e) => {
+    // A merged edge taps through to the evidence when any member is a proximity edge, whichever won.
+    const tapMember = e.parallel?.find((m) => m.proximity !== undefined) ?? (e.proximity ? e : undefined);
+    return {
     group: "edges",
     data: {
       id: e.id,
       source: e.source,
       target: e.target,
-      label: e.proximity ? proximityEdgeLabel(e.proximity) : e.relationship,
+      label: e.parallel ? e.relationship : e.proximity ? proximityEdgeLabel(e.proximity) : e.relationship,
       color: e.overlay ? "#475569" : edgeColor(e.edgeType),
       ...(e.layer !== undefined ? { layer: e.layer } : {}),
-      ...(e.proximity
+      ...(tapMember
         ? {
-            sourceEntityId: entityIdOf.get(e.source),
-            targetEntityId: entityIdOf.get(e.target),
+            sourceEntityId: entityIdOf.get(tapMember.source),
+            targetEntityId: entityIdOf.get(tapMember.target),
           }
         : {}),
     },
@@ -84,8 +107,10 @@ export function toCytoscapeElements(model: ConnectionModel): ElementDefinition[]
       ...(e.proximity?.verdict ? [`verdict-${e.proximity.verdict}`] : []),
       ...(e.proximity?.updating ? ["updating"] : []),
       ...(e.proximity?.outside_settings ? ["outside-settings"] : []),
+      ...(mergeParallel ? ["labels-hidden"] : []),
     ].join(" "),
-  }));
+    };
+  });
   return [...nodes, ...edges];
 }
 
@@ -140,6 +165,9 @@ const STYLE: StylesheetJson = [
       "text-background-padding": "2px",
     },
   },
+  // The shared view: a label shows only for what is hovered or selected (see `showLabels`).
+  { selector: "edge.labels-hidden", style: { label: "" } },
+  { selector: "edge.labels-hidden.show-label", style: { label: "data(label)" } },
   { selector: "edge.shared_category", style: { "line-style": "dotted" } },
   {
     selector: "edge.overlay",
@@ -233,24 +261,92 @@ interface ConnectionGraphProps {
    * unmounts and restored verbatim if the same graph comes back — no re-layout (see graphLayoutCache).
    */
   layoutKey?: string;
+  /**
+   * Explore with exactly two seeds (Feature 127): their entity ids in address order. A fresh layout
+   * then fixes seed one on the left and seed two on the right and starts every other node from a
+   * deterministic position, instead of a randomized one.
+   */
+  seedOrder?: readonly [string, string] | undefined;
+  /**
+   * The shared view (Feature 127): parallel edges between a pair are drawn as one and edge labels
+   * show only on hover or selection. The table keeps every edge and its label.
+   */
+  sharedView?: boolean;
 }
 
 let fcoseRegistered = false;
 
+type Point = { x: number; y: number };
+
+/** A stable value in [0, 1) for a node id (FNV-1a), so the same graph starts the same way. */
+function unitHash(text: string): number {
+  let h = 2166136261;
+  for (const ch of text) {
+    h ^= ch.charCodeAt(0);
+    h = Math.imul(h, 16777619) >>> 0;
+  }
+  return h / 4294967296;
+}
+
+/** Half the distance between the seeds: grows with the node count so dense graphs get room. */
+export function seedHalfSpan(nodeCount: number): number {
+  return Math.max(400, 60 * Math.sqrt(nodeCount));
+}
+
+/**
+ * Where a two-seed layout starts each node (research R8). Seeds sit at (-D, 0) and (D, 0); a node
+ * linked to both is in a column near the middle, one linked to one seed on that seed's outer side,
+ * and the vertical spread is a hash of the node id.
+ */
+export function twoSeedStartPositions(
+  model: ConnectionModel,
+  seedKeys: readonly [string, string],
+): Map<string, Point> {
+  const [one, two] = seedKeys;
+  const span = seedHalfSpan(model.nodes.length);
+  const linked = new Map<string, Set<string>>();
+  for (const e of model.edges) {
+    for (const [from, to] of [[e.source, e.target], [e.target, e.source]] as const) {
+      if (!linked.has(from)) linked.set(from, new Set());
+      linked.get(from)?.add(to);
+    }
+  }
+  const positions = new Map<string, Point>();
+  for (const n of model.nodes) {
+    const jitter = unitHash(`x:${n.id}`);
+    const y = (unitHash(`y:${n.id}`) - 0.5) * span;
+    const near = linked.get(n.id);
+    const toOne = near?.has(one) === true;
+    const toTwo = near?.has(two) === true;
+    let x: number;
+    if (n.id === one) x = -span;
+    else if (n.id === two) x = span;
+    else if (toOne && toTwo) x = (jitter - 0.5) * 0.2 * span;
+    else if (toOne) x = -span * (1.1 + 0.5 * jitter);
+    else if (toTwo) x = span * (1.1 + 0.5 * jitter);
+    else x = (jitter - 0.5) * 2 * span;
+    positions.set(n.id, { x, y: n.id === one || n.id === two ? 0 : y });
+  }
+  return positions;
+}
+
 // Co-occurrence overlay edges are drawn but excluded from layout, so they do not
 // pull the two poles together and imply a knowledge-base proximity.
-function layoutOptionsFor(
+export function layoutOptionsFor(
   animate: boolean,
   initial: boolean,
   pinned: { nodeId: string; position: { x: number; y: number } }[],
+  /** A fresh two-seed layout: starts from the given positions and keeps the seeds where they are. */
+  seeds?: { nodeId: string; position: { x: number; y: number } }[],
 ): cytoscape.LayoutOptions {
   const options: FcoseLayoutOptions = {
     name: "fcose",
     // Reduced motion: settle immediately, no animation (FR-027).
     animate,
     animationDuration: 400,
-    // Only a from-scratch layout may randomize; an incremental one must not move what is placed.
-    randomize: initial,
+    // Only a from-scratch layout may randomize; an incremental one must not move what is placed,
+    // and a two-seed one starts from its own deterministic positions.
+    randomize: initial && seeds === undefined,
     fit: initial,
     padding: 40,
     // Keep endpoints (and any pair with no KB edges between them) clearly apart.
@@ -258,7 +354,7 @@ function layoutOptionsFor(
     idealEdgeLength: () => 140,
     nodeSeparation: 120,
     numIter: 3000,
-    ...(initial ? {} : { fixedNodeConstraint: pinned }),
+    ...(initial ? (seeds ? { fixedNodeConstraint: seeds } : {}) : { fixedNodeConstraint: pinned }),
   };
   // @types/cytoscape-fcose is incompatible with exactOptionalPropertyTypes.
   return options as unknown as cytoscape.LayoutOptions;
@@ -276,6 +372,8 @@ export function ConnectionGraph({
   maxRenderedNodes = MAX_RENDERED_NODES,
   hiddenIds,
   layoutKey,
+  seedOrder,
+  sharedView = false,
 }: ConnectionGraphProps) {
   const containerRef = useRef<HTMLDivElement>(null);
   const cyRef = useRef<Core | null>(null);
@@ -290,15 +388,20 @@ export function ConnectionGraph({
   onEdgeSelectRef.current = onEdgeSelect;
   const layoutKeyRef = useRef(layoutKey);
   layoutKeyRef.current = layoutKey;
+  const seedOrderRef = useRef(seedOrder);
+  seedOrderRef.current = seedOrder;
+  // The layout key the drawn graph was last laid out under: a changed key is a different view.
+  const appliedKeyRef = useRef<string | undefined>(undefined);
   const maximizedRef = useRef(maximized);
   maximizedRef.current = maximized;
   const layoutRunningRef = useRef(false);
+  const showLabelsRef = useRef<() => void>(() => undefined);
   const [cyReady, setCyReady] = useState(false);
 
   // Remember the arrangement (not while a layout is mid-flight: those positions are intermediate).
-  const rememberLayout = useCallback(() => {
+  const rememberLayout = useCallback((forKey?: string) => {
     const cy = cyRef.current;
-    const key = layoutKeyRef.current;
+    const key = forKey ?? layoutKeyRef.current;
     if (!cy || !key || layoutRunningRef.current || cy.nodes().length === 0) return;
     const positions: Record<string, { x: number; y: number }> = {};
     cy.nodes().forEach((n) => {
@@ -362,6 +465,32 @@ export function ConnectionGraph({
         });
       });
       cy.on("mouseout", "node", () => setHoverName(null));
+      // Shared view: an edge's label shows while it, or either end, is hovered or selected.
+      let hoveredId: string | null = null;
+      const showLabels = () => {
+        cy.edges().forEach((edge) => {
+          if (!edge.hasClass("labels-hidden")) return;
+          const ends = [String(edge.data("source")), String(edge.data("target"))];
+          const lit =
+            hoveredId !== null && (hoveredId === edge.id() || ends.includes(hoveredId)) ||
+            edge.selected() ||
+            ends.some((end) => cy.getElementById(end).selected());
+          if (lit) edge.addClass("show-label");
+          else edge.removeClass("show-label");
+        });
+      };
+      showLabelsRef.current = showLabels;
+      for (const kind of ["node", "edge"] as const) {
+        cy.on("mouseover", kind, (evt) => {
+          hoveredId = evt.target.id();
+          showLabels();
+        });
+        cy.on("mouseout", kind, () => {
+          hoveredId = null;
+          showLabels();
+        });
+        cy.on("select unselect", kind, showLabels);
+      }
       // A pan/zoom/drag moves nodes under a stale tooltip.
       cy.on("pan zoom drag", () => setHoverName(null));
       // Cytoscape's own dbltap needs both releases within 250 ms and a still pointer, which a
@@ -429,14 +558,23 @@ export function ConnectionGraph({
     return () => cancelAnimationFrame(frame);
   }, [sizeKey]);
 
+  // Only the shared view builds its edges from what is visible; elsewhere filtering is a class.
+  const mergeHidden = sharedView ? hiddenIds : undefined;
+
   // Apply the model to the existing instance.
   useEffect(() => {
     const cy = cyRef.current;
     if (!cy || !cyReady) return;
-    const next = toCytoscapeElements(model);
+    const next = toCytoscapeElements(model, { mergeParallel: sharedView, hiddenIds: mergeHidden });
     const nextIds = new Set(next.map((e) => String(e.data["id"])));
 
-    const incremental = updateMode === "incremental" && cy.elements().length > 0;
+    // With two seeds a changed layout key (the shared control toggled, the seeds swapped) is another
+    // arrangement of another set of nodes: lay it out fresh, or restore what was remembered for it.
+    const keyChanged =
+      seedOrderRef.current !== undefined &&
+      appliedKeyRef.current !== undefined &&
+      appliedKeyRef.current !== layoutKeyRef.current;
+    const incremental = updateMode === "incremental" && cy.elements().length > 0 && !keyChanged;
     const existingIds = new Set<string>();
     if (incremental) {
       cy.elements().forEach((el) => {
@@ -456,6 +594,7 @@ export function ConnectionGraph({
         // Replacing the classes drops `filtered`; the filter effect below runs on every model change.
         el.classes(def.classes ?? "");
       }
+      showLabelsRef.current();
     }
     const stale = incremental ? cy.elements().filter((el) => !nextIds.has(el.id())) : cy.elements();
     const added = next.filter((e) => !existingIds.has(String(e.data["id"])));
@@ -466,12 +605,37 @@ export function ConnectionGraph({
 
     layoutRef.current?.stop();
     layoutRunningRef.current = false;
+    // Keep what the owner arranged under the key being left, before its nodes go.
+    if (keyChanged && appliedKeyRef.current) rememberLayout(appliedKeyRef.current);
+    appliedKeyRef.current = layoutKeyRef.current;
     stale.remove();
     if (added.length === 0) return;
-    cy.add(added);
+    // Two seeds, fresh: every node starts from a position decided by the graph alone.
+    const seedKeys = (() => {
+      const order = seedOrderRef.current;
+      if (incremental || !order) return null;
+      const keyOf = (entityId: string) =>
+        next.find((d) => d.group === "nodes" && d.data["entityId"] === entityId)?.data["id"];
+      const one = keyOf(order[0]);
+      const two = keyOf(order[1]);
+      return typeof one === "string" && typeof two === "string" && one !== two
+        ? ([one, two] as [string, string])
+        : null;
+    })();
+    const starts = seedKeys ? twoSeedStartPositions(model, seedKeys) : null;
+    cy.add(
+      starts
+        ? added.map((d) => {
+            const at = d.group === "nodes" ? starts.get(String(d.data["id"])) : undefined;
+            return at ? { ...d, position: { ...at } } : d;
+          })
+        : added,
+    );
     // A from-scratch layout needs the canvas's real size (it caches it); an incremental one must
     // not touch the view.
     if (!incremental) cy.resize();
+    // A merged edge can come back or change with a filter; edges alone move no node.
+    if (sharedView && incremental && added.every((d) => d.group === "edges")) return;
 
     // Same graph coming back (every node has a remembered position): put it back exactly as it
     // was left — a preset layout, no randomized force layout — and skip the fresh layout.
@@ -500,12 +664,23 @@ export function ConnectionGraph({
       .toArray()
       .filter((n) => existingIds.has(n.id()))
       .map((n) => ({ nodeId: n.id(), position: { ...n.position() } }));
+    // A seed without a start position (not expected) falls back to today's layout.
+    const seedPins = (() => {
+      if (!seedKeys || !starts) return undefined;
+      const pins: { nodeId: string; position: Point }[] = [];
+      for (const nodeId of seedKeys) {
+        const at = starts.get(nodeId);
+        if (at === undefined) return undefined;
+        pins.push({ nodeId, position: { ...at } });
+      }
+      return pins;
+    })();
     const layout = layoutEles.layout(
-      layoutOptionsFor(!reducedMotionRef.current, !incremental, pinned),
+      layoutOptionsFor(!reducedMotionRef.current, !incremental, pinned, seedPins),
     );
     layoutRef.current = layout;
     layout.run();
-  }, [model, cyReady, updateMode]);
+  }, [model, cyReady, updateMode, rememberLayout, sharedView, mergeHidden]);
 
   // Focus filters: toggle a class, never add/remove, so the arranged layout is untouched.
   useEffect(() => {

@@ -200,3 +200,95 @@ export function fixtureSubgraph(neighbors = 10, totalAvailable = neighbors): Gra
     at_ceiling: false,
   };
 }
+
+// --- Feature 127: shared partners of two seeds -------------------------------
+import type { ProximityLayerSummary, ProximityEdgeDetail, SharedPartner, SharedSummary } from "../../../api/graph";
+
+/** A proximity edge between a seed's key and a partner's key. */
+export function proximityEdgeFixture(
+  seedKey: string,
+  partnerKey: string,
+  detail: Partial<ProximityEdgeDetail> = {},
+): GraphEdge {
+  return {
+    source_key: seedKey,
+    target_key: partnerKey,
+    edge_type: "PROXIMITY",
+    layer: "proximity",
+    forward: true,
+    specificity: null,
+    proximity: { video_count: 3, closest_gap_seconds: 4, verdict: null, updating: false, ...detail },
+  };
+}
+
+/** One shared partner: a verified edge to seed A and a transcript edge to seed B (placeholder names). */
+export function sharedPartnerFixture(i: number, overrides: Partial<SharedPartner> = {}): SharedPartner {
+  const key = `key-p${i}`;
+  return {
+    node_key: key,
+    node: node({ entity_id: `partner-${i}`, name: `Partner ${i}`, label: "Person" }),
+    to_a: {
+      seed_entity_id: A_ID,
+      edges: [{ source_key: "key-a", target_key: key, edge_type: "MEMBER_OF", layer: "verified", forward: true, specificity: null }],
+    },
+    to_b: { seed_entity_id: B_ID, edges: [proximityEdgeFixture("key-b", key, { video_count: 5 - i })] },
+    ...overrides,
+  };
+}
+
+export function proximitySummaryFixture(
+  entityId: string,
+  overrides: Partial<ProximityLayerSummary> = {},
+): ProximityLayerSummary {
+  return {
+    entity_id: entityId,
+    settings: { window_seconds: 30, min_videos: 1, max_videos: null, exclude_related: false, hide_reviewed: false },
+    state: "partners",
+    at_window: 4,
+    matched: 4,
+    shown: 4,
+    max_video_count: 5,
+    pending_transcripts: 0,
+    failed_transcripts: 0,
+    ...overrides,
+  };
+}
+
+/** The shared view's response: both seeds and `shown` partners out of `total`. */
+export function sharedSubgraphFixture(
+  shown = 2,
+  total = shown,
+  summary: Partial<SharedSummary> = {},
+): GraphSubgraph {
+  const rows = Array.from({ length: shown }, (_, i) => sharedPartnerFixture(i));
+  return {
+    nodes: [
+      { node_key: "key-a", node: entityA },
+      { node_key: "key-b", node: entityB },
+      ...rows.map((r) => ({ node_key: r.node_key, node: r.node })),
+    ],
+    edges: rows.flatMap((r) => [...r.to_a.edges, ...r.to_b.edges]),
+    truncated: total > shown,
+    total_available: total,
+    seeds: [A_ID, B_ID],
+    at_ceiling: false,
+    shared: {
+      seeds: [A_ID, B_ID],
+      total,
+      shown,
+      layers: ["verified", "category"],
+      unavailable_layers: [],
+      proximity: [],
+      ...summary,
+    },
+    shared_first_page: rows,
+  };
+}
+
+/** The page-owned state ExplorePanel is given: default layers, shared view off. */
+export const PANEL_STATE = {
+  layers: new Set<EdgeLayer>(["verified", "category"]),
+  onLayersChange: () => {},
+  shared: false,
+  onSharedChange: () => {},
+};

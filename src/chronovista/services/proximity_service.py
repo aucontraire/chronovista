@@ -1037,10 +1037,14 @@ async def entity_partners(
     *,
     entity_id: uuid.UUID,
     settings: ProximitySettings,
-    limit: int,
+    limit: int | None,
     offset: int = 0,
 ) -> ProximityPartnerPage:
     """An entity's transcript partners under the layer's settings: the ONE home (FR-017).
+
+    ``limit=None`` returns every matched partner from ``offset`` on: the shared view (Feature
+    127) intersects two seeds' complete partner sets, which a page would truncate. The whole set
+    is read either way; only the slice differs.
 
     Counts come from :meth:`EntityPairProximityRepository.entity_partner_videos`, so each
     partner's ``video_count`` equals the panel's for the pair at the window (P4). Order of
@@ -1090,7 +1094,7 @@ async def entity_partners(
     matched = order_partners(
         p for p in present if _matches_settings(p, settings, related)
     )
-    items = matched[offset : offset + limit]
+    items = matched[offset:] if limit is None else matched[offset : offset + limit]
 
     state: ProximityLayerState
     if matched:
@@ -1120,7 +1124,7 @@ async def entity_partners(
             failed_transcripts=len(health.failed),
         ),
         items=items,
-        limit=limit,
+        limit=max(1, len(matched)) if limit is None else limit,
         offset=offset,
         total=len(matched),
     )

@@ -11,7 +11,7 @@ import { render, waitFor } from "@testing-library/react";
 import { ConnectionGraph } from "../ConnectionGraph";
 import { buildSubgraphModel } from "../connectionModel";
 import { fake } from "./fakeCytoscape";
-import { fixtureSubgraph } from "./fixtures";
+import { A_ID, B_ID, fixtureSubgraph } from "./fixtures";
 
 vi.mock("cytoscape-fcose", () => ({ default: {} }));
 vi.mock("cytoscape", async () => (await import("./fakeCytoscape")).fakeCytoscapeModule);
@@ -37,6 +37,15 @@ describe("ConnectionGraph initial layout", () => {
     const at = fake.events.indexOf("layout");
     expect(fake.events[at - 1]).toBe("resize");
     expect(fake.layoutCalls[0]).toMatchObject({ randomize: true, fit: true });
+  });
+
+  it("with two seeds the first run is no longer randomized: it starts from fixed positions", async () => {
+    render(<ConnectionGraph model={buildSubgraphModel(fixtureSubgraph(4))} {...props} seedOrder={[A_ID, B_ID]} />);
+    await waitFor(() => expect(fake.layoutCalls).toHaveLength(1));
+    const at = fake.events.indexOf("layout");
+    expect(fake.events[at - 1]).toBe("resize");
+    expect(fake.layoutCalls[0]).toMatchObject({ randomize: false, fit: true });
+    expect(fake.layoutCalls[0]).toHaveProperty("fixedNodeConstraint");
   });
 
   it("does not resize before, or re-lay-out on, an incremental update", async () => {

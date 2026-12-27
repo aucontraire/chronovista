@@ -10,7 +10,8 @@ import userEvent from "@testing-library/user-event";
 import type { GraphEdge, GraphSubgraph, SubgraphNode } from "../../../api/graph";
 import type { ConnectionModel } from "../connectionModel";
 import { ExplorePanel } from "../ExplorePanel";
-import { A_ID, B_ID, entityA, entityB, node } from "./fixtures";
+import { A_ID, B_ID, PANEL_STATE, entityA, entityB, node } from "./fixtures";
+import { StatefulPanel } from "./StatefulPanel";
 
 const baseHook = vi.fn();
 vi.mock("../../../hooks/useNeighborhood", async (importOriginal) => ({
@@ -82,7 +83,7 @@ describe("node-type toggles (legend as filter)", () => {
   });
 
   it("hides that type's nodes and incident edges in the graph AND the table; endpoints stay", () => {
-    render(<ExplorePanel proximityOn={false} onProximityOnChange={vi.fn()} onProximityChange={vi.fn()} seeds={[A_ID, B_ID]} />);
+    render(<ExplorePanel {...PANEL_STATE} proximityOn={false} onProximityOnChange={vi.fn()} onProximityChange={vi.fn()} seeds={[A_ID, B_ID]} />);
     expect(tableRows()).toBe(6);
 
     fireEvent.click(screen.getByRole("checkbox", { name: "Organization" }));
@@ -102,7 +103,7 @@ describe("node-type toggles (legend as filter)", () => {
   });
 
   it("covers the structural kinds too (category, reference value)", () => {
-    render(<ExplorePanel proximityOn={false} onProximityOnChange={vi.fn()} onProximityChange={vi.fn()} seeds={[A_ID, B_ID]} />);
+    render(<ExplorePanel {...PANEL_STATE} proximityOn={false} onProximityOnChange={vi.fn()} onProximityChange={vi.fn()} seeds={[A_ID, B_ID]} />);
     fireEvent.click(screen.getByRole("checkbox", { name: "Shared category" }));
     expect(latest().hiddenIds!.has("cat1")).toBe(true);
     fireEvent.click(screen.getByRole("checkbox", { name: /Reference value/ }));
@@ -112,7 +113,7 @@ describe("node-type toggles (legend as filter)", () => {
   });
 
   it("never hides an endpoint: a type present only as endpoints cannot be toggled", () => {
-    render(<ExplorePanel proximityOn={false} onProximityOnChange={vi.fn()} onProximityChange={vi.fn()} seeds={[A_ID, B_ID]} />);
+    render(<ExplorePanel {...PANEL_STATE} proximityOn={false} onProximityOnChange={vi.fn()} onProximityChange={vi.fn()} seeds={[A_ID, B_ID]} />);
     const person = screen.getByRole("checkbox", { name: /Person/ });
     expect(person).toBeDisabled();
     fireEvent.click(person);
@@ -124,7 +125,7 @@ describe("node-type toggles (legend as filter)", () => {
     sub.nodes.push(n("p9", "Another Person", "Person"));
     sub.edges.push(e("key-a", "p9", "FRIEND_OF"));
     setSubgraph(sub);
-    render(<ExplorePanel proximityOn={false} onProximityOnChange={vi.fn()} onProximityChange={vi.fn()} seeds={[A_ID, B_ID]} />);
+    render(<ExplorePanel {...PANEL_STATE} proximityOn={false} onProximityOnChange={vi.fn()} onProximityChange={vi.fn()} seeds={[A_ID, B_ID]} />);
     fireEvent.click(screen.getByRole("checkbox", { name: "Person" }));
     expect(latest().hiddenIds!.has("p9")).toBe(true);
     expect(latest().hiddenIds!.has("key-a")).toBe(false);
@@ -143,14 +144,14 @@ describe("relationship-type toggles", () => {
   const filter = () => screen.getByTestId("relationship-filter");
 
   it("lists each relationship type present, with counts, as labelled checkboxes", () => {
-    render(<ExplorePanel proximityOn={false} onProximityOnChange={vi.fn()} onProximityChange={vi.fn()} seeds={[A_ID, B_ID]} />);
+    render(<ExplorePanel {...PANEL_STATE} proximityOn={false} onProximityOnChange={vi.fn()} onProximityChange={vi.fn()} seeds={[A_ID, B_ID]} />);
     expect(within(filter()).getByRole("checkbox", { name: /employer \(2\)/ })).toBeChecked();
     expect(within(filter()).getByRole("checkbox", { name: /educated at \(1\)/ })).toBeChecked();
     expect(within(filter()).getByRole("checkbox", { name: /in category \(1\)/ })).toBeChecked();
   });
 
   it("hiding a type hides every edge of it in the graph and the table, and keeps the nodes", () => {
-    render(<ExplorePanel proximityOn={false} onProximityOnChange={vi.fn()} onProximityChange={vi.fn()} seeds={[A_ID, B_ID]} />);
+    render(<ExplorePanel {...PANEL_STATE} proximityOn={false} onProximityOnChange={vi.fn()} onProximityChange={vi.fn()} seeds={[A_ID, B_ID]} />);
     fireEvent.click(within(filter()).getByRole("checkbox", { name: /employer/ }));
     const hidden = latest().hiddenIds!;
     const employerEdges = latest().model.edges.filter((e) => e.edgeType === "EMPLOYER").map((e) => e.id);
@@ -162,7 +163,7 @@ describe("relationship-type toggles", () => {
   });
 
   it("Hide all / Show all", () => {
-    render(<ExplorePanel proximityOn={false} onProximityOnChange={vi.fn()} onProximityChange={vi.fn()} seeds={[A_ID, B_ID]} />);
+    render(<ExplorePanel {...PANEL_STATE} proximityOn={false} onProximityOnChange={vi.fn()} onProximityChange={vi.fn()} seeds={[A_ID, B_ID]} />);
     fireEvent.click(within(filter()).getByRole("button", { name: "Hide all" }));
     expect(latest().hiddenIds!.size).toBe(latest().model.edges.length);
     expect(tableRows()).toBe(0);
@@ -172,7 +173,7 @@ describe("relationship-type toggles", () => {
   });
 
   it("composes with the edge layers: a hidden relationship stays hidden when new data arrives", () => {
-    render(<ExplorePanel proximityOn={false} onProximityOnChange={vi.fn()} onProximityChange={vi.fn()} seeds={[A_ID, B_ID]} />);
+    render(<StatefulPanel proximityOn={false} onProximityOnChange={vi.fn()} onProximityChange={vi.fn()} seeds={[A_ID, B_ID]} />);
     fireEvent.click(within(filter()).getByRole("checkbox", { name: /employer/ }));
     // Switching a layer on refetches; the new result carries another EMPLOYER edge.
     const next = subgraph();
@@ -192,7 +193,7 @@ describe("keyboard operation", () => {
     baseHook.mockReset();
     setSubgraph(subgraph());
     const user = userEvent.setup();
-    render(<ExplorePanel proximityOn={false} onProximityOnChange={vi.fn()} onProximityChange={vi.fn()} seeds={[A_ID, B_ID]} />);
+    render(<ExplorePanel {...PANEL_STATE} proximityOn={false} onProximityOnChange={vi.fn()} onProximityChange={vi.fn()} seeds={[A_ID, B_ID]} />);
 
     const org = screen.getByRole("checkbox", { name: "Organization" });
     org.focus();
@@ -215,7 +216,7 @@ describe("one model, two views (SC-004)", () => {
   });
 
   it("the table lists exactly the edges the graph leaves visible, for any combination", () => {
-    render(<ExplorePanel proximityOn={false} onProximityOnChange={vi.fn()} onProximityChange={vi.fn()} seeds={[A_ID, B_ID]} />);
+    render(<ExplorePanel {...PANEL_STATE} proximityOn={false} onProximityOnChange={vi.fn()} onProximityChange={vi.fn()} seeds={[A_ID, B_ID]} />);
     const steps: (() => void)[] = [
       () => fireEvent.click(screen.getByRole("checkbox", { name: "Organization" })),
       () => fireEvent.click(screen.getByRole("checkbox", { name: /educated at/ })),

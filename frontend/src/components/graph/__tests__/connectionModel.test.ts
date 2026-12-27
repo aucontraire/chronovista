@@ -1,4 +1,6 @@
 import { describe, it, expect } from "vitest";
+import type { EdgeLayer } from "../../../api/graph";
+import type { ModelEdge } from "../connectionModel";
 
 import type { GraphEdge, GraphSubgraph } from "../../../api/graph";
 import {
@@ -15,6 +17,7 @@ import {
   proximityEdgeLabel,
   relationshipLabel,
   isOutsideSettings,
+  mergeParallelEdges,
   verdictLabel,
 } from "../connectionModel";
 import { fixtureConnection, noPathConnection, node, A_ID, B_ID } from "./fixtures";
@@ -300,5 +303,71 @@ describe("partnerPinSubgraph", () => {
     const merged = mergeExpansions(drawn, [partnerPinSubgraph("key-a", partner)], 250).subgraph;
     expect(merged.edges).toHaveLength(1);
     expect(merged.nodes).toHaveLength(2);
+  });
+});
+
+
+describe("mergeParallelEdges (shared view, graph only)", () => {
+  const edge = (id: string, source: string, target: string, layer: EdgeLayer, extra: Partial<ModelEdge> = {}): ModelEdge => ({
+    id,
+    source,
+    target,
+    edgeType: layer.toUpperCase(),
+    relationship: `rel-${layer}`,
+    kind: "co_occurrence_mixed",
+    overlay: layer === "co_occurrence",
+    layer,
+    ...extra,
+  });
+  const prox = (id: string, source: string, target: string): ModelEdge =>
+    edge(id, source, target, "proximity", {
+      relationship: "mentioned close together",
+      proximity: { video_count: 12, closest_gap_seconds: 4, verdict: null, updating: false },
+    });
+
+  it("draws one edge per node pair, whichever way each member points", () => {
+    const merged = mergeParallelEdges([
+      edge("e1", "p", "a", "verified"),
+      edge("e2", "a", "p", "co_occurrence"),
+      edge("e3", "p", "b", "category"),
+    ]);
+    expect(merged).toHaveLength(2);
+    expect(merged.map((m) => m.parallel?.length)).toEqual([2, 1]);
+  });
+
+  it("styles the merged edge by the strongest member: verified, category, co-occurrence, proximity", () => {
+    const layers: EdgeLayer[] = ["verified", "category", "co_occurrence", "proximity"];
+    const winners = [0, 1, 2, 3].map((from) => {
+      const members = layers.slice(from).reverse().map((l, i) => (l === "proximity" ? prox(`x${i}`, "a", "p") : edge(`x${i}`, "a", "p", l)));
+      return mergeParallelEdges(members)[0]?.layer;
+    });
+    expect(winners).toEqual(["verified", "category", "co_occurrence", "proximity"]);
+  });
+
+  it("lists every member's wording, strongest first, joined by a middle dot", () => {
+    const [m] = mergeParallelEdges([
+      prox("e1", "a", "p"),
+      edge("e2", "a", "p", "co_occurrence", { relationship: "co occurs tags" }),
+      edge("e3", "p", "a", "verified", { relationship: "member of" }),
+    ]);
+    expect(m?.relationship).toBe("member of · co occurs tags · 12 videos");
+  });
+
+  it("keeps the proximity member reachable and its styling only when it wins", () => {
+    const [withVerified] = mergeParallelEdges([edge("e1", "a", "p", "verified"), prox("e2", "a", "p")]);
+    expect(withVerified?.proximity).toBeUndefined();
+    expect(withVerified?.parallel?.find((m) => m.proximity)?.id).toBe("e2");
+    const [alone] = mergeParallelEdges([prox("e2", "a", "p")]);
+    expect(alone?.proximity?.video_count).toBe(12);
+  });
+
+  it("gives a pair the same id however many members are visible", () => {
+    const both = mergeParallelEdges([edge("e1", "a", "p", "verified"), edge("e2", "p", "a", "category")]);
+    const one = mergeParallelEdges([edge("e2", "p", "a", "category")]);
+    expect(one[0]?.id).toBe(both[0]?.id);
+  });
+
+  it("builds nothing for a pair with no visible member", () => {
+    expect(mergeParallelEdges([])).toEqual([]);
   });
 });

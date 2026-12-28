@@ -7,6 +7,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.143.0] - 2026-12-27
+
+Read what two entities share in order, instead of as a cluster.
+
+### Added
+
+- **A Layout menu for the shared view, with a Band layout** ([#469](https://github.com/aucontraire/chronovista/issues/469)).
+  With "Only partners shared by both seeds" ticked, a **Layout** menu offers **Force** (as before)
+  and **Band**. Band puts the first entity on the left, the second on the right, and the shared
+  partners in columns of up to 12 between them, in the list's order, reading down and then
+  across, with every name shown. A partner keeps its place when more are added after it, and
+  nodes that are not shared partners are placed outside the band. Each layout keeps its own
+  arrangement when you switch, and the choice is kept in the page address. See
+  [Lay the shared partners out in order](https://aucontraire.github.io/chronovista/user-guide/connection-explorer/#lay-the-shared-partners-out-in-order).
+
+### Fixed
+
+- **Switching views showed the previous view's arrangement.** In Explore with two entities,
+  ticking or unticking "Only partners shared by both", or listing the entities the other way
+  round, could redraw the previous view's positions instead of laying out the new one, and
+  switching while a layout was still settling could save its half-finished positions. Each view
+  now gets its own arrangement.
+
+### Upgrade
+
+No migration and no data change. Rebuild the app container.
+
 ## [0.142.0] - 2026-12-24
 
 See what two entities have in common in the Connection Explorer, without the rest of their

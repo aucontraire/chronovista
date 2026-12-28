@@ -8,7 +8,7 @@ import { render, waitFor } from "@testing-library/react";
 
 import { ConnectionGraph } from "../ConnectionGraph";
 import { buildSubgraphModel } from "../connectionModel";
-import { clearSavedLayouts } from "../graphLayoutCache";
+import { clearSavedLayouts, getSavedLayout, saveLayout } from "../graphLayoutCache";
 import { fake } from "./fakeCytoscape";
 import { fixtureSubgraph } from "./fixtures";
 
@@ -143,5 +143,31 @@ describe("graph arrangement survives unmount/remount", () => {
     await waitFor(() => expect(fcoseRuns()).toHaveLength(1));
     expect(fcoseRuns()[0]).toMatchObject({ randomize: false, fit: false });
     expect((fcoseRuns()[0]!["fixedNodeConstraint"] as unknown[]).length).toBe(model4().nodes.length);
+  });
+
+  describe("the remembered-arrangement cache", () => {
+    const entry = (x: number, band?: { order: string; zones: string }) => ({
+      positions: { n: { x, y: 0 } },
+      viewport: null,
+      ...(band ? { band } : {}),
+    });
+
+    it("keeps eight entries: the ninth evicts the oldest, and a re-save makes an entry the newest", () => {
+      for (let i = 0; i < 8; i++) saveLayout(`k${i}`, entry(i));
+      saveLayout("k0", entry(100)); // k0 is now the newest, k1 the oldest
+      saveLayout("k8", entry(8));
+      expect(getSavedLayout("k1")).toBeUndefined();
+      expect(getSavedLayout("k0")!.positions["n"]!.x).toBe(100);
+      expect(getSavedLayout("k8")).toBeDefined();
+    });
+
+    it("returns a band entry's order and zones, and drops them when the entry is saved again without", () => {
+      saveLayout("band", entry(1, { order: "a\nb", zones: "L:|R:|B:" }));
+      expect(getSavedLayout("band")!.band).toEqual({ order: "a\nb", zones: "L:|R:|B:" });
+      saveLayout("band", entry(2, { order: "b\na", zones: "L:|R:|B:" }));
+      expect(getSavedLayout("band")!.band!.order).toBe("b\na");
+      saveLayout("band", entry(3));
+      expect(getSavedLayout("band")!.band).toBeUndefined();
+    });
   });
 });

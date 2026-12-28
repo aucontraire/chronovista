@@ -276,6 +276,18 @@ export function ConnectionExplorerPage() {
     setSearchParams(params, { replace: true, preventScrollReset: true });
   }
 
+  // Feature 128: anything but layout=band is Force. Whether Band applies is the panel's call, from
+  // the data on screen: gating on `sharedOn` here would re-lay out the shared data still showing
+  // while the control is turned off.
+  const layout = searchParams.get("layout") === "band" ? "band" : "force";
+
+  function setLayout(next: "force" | "band") {
+    const params = new URLSearchParams(searchParams);
+    if (next === "band") params.set("layout", "band");
+    else params.delete("layout");
+    setSearchParams(params, { replace: true, preventScrollReset: true });
+  }
+
   function setShared(on: boolean) {
     const params = new URLSearchParams(searchParams);
     setFlag(params, "shared", on);
@@ -330,8 +342,9 @@ export function ConnectionExplorerPage() {
     // A new pair of seeds is a new graph; the old evidence pair belonged to the old one.
     next.delete("ea");
     next.delete("eb");
-    // The shared view belongs to the pair too.
+    // The shared view, and the layout chosen for it, belong to the pair too.
     next.delete("shared");
+    next.delete("layout");
     setSearchParams(next, { preventScrollReset: true });
     if (id && name) setNames((prev) => ({ ...prev, [id]: name }));
   }
@@ -494,6 +507,8 @@ export function ConnectionExplorerPage() {
           onLayersChange={setLayers}
           shared={sharedOn}
           onSharedChange={setShared}
+          layout={layout}
+          onLayoutChange={setLayout}
           maxCategorySize={maxCategorySize}
           enabled={!knownUnservable}
           proximity={proximity}

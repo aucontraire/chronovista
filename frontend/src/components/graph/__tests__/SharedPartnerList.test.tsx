@@ -189,6 +189,15 @@ describe("SharedPartnerList rows and actions", () => {
     expect(rows[1]).not.toHaveTextContent("Updating");
   });
 
+  it("hands the add its rank: the page's offset plus the row's index", () => {
+    serve(60);
+    const { props } = renderList();
+    fireEvent.click(screen.getByRole("button", { name: "Next page" }));
+    const rows = screen.getAllByTestId("shared-partner-row");
+    fireEvent.click(within(rows[2]!).getByRole("button", { name: /^Add/ }));
+    expect(props.onAdd).toHaveBeenCalledWith(expect.objectContaining({ node_key: "key-p27" }), 27);
+  });
+
   it("offers Add for an undrawn partner, In graph for a drawn one, and Remove for one added from here", () => {
     serve(3);
     const { props } = renderList({
@@ -197,7 +206,7 @@ describe("SharedPartnerList rows and actions", () => {
     });
     const rows = screen.getAllByTestId("shared-partner-row");
     fireEvent.click(within(rows[0]!).getByRole("button", { name: /^Add/ }));
-    expect(props.onAdd).toHaveBeenCalledWith(expect.objectContaining({ node_key: "key-p0" }));
+    expect(props.onAdd).toHaveBeenCalledWith(expect.objectContaining({ node_key: "key-p0" }), 0);
     expect(within(rows[1]!).getByText("In graph")).toBeInTheDocument();
     expect(within(rows[1]!).queryByRole("button", { name: /^Add/ })).not.toBeInTheDocument();
     fireEvent.click(within(rows[2]!).getByRole("button", { name: /^Remove/ }));

@@ -13,6 +13,11 @@ export interface SavedLayout {
   positions: Record<string, { x: number; y: number }>;
   /** Pan/zoom as the user left them; null when saved while maximized (then the view is re-fitted). */
   viewport: { pan: { x: number; y: number }; zoom: number } | null;
+  /**
+   * Set when the arrangement is a Band: the band's order and the outside zones it was made from.
+   * Kept here (not in a parallel map) so it is saved, evicted and restored with the positions.
+   */
+  band?: { order: string; zones: string };
 }
 
 const MAX_ENTRIES = 8;

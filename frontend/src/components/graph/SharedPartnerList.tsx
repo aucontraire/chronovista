@@ -33,7 +33,8 @@ interface SharedPartnerListProps {
   isDrawn: (row: SharedPartner) => boolean;
   /** True when the current settings no longer connect an added partner to both seeds. */
   isOutside: (row: SharedPartner) => boolean;
-  onAdd: (row: SharedPartner) => void;
+  /** `rank` is the partner's place in the shared order: the page's offset plus its index on the page. */
+  onAdd: (row: SharedPartner, rank: number) => void;
   onRemove: (row: SharedPartner) => void;
   onShowEvidence?: ((entityAId: string, entityBId: string) => void) | undefined;
   onClose: () => void;
@@ -178,7 +179,7 @@ export function SharedPartnerList({
       )}
       {items.length > 0 && (
         <ul aria-label="Partners shared by both seeds" aria-describedby={describedBy} className="space-y-2">
-          {items.map((row) => {
+          {items.map((row, index) => {
             const added = addedKeys.has(row.node_key);
             return (
               <li key={row.node_key} className="space-y-1 border-t border-slate-100 pt-2" data-testid="shared-partner-row">
@@ -228,7 +229,7 @@ export function SharedPartnerList({
                     <button
                       type="button"
                       aria-disabled={stale}
-                      onClick={() => !stale && onAdd(row)}
+                      onClick={() => !stale && onAdd(row, shownFrom + index)}
                       className={buttonClass}
                     >
                       Add to graph <span className="sr-only">{row.node.name}</span>

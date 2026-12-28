@@ -127,8 +127,13 @@ vi.mock("../../hooks/useEntitySearch", () => ({
 vi.mock("../../hooks/useEntityDetail", () => ({
   useEntityDetail: () => ({ entityDetail: undefined, aliasNames: [], isLoading: false }),
 }));
-vi.mock("../../components/graph/ConnectionGraph", () => ({
-  ConnectionGraph: () => <div data-testid="connection-graph" />,
+const connectionGraphProps = vi.fn();
+vi.mock("../../components/graph/ConnectionGraph", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../components/graph/ConnectionGraph")>()),
+  ConnectionGraph: (props: Record<string, unknown>) => {
+    connectionGraphProps(props);
+    return <div data-testid="connection-graph" />;
+  },
 }));
 vi.mock("cytoscape-fcose", () => ({ default: {} }));
 vi.mock("cytoscape", async () => (await import("../../components/graph/__tests__/fakeCytoscape")).fakeCytoscapeModule);
@@ -269,10 +274,12 @@ describe("ConnectionExplorerPage", () => {
           "onProximityOnChange",
           "onSharedChange",
           "onShowEvidence",
+          "onSpacingChange",
           "proximity",
           "proximityOn",
           "seeds",
           "shared",
+          "spacing",
         ],
       );
       // Only the seeds and the settings reach the panel as data, and none of it names the entity.
@@ -506,6 +513,16 @@ describe("ConnectionExplorerPage", () => {
     expect(screen.getByRole("table")).toBeInTheDocument();
     expect(screen.getAllByRole("row").length).toBeGreaterThan(1);
     expect(screen.getAllByText(/\(endpoint A\)/).length).toBeGreaterThan(0);
+  });
+
+  it("gives Connect's graph no spacing, even with spacing in the address", () => {
+    connectionGraphProps.mockClear();
+    connectionMock.mockReturnValue(result({ connection: fixtureConnection() }));
+    renderAt(`/connections?a=${A_ID}&b=${B_ID}&spacing=roomy`);
+    expect(connectionGraphProps).toHaveBeenCalled();
+    for (const [props] of connectionGraphProps.mock.calls) {
+      expect((props as Record<string, unknown>)["spacing"]).toBeUndefined();
+    }
   });
 
   it("shows the coverage view (kb_degree) for a no-path result, not an error", () => {

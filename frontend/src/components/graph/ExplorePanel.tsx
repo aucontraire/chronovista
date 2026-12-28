@@ -20,7 +20,8 @@ import type {
 } from "../../api/graph";
 import { useExpansions, useNeighborhood } from "../../hooks/useNeighborhood";
 import { useProximityPairs } from "../../hooks/useProximityPartners";
-import { ConnectionGraph } from "./ConnectionGraph";
+import { ConnectionGraph, SPACING_STEPS, parseSpacing } from "./ConnectionGraph";
+import type { SpacingStep } from "./ConnectionGraph";
 import { ConnectionTable } from "./ConnectionTable";
 import { NodeTypeLegend } from "./NodeTypeLegend";
 import { MaximizeOverlay } from "./MaximizeOverlay";
@@ -69,6 +70,9 @@ interface ExplorePanelProps {
   /** Feature 128: how the shared view is arranged. The page keeps it in the address. */
   layout: "force" | "band";
   onLayoutChange: (next: "force" | "band") => void;
+  /** Feature 129: how far apart the Force layout spreads the graph. The page keeps it in the address. */
+  spacing: SpacingStep;
+  onSpacingChange: (next: SpacingStep) => void;
   /**
    * Opens the evidence for a pair of entities (a tapped proximity edge, or a row's button). The
    * owner moves focus to the evidence.
@@ -90,6 +94,7 @@ const SHARED_LAYER_NAMES: Record<EdgeLayer, string> = {
   proximity: "transcript proximity",
 };
 
+const SPACING_HELP = "Spreads the graph out or pulls it together. Applies to the Force layout.";
 const LAYOUT_HELP = "Band lines the shared partners up in columns, in the order of the list.";
 const BAND_SUMMARY = " Arranged in columns, in the order of the Shared partners list.";
 const SHARED_HELP =
@@ -241,6 +246,8 @@ export function ExplorePanel({
   onSharedChange,
   layout,
   onLayoutChange,
+  spacing,
+  onSpacingChange,
   onShowEvidence,
 }: ExplorePanelProps) {
   // Toggling a layer re-queries with the new `edge_types`. The graph is updated in place
@@ -605,6 +612,36 @@ export function ExplorePanel({
 
   const layoutId = useId();
   const layoutHelpId = useId();
+  const spacingId = useId();
+  const spacingHelpId = useId();
+  // Feature 129. Where the layout is Force (the Layout menu's value, not what is drawn) and nothing
+  // is drawn yet, it is still here: a change applies to the next layout.
+  const spacingControl = (
+    <div data-testid="spacing-control">
+      <div className="flex flex-col gap-1 text-sm sm:flex-row sm:items-center sm:gap-2">
+        <label htmlFor={spacingId} className="text-slate-700">
+          Spacing
+        </label>
+        <select
+          id={spacingId}
+          aria-describedby={spacingHelpId}
+          value={spacing}
+          onChange={(e) => onSpacingChange(parseSpacing(e.target.value))}
+          className="rounded-md border border-slate-500 px-2 py-1 text-sm focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600"
+        >
+          {SPACING_STEPS.map((step) => (
+            <option key={step} value={step}>
+              {step.charAt(0).toUpperCase() + step.slice(1)}
+            </option>
+          ))}
+        </select>
+      </div>
+      <p id={spacingHelpId} className="mt-1 text-xs text-slate-600">
+        {SPACING_HELP}
+      </p>
+    </div>
+  );
+  const sharedGroupOn = twoSeeds && shared;
   const sharedControl = twoSeeds && (
     <div data-testid="shared-control">
       <ToggleRow checked={shared} onChange={() => onSharedChange(!shared)} describedBy="shared-help" className="text-sm">
@@ -633,10 +670,13 @@ export function ExplorePanel({
           <p id={layoutHelpId} className="mt-1 text-xs text-slate-600">
             {LAYOUT_HELP}
           </p>
+          {layout === "force" && <div className="mt-2">{spacingControl}</div>}
         </div>
       )}
     </div>
   );
+  // Elsewhere it is its own row after the shared-view control (or after the layer controls).
+  const spacingRow = !sharedGroupOn && spacingControl;
   const proximityControls = layers.has("proximity") && (
     <ProximityLayerControls
       settings={settings}
@@ -764,6 +804,7 @@ export function ExplorePanel({
           <EdgeLayerControls enabled={layers} onToggle={toggleLayer} />
           {proximityControls}
           {sharedControl}
+          {spacingRow}
         </div>
       )}
       <CountAnnouncer text={announcedCount} speakFirst={sharedActive} />
@@ -988,6 +1029,7 @@ export function ExplorePanel({
                 <EdgeLayerControls enabled={layers} onToggle={toggleLayer} />
                 {proximityControls}
                 {sharedControl}
+                {spacingRow}
                 <NodeTypeLegend
                   model={model}
                   hiddenKinds={hiddenKinds}
@@ -1009,6 +1051,7 @@ export function ExplorePanel({
               hiddenIds={hiddenIds}
               sharedView={Boolean(base?.shared)}
               layout={bandOn ? "band" : "force"}
+              spacing={spacing}
               bandOrder={bandOrder}
               {...(twoSeeds && seeds[0] !== undefined && seeds[1] !== undefined
                 ? { seedOrder: [seeds[0], seeds[1]] as [string, string] }

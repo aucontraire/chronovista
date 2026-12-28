@@ -280,6 +280,8 @@ interface ConnectionGraphProps {
   layout?: "force" | "band";
   /** Node keys in band order (the shared order the server returns); ignored in Force. */
   bandOrder?: readonly string[];
+  /** Feature 129: how far apart the Force layout spreads the graph. Band ignores it. Default Normal. */
+  spacing?: SpacingStep;
 }
 
 let fcoseRegistered = false;
@@ -309,9 +311,10 @@ export function seedHalfSpan(nodeCount: number): number {
 export function twoSeedStartPositions(
   model: ConnectionModel,
   seedKeys: readonly [string, string],
+  factor = 1,
 ): Map<string, Point> {
   const [one, two] = seedKeys;
-  const span = seedHalfSpan(model.nodes.length);
+  const span = seedHalfSpan(model.nodes.length) * factor;
   const linked = new Map<string, Set<string>>();
   for (const e of model.edges) {
     for (const [from, to] of [[e.source, e.target], [e.target, e.source]] as const) {
@@ -336,6 +339,30 @@ export function twoSeedStartPositions(
     positions.set(n.id, { x, y: n.id === one || n.id === two ? 0 : y });
   }
   return positions;
+}
+
+/**
+ * The Force layout's spacing steps. Normal is ×1, today's layout; edge length and separation scale
+ * by the factor f, repulsion by f² (repulsion falls with the square of distance).
+ */
+export type SpacingStep = "compact" | "normal" | "roomy" | "spacious";
+export const SPACING_STEPS: readonly SpacingStep[] = ["compact", "normal", "roomy", "spacious"];
+
+export function spacingFactor(step: SpacingStep): number {
+  switch (step) {
+    case "compact":
+      return 0.7;
+    case "normal":
+      return 1;
+    case "roomy":
+      return 1.6;
+    case "spacious":
+      return 2.5;
+  }
+}
+
+export function parseSpacing(value: string | null): SpacingStep {
+  return SPACING_STEPS.find((step) => step === value) ?? "normal";
 }
 
 export const BAND_ROWS = 12;
@@ -484,9 +511,16 @@ export function layoutOptionsFor(
   animate: boolean,
   initial: boolean,
   pinned: { nodeId: string; position: { x: number; y: number } }[],
-  /** A fresh two-seed layout: starts from the given positions and keeps the seeds where they are. */
-  seeds?: { nodeId: string; position: { x: number; y: number } }[],
+  extra: {
+    /** A fresh two-seed layout: starts from the given positions and keeps the seeds where they are. */
+    seeds?: { nodeId: string; position: { x: number; y: number } }[];
+    /** The spacing step's factor (default 1, today's layout). */
+    factor?: number;
+    /** Re-space what is drawn: fresh-layout settings (fit, seeds pinned), but start from the current positions. */
+    respace?: boolean;
+  } = {},
 ): cytoscape.LayoutOptions {
+  const { seeds, factor = 1, respace = false } = extra;
   const options: FcoseLayoutOptions = {
     name: "fcose",
     // Reduced motion: settle immediately, no animation (FR-027).
@@ -494,18 +528,51 @@ export function layoutOptionsFor(
     animationDuration: 400,
     // Only a from-scratch layout may randomize; an incremental one must not move what is placed,
     // and a two-seed one starts from its own deterministic positions.
-    randomize: initial && seeds === undefined,
+    randomize: initial && seeds === undefined && !respace,
     fit: initial,
     padding: 40,
     // Keep endpoints (and any pair with no KB edges between them) clearly apart.
-    nodeRepulsion: () => 12000,
-    idealEdgeLength: () => 140,
-    nodeSeparation: 120,
+    nodeRepulsion: () => 12000 * factor * factor,
+    idealEdgeLength: () => 140 * factor,
+    nodeSeparation: 120 * factor,
     numIter: 3000,
     ...(initial ? (seeds ? { fixedNodeConstraint: seeds } : {}) : { fixedNodeConstraint: pinned }),
   };
   // @types/cytoscape-fcose is incompatible with exactOptionalPropertyTypes.
   return options as unknown as cytoscape.LayoutOptions;
+}
+
+/**
+ * The key an arrangement is remembered under: the view's key at Normal and in Band (Band ignores
+ * spacing), the key plus the step otherwise, so each step keeps its own picture.
+ */
+function memoryKeyOf(base: string | undefined, step: SpacingStep, bandDrawn: boolean): string | undefined {
+  if (!base) return undefined;
+  return step === "normal" || bandDrawn ? base : `${base}|spacing=${step}`;
+}
+
+/** Move every node away from (ratio > 1) or toward (ratio < 1) the centre of the box around all of them. */
+function scaleNodesAbout(nodes: cytoscape.NodeSingular[], ratio: number): void {
+  if (nodes.length === 0) return;
+  const xs = nodes.map((n) => n.position().x);
+  const ys = nodes.map((n) => n.position().y);
+  const centre = { x: (Math.min(...xs) + Math.max(...xs)) / 2, y: (Math.min(...ys) + Math.max(...ys)) / 2 };
+  for (const n of nodes) {
+    const at = n.position();
+    n.position({ x: centre.x + (at.x - centre.x) * ratio, y: centre.y + (at.y - centre.y) * ratio });
+  }
+}
+
+/** The two seeds where they are now, found by their entity ids; none when this is not a two-seed view. */
+function seedPinsOf(
+  nodes: cytoscape.NodeSingular[],
+  order: readonly [string, string] | undefined,
+): { nodeId: string; position: Point }[] | undefined {
+  if (!order) return undefined;
+  const pins = nodes
+    .filter((n) => n.data("entityId") === order[0] || n.data("entityId") === order[1])
+    .map((n) => ({ nodeId: n.id(), position: { ...n.position() } }));
+  return pins.length === 2 ? pins : undefined;
 }
 
 export function ConnectionGraph({
@@ -524,6 +591,7 @@ export function ConnectionGraph({
   sharedView = false,
   layout: layoutChoice = "force",
   bandOrder,
+  spacing = "normal",
 }: ConnectionGraphProps) {
   const containerRef = useRef<HTMLDivElement>(null);
   const cyRef = useRef<Core | null>(null);
@@ -538,6 +606,8 @@ export function ConnectionGraph({
   onEdgeSelectRef.current = onEdgeSelect;
   const layoutKeyRef = useRef(layoutKey);
   layoutKeyRef.current = layoutKey;
+  const spacingRef = useRef(spacing);
+  spacingRef.current = spacing;
   const seedOrderRef = useRef(seedOrder);
   seedOrderRef.current = seedOrder;
   const bandOrderRef = useRef(bandOrder);
@@ -556,6 +626,9 @@ export function ConnectionGraph({
   const bandUnappliedRef = useRef(false);
   // The layout key the drawn graph was last laid out under: a changed key is a different view.
   const appliedKeyRef = useRef<string | undefined>(undefined);
+  // The spacing step of the positions on screen, set by every layout run or restored. A spacing
+  // change alone is not a change of view: it re-spaces what is drawn (Feature 129).
+  const appliedSpacingRef = useRef<SpacingStep | undefined>(undefined);
   const maximizedRef = useRef(maximized);
   maximizedRef.current = maximized;
   const layoutRunningRef = useRef(false);
@@ -565,7 +638,9 @@ export function ConnectionGraph({
   // Remember the arrangement (not while a layout is mid-flight: those positions are intermediate).
   const rememberLayout = useCallback((forKey?: string) => {
     const cy = cyRef.current;
-    const key = forKey ?? layoutKeyRef.current;
+    // What is drawn, not what was last asked for: a layout can finish between a render and its effects.
+    const key =
+      forKey ?? memoryKeyOf(appliedKeyRef.current, appliedSpacingRef.current ?? "normal", bandShownRef.current);
     if (!cy || !key || layoutRunningRef.current || bandUnappliedRef.current || cy.nodes().length === 0) {
       return;
     }
@@ -807,7 +882,9 @@ export function ConnectionGraph({
     stopLayout();
     layoutRunningRef.current = false;
     // Keep what the owner arranged under the key being left, before its nodes go.
-    if (keyChanged && appliedKeyRef.current && !midLayout) rememberLayout(appliedKeyRef.current);
+    if (keyChanged && appliedKeyRef.current && !midLayout) {
+      rememberLayout(memoryKeyOf(appliedKeyRef.current, appliedSpacingRef.current ?? "normal", bandShownRef.current));
+    }
     // Another view starts with a clean slate: the band flag below describes the view being laid out.
     if (appliedKeyRef.current !== layoutKeyRef.current) bandUnappliedRef.current = false;
     appliedKeyRef.current = layoutKeyRef.current;
@@ -825,7 +902,14 @@ export function ConnectionGraph({
         : null;
     const shape = bandSeeds ? (incremental ? liveShape : bandShape(model, bandSeeds, bandOrderRef.current ?? [])) : null;
     if (!incremental) bandShownRef.current = bandSeeds !== null;
-    const starts = bandAt ?? (seedKeys ? twoSeedStartPositions(model, seedKeys) : null);
+    const factor = spacingFactor(spacingRef.current);
+    // New data at another step than the picture on screen (Back/Forward): re-space what is drawn, then add.
+    const respaceFrom =
+      incremental && bandSeeds === null && appliedSpacingRef.current !== undefined && appliedSpacingRef.current !== spacingRef.current
+        ? appliedSpacingRef.current
+        : undefined;
+    if (respaceFrom !== undefined) scaleNodesAbout(cy.nodes().toArray(), factor / spacingFactor(respaceFrom));
+    const starts = bandAt ?? (seedKeys ? twoSeedStartPositions(model, seedKeys, factor) : null);
     cy.add(
       starts
         ? added.map((d) => {
@@ -842,7 +926,8 @@ export function ConnectionGraph({
 
     // Same graph coming back (every node has a remembered position): put it back exactly as it
     // was left — a preset layout, no randomized force layout — and skip the fresh layout.
-    const saved = !incremental && layoutKeyRef.current ? getSavedLayout(layoutKeyRef.current) : undefined;
+    const savedKey = memoryKeyOf(layoutKeyRef.current, spacingRef.current, bandSeeds !== null);
+    const saved = !incremental && savedKey ? getSavedLayout(savedKey) : undefined;
     if (
       saved &&
       added.every((e) => e.group !== "nodes" || saved.positions[String(e.data["id"])] !== undefined) &&
@@ -858,6 +943,7 @@ export function ConnectionGraph({
           : { fit: true, padding: 40 }),
       });
       layoutRef.current = restore;
+      appliedSpacingRef.current = spacingRef.current;
       // A restored band is the band for the order now in force: a later change is measured from it.
       if (bandAt) {
         appliedBandOrderRef.current = shape?.order;
@@ -884,6 +970,7 @@ export function ConnectionGraph({
         padding: 40,
       });
       layoutRef.current = band;
+      appliedSpacingRef.current = spacingRef.current;
       band.run();
       return;
     }
@@ -906,12 +993,58 @@ export function ConnectionGraph({
       }
       return pins;
     })();
+    const respacePins = respaceFrom !== undefined ? seedPinsOf(cy.nodes().toArray(), seedOrderRef.current) : undefined;
     const layout = layoutEles.layout(
-      layoutOptionsFor(!reducedMotionRef.current, !incremental, pinned, seedPins),
+      respaceFrom !== undefined
+        ? layoutOptionsFor(!reducedMotionRef.current, true, [], { ...(respacePins ? { seeds: respacePins } : {}), factor, respace: true })
+        : layoutOptionsFor(!reducedMotionRef.current, !incremental, pinned, { ...(seedPins ? { seeds: seedPins } : {}), factor }),
+    );
+    layoutRef.current = layout;
+    appliedSpacingRef.current = spacingRef.current;
+    layout.run();
+  }, [model, cyReady, updateMode, rememberLayout, stopLayout, sharedView, mergeHidden, bandOn, bandOrderKey, layoutKey]);
+
+  // A change of spacing alone (Feature 129): spread the picture on screen out or pull it together,
+  // or bring back what this step remembered. Never a change of view, so the model effect is not involved.
+  useEffect(() => {
+    const cy = cyRef.current;
+    const from = appliedSpacingRef.current;
+    // Band ignores spacing, but only a Band that is drawn: a Force fallback follows it.
+    if (!cy || !cyReady || from === undefined || from === spacing || bandShownRef.current) return;
+    const nodes = cy.nodes().toArray();
+    if (nodes.length === 0) return;
+    const drawnKey = appliedKeyRef.current;
+    // The picture being left is remembered (unless a layout is mid-flight: those positions are intermediate).
+    rememberLayout(memoryKeyOf(drawnKey, from, false));
+    stopLayout();
+    layoutRunningRef.current = false;
+    appliedSpacingRef.current = spacing;
+    const animate = !reducedMotionRef.current;
+    const savedKey = memoryKeyOf(drawnKey, spacing, false);
+    const saved = savedKey ? getSavedLayout(savedKey) : undefined;
+    if (saved && nodes.every((n) => saved.positions[n.id()] !== undefined)) {
+      const restore = cy.elements().layout({
+        name: "preset",
+        positions: saved.positions,
+        animate,
+        animationDuration: 400,
+        fit: true,
+        padding: 40,
+      });
+      layoutRef.current = restore;
+      restore.run();
+      return;
+    }
+    // Every node, hidden ones included, moves about the centre of the box around all of them.
+    scaleNodesAbout(nodes, spacingFactor(spacing) / spacingFactor(from));
+    const seedPins = seedPinsOf(nodes, seedOrderRef.current);
+    const hasKbEdge = cy.edges().not(".overlay").length > 0;
+    const layout = (hasKbEdge ? cy.elements().not(".overlay") : cy.elements()).layout(
+      layoutOptionsFor(animate, true, [], { ...(seedPins ? { seeds: seedPins } : {}), factor: spacingFactor(spacing), respace: true }),
     );
     layoutRef.current = layout;
     layout.run();
-  }, [model, cyReady, updateMode, rememberLayout, stopLayout, sharedView, mergeHidden, bandOn, bandOrderKey, layoutKey]);
+  }, [spacing, cyReady, rememberLayout, stopLayout]);
 
   // Focus filters: toggle a class, never add/remove, so the arranged layout is untouched.
   useEffect(() => {

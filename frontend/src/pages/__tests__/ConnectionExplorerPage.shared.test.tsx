@@ -16,6 +16,7 @@ import {
 } from "react-router-dom";
 
 import type { EdgeLayer } from "../../api/graph";
+import type { SpacingStep } from "../../components/graph/ConnectionGraph";
 import { ConnectionExplorerPage } from "../ConnectionExplorerPage";
 import { A_ID, B_ID } from "../../components/graph/__tests__/fixtures";
 
@@ -46,6 +47,8 @@ interface PanelProps {
   onSharedChange: (on: boolean) => void;
   layout: "force" | "band";
   onLayoutChange: (next: "force" | "band") => void;
+  spacing: SpacingStep;
+  onSpacingChange: (next: SpacingStep) => void;
   onProximityOnChange: (on: boolean) => void;
   onProximityChange: (next: { window: number; minVideos: number; maxVideos: number | null; excludeRelated: boolean; hideReviewed: boolean }) => void;
   onShowEvidence: (a: string, b: string) => void;
@@ -299,6 +302,103 @@ describe("ConnectionExplorerPage shared view in the address", () => {
       fireEvent.click(screen.getByRole("button", { name }));
       expect(search()).not.toContain("shared");
       expect(search()).not.toContain("layout");
+    });
+  });
+
+  describe("the spacing in the address", () => {
+    it("passes the step named by an exact spacing value", () => {
+      renderAt(`${base}&spacing=roomy`);
+      expect(latest().spacing).toBe("roomy");
+    });
+
+    it.each(["", "&spacing=huge", "&spacing=ROOMY", "&spacing="])(
+      "passes normal and leaves the address alone for %j",
+      async (suffix) => {
+        renderAt(`${base}${suffix}`);
+        await act(async () => {});
+        expect(latest().spacing).toBe("normal");
+        expect(search()).toBe(`?a=${A_ID}&b=${B_ID}&mode=explore${suffix}`);
+      },
+    );
+
+    it("writes spacing and removes it at normal, replacing the history entry each time", () => {
+      renderAt(base);
+      expect(screen.getByTestId("nav-type").textContent).toBe("POP");
+      act(() => latest().onSpacingChange("roomy"));
+      expect(search()).toContain("spacing=roomy");
+      expect(latest().spacing).toBe("roomy");
+      expect(screen.getByTestId("nav-type").textContent).toBe("REPLACE");
+      act(() => latest().onSpacingChange("normal"));
+      expect(search()).not.toContain("spacing");
+      expect(latest().spacing).toBe("normal");
+      expect(screen.getByTestId("nav-type").textContent).toBe("REPLACE");
+    });
+
+    it("does not scroll when spacing is written", () => {
+      const scrollTo = vi.spyOn(window, "scrollTo").mockImplementation(() => {});
+      try {
+        const router = createMemoryRouter(
+          [
+            {
+              path: "/connections",
+              element: (
+                <>
+                  <ConnectionExplorerPage />
+                  <ScrollRestoration />
+                </>
+              ),
+            },
+          ],
+          { initialEntries: [base] },
+        );
+        render(<RouterProvider router={router} />);
+        scrollTo.mockClear();
+        act(() => latest().onSpacingChange("compact"));
+        expect(router.state.location.search).toContain("spacing=compact");
+        expect(scrollTo).not.toHaveBeenCalled();
+      } finally {
+        scrollTo.mockRestore();
+      }
+    });
+
+    it("keeps spacing when a seed changes (setEndpoint), unlike shared and layout", () => {
+      renderAt(`${base}&shared=1&layout=band&spacing=spacious`);
+      fireEvent.click(screen.getByRole("button", { name: "Change Entity A" }));
+      expect(search()).not.toContain("shared");
+      expect(search()).not.toContain("layout");
+      expect(search()).toContain("spacing=spacious");
+    });
+
+    it("keeps spacing through the shared toggle, the layout change and the other writers", () => {
+      const keeps = (label: string, change: () => void, from = `${base}&shared=1&spacing=compact`) => {
+        const { unmount } = renderAt(from);
+        change();
+        expect(search(), label).toContain("spacing=compact");
+        unmount();
+      };
+      keeps("shared toggle", () => fireEvent.click(screen.getByRole("button", { name: "toggle shared" })));
+      keeps("layout to band", () => act(() => latest().onLayoutChange("band")));
+      keeps("layout to force", () => act(() => latest().onLayoutChange("force")), `${base}&shared=1&layout=band&spacing=compact`);
+      keeps("proximity on", () => fireEvent.click(screen.getByRole("button", { name: "proximity on" })));
+      keeps("proximity settings", () => fireEvent.click(screen.getByRole("button", { name: "proximity settings" })));
+      keeps("layers", () => fireEvent.click(screen.getByRole("button", { name: "set layers" })));
+      keeps("evidence for a pair", () => fireEvent.click(screen.getByRole("button", { name: "show evidence" })));
+      keeps(
+        "the selected pair's evidence",
+        () => fireEvent.click(screen.getByRole("button", { name: "Show the selected pair instead" })),
+        `${base}&shared=1&spacing=compact&ea=${PARTNER_A}&eb=${PARTNER_B}`,
+      );
+    });
+
+    it("keeps spacing from Explore to Connect and back, and renders no panel in Connect", () => {
+      renderAt(`${base}&spacing=roomy`);
+      fireEvent.click(screen.getByRole("radio", { name: "Connect" }));
+      expect(search()).toContain("spacing=roomy");
+      expect(screen.queryByRole("button", { name: "toggle shared" })).toBeNull();
+      panelProps.mockClear();
+      fireEvent.click(screen.getByRole("radio", { name: "Explore" }));
+      expect(search()).toContain("spacing=roomy");
+      expect(latest().spacing).toBe("roomy");
     });
   });
 });

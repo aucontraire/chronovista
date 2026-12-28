@@ -368,4 +368,96 @@ describe("shared view accessibility", () => {
       expect(graphProps.at(-1)!["bandOrder"]).toEqual(["key-p0", "key-p1", "key-p2"]);
     });
   });
+
+  describe("the Spacing control (Feature 129)", () => {
+    const HELP = "Spreads the graph out or pulls it together. Applies to the Force layout.";
+    const select = () => screen.getByRole("combobox", { name: "Spacing" }) as HTMLSelectElement;
+    const liveText = () =>
+      [...document.querySelectorAll('[role="status"], [aria-live]')].map((n) => n.textContent);
+    const one = (shared: boolean) => (
+      <StatefulPanel
+        initialShared={shared}
+        proximityOn={false}
+        onProximityOnChange={vi.fn()}
+        onProximityChange={vi.fn()}
+        seeds={shared ? [A_ID, B_ID] : [A_ID]}
+        onShowEvidence={vi.fn()}
+      />
+    );
+
+    it("is named Spacing and lists Compact, Normal, Roomy, Spacious in order, with Normal chosen", () => {
+      hookMock.mockReturnValue(result({ subgraph: fixtureSubgraph(3) }));
+      render(one(false));
+      const options = within(select()).getAllByRole("option") as HTMLOptionElement[];
+      expect(options.map((o) => o.textContent)).toEqual(["Compact", "Normal", "Roomy", "Spacious"]);
+      expect(options.map((o) => o.value)).toEqual(["compact", "normal", "roomy", "spacious"]);
+      expect(select()).toHaveDisplayValue("Normal");
+    });
+
+    it("is described by the sentence, exactly", () => {
+      hookMock.mockReturnValue(result({ subgraph: fixtureSubgraph(3) }));
+      render(one(false));
+      const id = select().getAttribute("aria-describedby")!;
+      expect(id).toBeTruthy();
+      expect(document.getElementById(id)!.textContent).toBe(HELP);
+      expect(select()).toHaveAccessibleDescription(HELP);
+    });
+
+    it("is reached by Tab, changes by keyboard, keeps focus, and says nothing in a live region", async () => {
+      hookMock.mockReturnValue(result({ subgraph: fixtureSubgraph(3) }));
+      const onSpacingChange = vi.fn();
+      const user = userEvent.setup();
+      render(
+        <ExplorePanel {...PANEL_STATE} onSpacingChange={onSpacingChange} proximityOn={false} onProximityOnChange={vi.fn()} onProximityChange={vi.fn()} seeds={[A_ID]} />,
+      );
+      const before = liveText();
+      for (let i = 0; i < 15 && document.activeElement !== select(); i++) await user.tab();
+      expect(select()).toHaveFocus();
+      // jsdom does not turn an arrow key into a change on a native select; selectOptions is the
+      // same change event the browser fires for one, and focus is checked after it.
+      await user.selectOptions(select(), "roomy");
+      expect(onSpacingChange).toHaveBeenLastCalledWith("roomy");
+      expect(select()).toHaveFocus();
+      expect(liveText()).toEqual(before);
+    });
+
+    it("changes through the real select without moving focus or touching a live region (shared view)", async () => {
+      hookMock.mockReturnValue(result({ subgraph: sharedSubgraphFixture(2) }));
+      const user = userEvent.setup();
+      render(one(true));
+      const before = liveText();
+      await user.selectOptions(select(), "spacious");
+      expect(select()).toHaveDisplayValue("Spacious");
+      expect(select()).toHaveFocus();
+      expect(liveText()).toEqual(before);
+    });
+
+    it("is the next stop after the Layout select in the shared view", async () => {
+      hookMock.mockReturnValue(result({ subgraph: sharedSubgraphFixture(2) }));
+      const user = userEvent.setup();
+      render(one(true));
+      screen.getByRole("combobox", { name: "Layout" }).focus();
+      await user.tab();
+      expect(select()).toHaveFocus();
+    });
+
+    it.each([
+      ["the shared view", true],
+      ["a one-seed view", false],
+    ])("has no accessibility violations in %s", async (_name, shared) => {
+      hookMock.mockReturnValue(result({ subgraph: shared ? sharedSubgraphFixture(2) : fixtureSubgraph(3) }));
+      const { container } = render(one(shared));
+      expect(select()).toBeInTheDocument();
+      expect(await axe(container)).toHaveNoViolations();
+    });
+
+    it("gives the select a generated id, and its own description element", () => {
+      hookMock.mockReturnValue(result({ subgraph: sharedSubgraphFixture(2) }));
+      render(one(true));
+      const layout = screen.getByRole("combobox", { name: "Layout" });
+      expect(select().id).not.toBe(layout.id);
+      expect(select().getAttribute("aria-describedby")).not.toBe(layout.getAttribute("aria-describedby"));
+    });
+  });
 });
+

@@ -327,11 +327,37 @@ result looks, rather than one pruned thread.
   looks the same on every load, even after a full page reload.
 - **Your arrangement is remembered.** Move nodes or change the zoom, navigate away, and come back:
   the graph returns exactly as you left it — positions and zoom — instead of reshuffling into a fresh
-  layout. (Nodes you expanded aren't restored across navigation yet.)
+  layout. Each spacing keeps its own arrangement (see below). (Nodes you expanded aren't restored
+  across navigation yet.)
 
 Explore is strictly read-only: it draws only relationships already in the graph, plus the
 transcript proximity measurements below, and never infers a new one — that is a separate,
 deliberately-not-built capability.
+
+#### Spread out a crowded graph
+
+Zooming a crowded graph makes everything bigger, names included, without separating anything. The
+**Spacing** menu changes how far apart the layout places the nodes instead:
+
+- **Compact** pulls the nodes closer together, for a graph with only a few partners.
+- **Normal** is the default, and the layout as it has always been.
+- **Roomy** spreads the nodes out, so overlapping names come apart and edges are easier to follow.
+- **Spacious** spreads them further still.
+
+A change spreads out or tightens the picture you are looking at, rather than drawing a new one:
+nodes keep roughly where they were relative to each other, including any you dragged, and with two
+entities the first stays on the left and the second on the right. When it settles, the view zooms to
+fit the whole graph, so Spacious can look smaller on screen than Normal: the gain is the space between
+nodes, which you see by zooming in. Nodes you expand afterwards are placed at the same spacing.
+Compact on a busy graph can make nodes overlap; step back up if it does.
+
+Each spacing remembers its own arrangement of a view. Choose Roomy, then Normal again, and the
+Normal picture you had comes back, drags included.
+
+Spacing applies to the **Force** layout only. In the shared view it sits after the **Layout** menu
+and is hidden while **Band** is chosen, because Band's columns are fixed to fit the names. Connect
+mode does not use it. The choice is kept in the page address (`spacing=roomy`; Normal leaves it
+out), and, unlike the shared view and the layout, it stays when you choose a different entity.
 
 ### Find transcript associations in Explore
 
@@ -549,7 +575,8 @@ again in order when the partners it holds, or their order, change.
 
 Switching between Force and Band keeps each arrangement, including nodes you dragged, as long as the
 graph has not changed in between. The choice is kept in the page address (`layout=band`); choosing a
-different entity returns to Force.
+different entity returns to Force. With Force chosen, the **Spacing** menu appears after **Layout**
+(see [Spread out a crowded graph](#spread-out-a-crowded-graph)); Band does not use it.
 
 The view is kept in the page address, together with which layers are on, so a link reproduces it.
 The transcript settings (window, video range, **No direct imported relationship**, **Hide transcript

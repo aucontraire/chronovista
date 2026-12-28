@@ -152,13 +152,15 @@ describe("graph arrangement survives unmount/remount", () => {
       ...(band ? { band } : {}),
     });
 
-    it("keeps eight entries: the ninth evicts the oldest, and a re-save makes an entry the newest", () => {
-      for (let i = 0; i < 8; i++) saveLayout(`k${i}`, entry(i));
+    it("keeps sixteen entries: the seventeenth evicts the oldest, and a re-save makes an entry the newest", () => {
+      for (let i = 0; i < 16; i++) saveLayout(`k${i}`, entry(i));
+      for (let i = 0; i < 16; i++) expect(getSavedLayout(`k${i}`)).toBeDefined();
       saveLayout("k0", entry(100)); // k0 is now the newest, k1 the oldest
-      saveLayout("k8", entry(8));
+      saveLayout("k16", entry(16));
       expect(getSavedLayout("k1")).toBeUndefined();
       expect(getSavedLayout("k0")!.positions["n"]!.x).toBe(100);
-      expect(getSavedLayout("k8")).toBeDefined();
+      expect(getSavedLayout("k2")).toBeDefined();
+      expect(getSavedLayout("k16")).toBeDefined();
     });
 
     it("returns a band entry's order and zones, and drops them when the entry is saved again without", () => {

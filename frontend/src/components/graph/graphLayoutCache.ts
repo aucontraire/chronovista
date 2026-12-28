@@ -20,7 +20,7 @@ export interface SavedLayout {
   band?: { order: string; zones: string };
 }
 
-const MAX_ENTRIES = 8;
+const MAX_ENTRIES = 16;
 const cache = new Map<string, SavedLayout>();
 
 export function getSavedLayout(key: string): SavedLayout | undefined {

@@ -22,7 +22,7 @@ interface FakeEl {
   data: (arg: Record<string, unknown> | string) => unknown;
   classes: (next: string) => void;
   selected: () => boolean;
-  position: () => { x: number; y: number };
+  position: (to?: { x: number; y: number }) => { x: number; y: number };
   addClass: (c: string) => void;
   removeClass: (c: string) => void;
   hasClass: (c: string) => boolean;
@@ -37,6 +37,8 @@ export interface FakeCy {
   pan: ReturnType<typeof vi.fn>;
   /** Simulates a layout having placed a node. */
   setPosition: (id: string, pos: { x: number; y: number }) => void;
+  /** Where a node is now (a layout never moves it in the fake; the component's own writes do). */
+  positionOf: (id: string) => { x: number; y: number } | undefined;
   /** Sets what `cy.pan()` / `cy.zoom()` report (the user's current view). */
   setViewport: (v: { pan: { x: number; y: number }; zoom: number }) => void;
   /** Fires registered handlers for an event on an element, e.g. `emit("tap", "node-id")`. */
@@ -48,6 +50,8 @@ export interface FakeCy {
 export const fake = {
   instances: [] as FakeCy[],
   layoutCalls: [] as Record<string, unknown>[],
+  /** The element ids each layout in `layoutCalls` ran on, in the same order. */
+  layoutIds: [] as string[][],
   /** Ordered "resize" / "layout" calls, to assert what ran before a layout. */
   events: [] as string[],
   /** How many times a running layout was stopped. */
@@ -55,6 +59,7 @@ export const fake = {
   reset() {
     fake.instances.length = 0;
     fake.layoutCalls.length = 0;
+    fake.layoutIds.length = 0;
     fake.events.length = 0;
     fake.layoutStops = 0;
   },
@@ -92,9 +97,11 @@ class Coll {
     );
   }
   layout(opts: Record<string, unknown>) {
+    const items = this.items;
     return {
       run: () => {
         fake.layoutCalls.push(opts);
+        fake.layoutIds.push(items.map((e) => e.id()));
         fake.events.push("layout");
       },
       // Like cytoscape's generic `layout.stop`: it emits `layoutstop` (fCoSE and preset have no
@@ -143,7 +150,10 @@ const factory = vi.fn(() => {
           data: (arg) => (typeof arg === "string" ? def.data[arg] : void Object.assign(def.data, arg)),
           selected: () => selectedIds.has(id),
           classes: (next) => void (el.classNames = next),
-          position: () => positions.get(id) ?? { x: 0, y: 0 },
+          position: (to) => {
+            if (to) positions.set(id, { x: to.x, y: to.y });
+            return positions.get(id) ?? { x: 0, y: 0 };
+          },
           addClass: (c) => {
             if (!el.hasClass(c)) el.classNames = `${el.classNames} ${c}`.trim();
           },
@@ -170,6 +180,7 @@ const factory = vi.fn(() => {
       }
     },
     setPosition: (id, pos) => void positions.set(id, pos),
+    positionOf: (id) => positions.get(id),
     setViewport: (v) => void Object.assign(view, v),
     emit(event, id) {
       if (id && event === "select") selectedIds.add(id);

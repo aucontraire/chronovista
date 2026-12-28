@@ -7,9 +7,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { render, waitFor } from "@testing-library/react";
 
 import type { GraphSubgraph } from "../../../api/graph";
-import { ConnectionGraph } from "../ConnectionGraph";
+import { ConnectionGraph, twoSeedStartPositions } from "../ConnectionGraph";
 import { buildSubgraphModel } from "../connectionModel";
-import { clearSavedLayouts } from "../graphLayoutCache";
+import { clearSavedLayouts, getSavedLayout } from "../graphLayoutCache";
 import { fake } from "./fakeCytoscape";
 import type { FakeDef } from "./fakeCytoscape";
 import { A_ID, B_ID, fixtureSubgraph, sharedSubgraphFixture } from "./fixtures";
@@ -156,5 +156,68 @@ describe("two-seed fresh layout", () => {
     await waitFor(() => expect(fake.layoutCalls).toHaveLength(3));
     const positions = fake.layoutCalls[2]!["positions"] as Record<string, { x: number; y: number }>;
     expect(positions["key-a"]).toEqual({ x: 99, y: 77 });
+  });
+});
+
+describe("spacing in a two-seed view", () => {
+  const edge = (call: Record<string, unknown> | undefined) => (call?.["idealEdgeLength"] as () => number)();
+  beforeEach(() => {
+    fake.reset();
+    clearSavedLayouts();
+    vi.stubGlobal("ResizeObserver", class { observe() {} disconnect() {} });
+    vi.stubGlobal("matchMedia", (q: string) => ({ matches: false, media: q, addEventListener() {}, removeEventListener() {} }));
+  });
+  afterEach(() => vi.unstubAllGlobals());
+
+  it("a spacing change is not a change of view: no fresh layout, the seeds pinned at their scaled places", async () => {
+    const model = modelOf(fixtureSubgraph(4));
+    const seeds = [A_ID, B_ID] as const;
+    const { rerender } = render(<ConnectionGraph model={model} {...base} seedOrder={seeds} layoutKey="k|full" />);
+    await waitFor(() => expect(fake.layoutCalls).toHaveLength(1));
+    const cy = fake.instances[0]!;
+    // A picture centred on the origin, so scaling is a plain multiplication.
+    const at: Record<string, [number, number]> = {
+      "key-a": [-400, 0], "key-b": [400, 0], "key-n0": [-500, 100], "key-n1": [500, -100], "key-n2": [0, 50], "key-n3": [0, -50],
+    };
+    for (const [id, [x, y]] of Object.entries(at)) cy.setPosition(id, { x, y });
+    cy.emit("layoutstop");
+    const added = cy.added.length;
+    rerender(<ConnectionGraph model={model} {...base} seedOrder={seeds} layoutKey="k|full" spacing="roomy" />);
+    await waitFor(() => expect(fake.layoutCalls).toHaveLength(2));
+    const call = fake.layoutCalls[1]!;
+    expect(call).toMatchObject({ name: "fcose", randomize: false, fit: true });
+    expect(edge(call)).toBeCloseTo(224, 6);
+    expect(fixed(call).map((p) => p.nodeId)).toEqual(["key-a", "key-b"]);
+    expect(fixed(call)[0]!.position.x).toBeCloseTo(-640, 6);
+    expect(fixed(call)[1]!.position.x).toBeCloseTo(640, 6);
+    expect(fake.instances).toHaveLength(1);
+    expect(cy.added).toHaveLength(added);
+  });
+
+  it("a fresh two-seed layout at Roomy starts from the positions scaled by 1.6, seeds pinned there", async () => {
+    const g = fixtureSubgraph(4);
+    render(<ConnectionGraph model={modelOf(g)} {...base} seedOrder={[A_ID, B_ID]} spacing="roomy" />);
+    await waitFor(() => expect(fake.layoutCalls).toHaveLength(1));
+    const expected = twoSeedStartPositions(modelOf(g), ["key-a", "key-b"], 1.6);
+    for (const id of ["key-a", "key-b", "key-n0", "key-n3"]) expect(startOf(id)).toEqual(expected.get(id));
+    const pins = fixed(fake.layoutCalls[0]!);
+    expect(pins.map((p) => p.nodeId)).toEqual(["key-a", "key-b"]);
+    expect(pins[0]!.position.x).toBeCloseTo(-640, 6);
+    expect(pins[1]!.position.x).toBeCloseTo(640, 6);
+    expect(edge(fake.layoutCalls[0])).toBeCloseTo(224, 6);
+  });
+
+  it("remembers Normal under the layout key and Roomy under the key plus the step", async () => {
+    const model = modelOf(fixtureSubgraph(4));
+    const seeds = [A_ID, B_ID] as const;
+    const { rerender } = render(<ConnectionGraph model={model} {...base} seedOrder={seeds} layoutKey="k|full" />);
+    await waitFor(() => expect(fake.layoutCalls).toHaveLength(1));
+    fake.instances[0]!.emit("layoutstop");
+    expect(getSavedLayout("k|full")).toBeDefined();
+    expect(getSavedLayout("k|full|spacing=roomy")).toBeUndefined();
+    rerender(<ConnectionGraph model={model} {...base} seedOrder={seeds} layoutKey="k|full" spacing="roomy" />);
+    await waitFor(() => expect(fake.layoutCalls).toHaveLength(2));
+    fake.instances[0]!.emit("layoutstop");
+    expect(getSavedLayout("k|full|spacing=roomy")).toBeDefined();
   });
 });

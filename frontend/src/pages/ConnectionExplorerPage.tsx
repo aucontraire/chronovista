@@ -16,7 +16,8 @@
 import { useMemo, useRef, useState } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 
-import { ConnectionGraph } from "../components/graph/ConnectionGraph";
+import { ConnectionGraph, parseSpacing } from "../components/graph/ConnectionGraph";
+import type { SpacingStep } from "../components/graph/ConnectionGraph";
 import { ConnectionTable } from "../components/graph/ConnectionTable";
 import { EntityPicker } from "../components/graph/EntityPicker";
 import { ExplorePanel } from "../components/graph/ExplorePanel";
@@ -288,6 +289,17 @@ export function ConnectionExplorerPage() {
     setSearchParams(params, { replace: true, preventScrollReset: true });
   }
 
+  // Feature 129: how far apart Force lays the graph out. Normal is the absence of the parameter,
+  // and unlike shared and layout it belongs to the person, not the pair, so a seed change keeps it.
+  const spacing = parseSpacing(searchParams.get("spacing"));
+
+  function setSpacing(next: SpacingStep) {
+    const params = new URLSearchParams(searchParams);
+    if (next === "normal") params.delete("spacing");
+    else params.set("spacing", next);
+    setSearchParams(params, { replace: true, preventScrollReset: true });
+  }
+
   function setShared(on: boolean) {
     const params = new URLSearchParams(searchParams);
     setFlag(params, "shared", on);
@@ -509,6 +521,8 @@ export function ConnectionExplorerPage() {
           onSharedChange={setShared}
           layout={layout}
           onLayoutChange={setLayout}
+          spacing={spacing}
+          onSpacingChange={setSpacing}
           maxCategorySize={maxCategorySize}
           enabled={!knownUnservable}
           proximity={proximity}

@@ -66,6 +66,9 @@ Project-specific terminology used throughout chronovista documentation and code.
 **Shared Partner**
 :   An entity, category or Wikidata item connected to both of two chosen entities, on the visible layers of the connection explorer's Explore mode. The two connections can be of different kinds (an imported relationship to one, transcript proximity to the other). **Only partners shared by both seeds** draws just these. See [Finding what two entities have in common](user-guide/connection-explorer.md#finding-what-two-entities-have-in-common).
 
+**Spacing**
+:   How far apart Explore's **Force** layout places nodes: Compact, Normal (the default), Roomy or Spacious. A change spreads out or tightens the picture on screen rather than drawing a new one, and each spacing remembers its own arrangement of a view. It does not apply to the **Band** layout or to Connect mode. Kept in the page address as `spacing=`. See [Spread out a crowded graph](user-guide/connection-explorer.md#spread-out-a-crowded-graph).
+
 **Farther Apart (videos)**
 :   Videos where both entities are spoken in the same transcript language but never within the chosen window. Reported as a separate count and list in the evidence panel, never in its totals.
 

@@ -7,6 +7,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.144.0] - 2026-12-28
+
+Give a crowded graph room, or pull a sparse one together.
+
+### Added
+
+- **A Spacing control for the Force layout in Explore** ([#469](https://github.com/aucontraire/chronovista/issues/469)).
+  A **Spacing** menu offers **Compact**, **Normal** (the default, and the layout as before),
+  **Roomy** and **Spacious**. A change spreads out or tightens the picture you are looking at,
+  keeping its arrangement, and then fits it to the view. It is offered in every Explore view drawn
+  with Force; in the shared view it sits after the Layout menu and is hidden while Band is chosen,
+  which it does not change. Each spacing keeps its own arrangement of a view, so going back to a
+  spacing brings back the picture you left, and Explore now remembers more arrangements while you
+  switch views (16, up from 8). The choice is kept in the page address and stays when you change
+  entities. See
+  [Spread out a crowded graph](https://aucontraire.github.io/chronovista/user-guide/connection-explorer/#spread-out-a-crowded-graph).
+
+### Fixed
+
+- **An arrangement could be remembered under the wrong view.** If a layout finished just as you
+  switched views in Explore, its picture could be saved under the view you were switching to, and
+  come back there later. An arrangement is now always remembered under the view it was drawn for.
+
+### Upgrade
+
+No migration and no data change. Rebuild the app container.
+
 ## [0.143.0] - 2026-12-27
 
 Read what two entities share in order, instead of as a cluster.

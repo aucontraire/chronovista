@@ -608,4 +608,38 @@ describe("Band layout", () => {
     await waitFor(() => expect(fake.layoutCalls).toHaveLength(2));
     expect(getSavedLayout("explore|r8|shared|band")).toBeUndefined();
   });
+
+  describe("spacing", () => {
+    const p = { ...base, sharedView: true, layout: "band" as const, bandOrder: order, seedOrder: [A_ID, B_ID] as [string, string], layoutKey: "k|shared|band" };
+
+    it("places the band identically at every step", async () => {
+      const model = sharedModel();
+      const expected = Object.fromEntries(bandPositions(model, ["key-a", "key-b"], order));
+      for (const step of ["compact", "normal", "roomy", "spacious"] as const) {
+        fake.reset();
+        const view = render(<ConnectionGraph model={model} {...p} spacing={step} />);
+        await waitFor(() => expect(fake.layoutCalls).toHaveLength(1));
+        const at = fake.layoutCalls[0]!["positions"] as Record<string, { x: number; y: number }>;
+        for (const [id, pos] of Object.entries(expected)) {
+          expect(Math.abs(at[id]!.x - pos.x), `${step} ${id} x`).toBeLessThanOrEqual(0.5);
+          expect(Math.abs(at[id]!.y - pos.y), `${step} ${id} y`).toBeLessThanOrEqual(0.5);
+        }
+        view.unmount();
+      }
+    });
+
+    it("a spacing change while Band is drawn runs no layout and saves nothing under a spacing key", async () => {
+      const model = sharedModel();
+      const { rerender, unmount } = render(<ConnectionGraph model={model} {...p} />);
+      await waitFor(() => expect(fake.layoutCalls).toHaveLength(1));
+      fake.instances[0]!.emit("layoutstop");
+      rerender(<ConnectionGraph model={model} {...p} spacing="roomy" />);
+      await flush();
+      expect(fake.layoutCalls).toHaveLength(1);
+      fake.instances[0]!.emit("layoutstop");
+      unmount();
+      expect(getSavedLayout("k|shared|band|spacing=roomy")).toBeUndefined();
+      expect(getSavedLayout("k|shared|band")).toBeDefined();
+    });
+  });
 });

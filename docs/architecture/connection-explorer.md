@@ -338,6 +338,40 @@ intersection cannot be taken in either store alone:
 Without `shared`, the neighbourhood response is byte-for-byte what it was: the two new fields are
 left out when empty.
 
+### Layouts and spacing (Features 128 and 129)
+
+Everything about layout happens in the browser; the server returns the same neighbourhood whatever
+the user chooses. Two settings shape the picture, both kept in the page address:
+
+- **Layout** (`layout=band`, shared view only). Force runs the force simulation (fCoSE). Band is not a
+  simulation: a pure function places the seeds and the shared partners in columns, in the shared
+  order, top-anchored so a partner's position depends only on its place in the order. Adding partners
+  never moves the ones already drawn.
+- **Spacing** (`spacing=compact|roomy|spacious`, Force only). One factor *f* (0.7, 1.6 or 2.5; Normal
+  is 1) scales Force's target edge length and node separation by *f*, and its node repulsion by *f²*.
+  Repulsion weakens with the square of distance, so scaling it by *f* alone stretched the edges but
+  left neighbouring nodes as close as before. The factors were measured on the app's own canvas, with
+  its node sizes, so a 200-partner graph spreads at least 1.3 times at Roomy and 1.8 times at Spacious.
+
+Three decisions keep spacing from disturbing what the user is reading:
+
+- **A change re-spaces the picture on screen.** Positions are first scaled about the centre of every
+  drawn node by the ratio of the new factor to the old, then fCoSE refines them without
+  randomizing, and the view fits. Running fCoSE alone from the current picture under-spread a dense
+  graph, and a fresh layout would reshuffle it (a one-seed fresh layout is randomized). With two seeds,
+  the seeds are pinned where the scaling puts them, so they keep their sides.
+- **Spacing is not part of a view's identity.** In a two-seed view, a change of view key means
+  another view, which is laid out fresh. Spacing is therefore kept out of that key, and enters only
+  the key under which an arrangement is remembered: the view key at Normal and in Band (so
+  arrangements remembered before Feature 129 still restore), the view key plus the step otherwise.
+  Each step keeps its own arrangement, and the cache holds 16 of them.
+- **Remember what is drawn, not what is requested.** An arrangement is saved under the key of the
+  layout that produced it, read from what was last laid out, never from the props of a render that
+  has not been laid out yet. Band is exempt from spacing only while Band is actually drawn, not
+  merely chosen. Both rules came from review: saving under the requested key let a Normal picture
+  be stored as the Roomy one, and exempting Band when merely chosen ignored spacing on the Force
+  graph drawn in its place.
+
 ## Where the graph runs: dev vs production
 
 The two surfaces read two different Neo4j instances, and conflating them is the easy mistake:

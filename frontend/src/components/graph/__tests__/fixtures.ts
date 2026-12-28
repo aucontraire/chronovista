@@ -203,6 +203,7 @@ export function fixtureSubgraph(neighbors = 10, totalAvailable = neighbors): Gra
 
 // --- Feature 127: shared partners of two seeds -------------------------------
 import type { ProximityLayerSummary, ProximityEdgeDetail, SharedPartner, SharedSummary } from "../../../api/graph";
+import type { SpacingStep } from "../ConnectionGraph";
 
 /** A proximity edge between a seed's key and a partner's key. */
 export function proximityEdgeFixture(
@@ -293,4 +294,6 @@ export const PANEL_STATE = {
   onSharedChange: () => {},
   layout: "force" as "force" | "band",
   onLayoutChange: () => {},
+  spacing: "normal" as SpacingStep,
+  onSpacingChange: () => {},
 };

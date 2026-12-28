@@ -12,7 +12,7 @@ import { ExplorePanel } from "../ExplorePanel";
 import { clearSavedLayouts, getSavedLayout } from "../graphLayoutCache";
 import { fake } from "./fakeCytoscape";
 import { A_ID, B_ID, PANEL_STATE, fixtureSubgraph, sharedPartnerFixture, sharedSubgraphFixture } from "./fixtures";
-import type { SharedPartner } from "../../../api/graph";
+import type { EdgeLayer, SharedPartner } from "../../../api/graph";
 
 const graphProps: Record<string, unknown>[] = [];
 vi.mock("../ConnectionGraph", async (importOriginal) => {
@@ -399,3 +399,232 @@ describe("the Layout menu (Feature 128)", () => {
     });
   });
 });
+
+describe("the Spacing control (Feature 129)", () => {
+  const SEEDS_3 = [A_ID, B_ID, "33333333-3333-4333-8333-333333333333"];
+  const last = () => graphProps.at(-1)!;
+  const view = (
+    o: {
+      shared?: boolean;
+      layout?: "force" | "band";
+      spacing?: "compact" | "normal" | "roomy" | "spacious";
+      onSpacingChange?: (s: never) => void;
+      layers?: ReadonlySet<EdgeLayer>;
+      seeds?: string[];
+      proximityOn?: boolean;
+    } = {},
+  ) => (
+    <ExplorePanel
+      {...PANEL_STATE}
+      layers={o.layers ?? PANEL_STATE.layers}
+      shared={o.shared ?? false}
+      layout={o.layout ?? "force"}
+      spacing={o.spacing ?? "normal"}
+      onSpacingChange={(o.onSpacingChange ?? vi.fn()) as never}
+      proximityOn={o.proximityOn ?? false}
+      onProximityOnChange={vi.fn()}
+      onProximityChange={vi.fn()}
+      seeds={o.seeds ?? [A_ID, B_ID]}
+    />
+  );
+  const spacing = () => screen.queryByLabelText("Spacing") as HTMLSelectElement | null;
+  const rowOf = (el: HTMLElement) => el.closest('[data-testid="spacing-control"]') as HTMLElement;
+  beforeEach(() => {
+    fake.reset();
+    clearSavedLayouts();
+    hookMock.mockReset();
+    graphProps.length = 0;
+    vi.stubGlobal("ResizeObserver", class { observe() {} disconnect() {} });
+    vi.stubGlobal("matchMedia", (q: string) => ({ matches: false, media: q, addEventListener() {}, removeEventListener() {} }));
+  });
+  afterEach(() => vi.unstubAllGlobals());
+
+  it("hands the graph the spacing it is given", () => {
+    hookMock.mockReturnValue(result({ subgraph: fixtureSubgraph(4) }));
+    const { rerender } = render(view({ spacing: "roomy" }));
+    expect(last()["spacing"]).toBe("roomy");
+    rerender(view({ spacing: "compact" }));
+    expect(last()["spacing"]).toBe("compact");
+  });
+
+  it("reports a choice, and shows the value it is given", () => {
+    hookMock.mockReturnValue(result({ subgraph: fixtureSubgraph(4) }));
+    const onSpacingChange = vi.fn();
+    render(view({ spacing: "roomy", onSpacingChange }));
+    expect(spacing()).toHaveValue("roomy");
+    fireEvent.change(spacing()!, { target: { value: "spacious" } });
+    expect(onSpacingChange).toHaveBeenCalledWith("spacious");
+  });
+
+  describe("in the shared view", () => {
+    it("sits in the Layout group right after Layout while Layout reads Force", () => {
+      hookMock.mockReturnValue(result({ subgraph: sharedSubgraphFixture(3) }));
+      render(view({ shared: true, layout: "force", spacing: "roomy" }));
+      const layout = screen.getByLabelText("Layout");
+      expect(spacing()).toHaveValue("roomy");
+      const group = layout.closest('[data-testid="shared-control"]')!;
+      expect(group.contains(spacing())).toBe(true);
+      expect(layout.compareDocumentPosition(spacing()!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+      // Nothing focusable sits between the two.
+      const stops = [...group.querySelectorAll("select, input, button")];
+      expect(stops.indexOf(spacing()!)).toBe(stops.indexOf(layout) + 1);
+    });
+
+    it("is hidden while Layout reads Band, and back with its value on Force", () => {
+      hookMock.mockReturnValue(result({ subgraph: sharedSubgraphFixture(3) }));
+      const { rerender } = render(view({ shared: true, layout: "band", spacing: "roomy" }));
+      expect(screen.getByLabelText("Layout")).toBeInTheDocument();
+      expect(spacing()).toBeNull();
+      rerender(view({ shared: true, layout: "force", spacing: "roomy" }));
+      expect(spacing()).toHaveValue("roomy");
+    });
+
+    it("follows the Layout select's value, not what is drawn", () => {
+      // Band is chosen but the data on screen is not the shared view, so Force is drawn.
+      hookMock.mockReturnValue(result({ subgraph: fixtureSubgraph(3), isPlaceholderData: true }));
+      const { rerender } = render(view({ shared: true, layout: "band" }));
+      expect(last()["layout"]).toBe("force");
+      expect(spacing()).toBeNull();
+      // Force chosen while Band data is drawn.
+      hookMock.mockReturnValue(result({ subgraph: sharedSubgraphFixture(3) }));
+      rerender(view({ shared: true, layout: "band" }));
+      expect(last()["layout"]).toBe("band");
+      rerender(view({ shared: true, layout: "force" }));
+      expect(spacing()).not.toBeNull();
+    });
+
+    it("passes the remembered spacing to the graph when Force is chosen again from Band", () => {
+      hookMock.mockReturnValue(result({ subgraph: sharedSubgraphFixture(3) }));
+      const { rerender } = render(view({ shared: true, layout: "band", spacing: "roomy" }));
+      rerender(view({ shared: true, layout: "force", spacing: "roomy" }));
+      expect(last()["layout"]).toBe("force");
+      expect(last()["spacing"]).toBe("roomy");
+    });
+  });
+
+  describe("outside the shared view, as its own row", () => {
+    it("one seed: after the layer controls", () => {
+      hookMock.mockReturnValue(result({ subgraph: fixtureSubgraph(4) }));
+      render(view({ seeds: [A_ID] }));
+      const row = rowOf(spacing()!);
+      expect(row.previousElementSibling?.textContent).toContain("Verified");
+      expect(screen.queryByTestId("shared-control")).toBeNull();
+    });
+
+    it("several seeds: after the layer controls", () => {
+      hookMock.mockReturnValue(result({ subgraph: fixtureSubgraph(4) }));
+      render(view({ seeds: SEEDS_3 }));
+      expect(spacing()).not.toBeNull();
+      expect(screen.queryByTestId("shared-control")).toBeNull();
+      expect(rowOf(spacing()!).previousElementSibling).not.toBeNull();
+    });
+
+    it("two seeds with the shared view off: directly after the shared-view control, with no Layout menu", () => {
+      hookMock.mockReturnValue(result({ subgraph: fixtureSubgraph(4) }));
+      render(view({ shared: false }));
+      expect(screen.queryByLabelText("Layout")).toBeNull();
+      expect(rowOf(spacing()!).previousElementSibling).toBe(screen.getByTestId("shared-control"));
+      expect(screen.getByTestId("shared-control").contains(spacing())).toBe(false);
+    });
+
+    it("is not repeated: one Spacing select in every view", () => {
+      hookMock.mockReturnValue(result({ subgraph: sharedSubgraphFixture(3) }));
+      render(view({ shared: true }));
+      expect(screen.getAllByLabelText("Spacing")).toHaveLength(1);
+    });
+  });
+
+  describe("keeps up with the value it is given", () => {
+    it("follows a changed prop in its own row (the panel stays mounted)", () => {
+      hookMock.mockReturnValue(result({ subgraph: fixtureSubgraph(4) }));
+      const { rerender } = render(view({ spacing: "roomy" }));
+      expect(spacing()).toHaveValue("roomy");
+      rerender(view({ spacing: "compact" }));
+      expect(spacing()).toHaveValue("compact");
+    });
+
+    it("follows a changed prop in the shared view's group", () => {
+      hookMock.mockReturnValue(result({ subgraph: sharedSubgraphFixture(3) }));
+      const { rerender } = render(view({ shared: true, spacing: "roomy" }));
+      expect(spacing()).toHaveValue("roomy");
+      rerender(view({ shared: true, spacing: "compact" }));
+      expect(spacing()).toHaveValue("compact");
+    });
+  });
+
+  it("is placed after the proximity controls too", () => {
+    hookMock.mockReturnValue(result({ subgraph: fixtureSubgraph(4) }));
+    render(view({ seeds: [A_ID], proximityOn: true }));
+    const proximity = screen.getByTestId("proximity-controls");
+    expect(rowOf(spacing()!).previousElementSibling).toBe(proximity);
+  });
+
+  it.each([
+    ["one seed", [A_ID]],
+    ["three seeds", SEEDS_3],
+  ])("with shared on but %s, is its own row and there is no Layout menu", (_name, seeds) => {
+    hookMock.mockReturnValue(result({ subgraph: fixtureSubgraph(4) }));
+    render(view({ shared: true, seeds }));
+    expect(screen.queryByLabelText("Layout")).toBeNull();
+    expect(spacing()).not.toBeNull();
+  });
+
+  it("carries the focus ring, the border colour and the stacking classes", () => {
+    hookMock.mockReturnValue(result({ subgraph: fixtureSubgraph(4) }));
+    render(view());
+    expect(spacing()!.className).toContain("focus-visible:ring-2");
+    expect(spacing()!.className).toContain("border-slate-500");
+    const row = spacing()!.parentElement!;
+    expect(row.className).toContain("flex-col");
+    expect(row.className).toContain("sm:flex-row");
+    expect(row.className).toContain("sm:items-center");
+  });
+
+  describe("with no graph to lay out", () => {
+    it("is shown with no edge layer on", () => {
+      hookMock.mockReturnValue(result({}));
+      render(view({ layers: new Set<EdgeLayer>() }));
+      expect(screen.getByTestId("explore-no-layers")).toBeInTheDocument();
+      expect(spacing()).not.toBeNull();
+    });
+
+    it("is shown while loading", () => {
+      hookMock.mockReturnValue(result({ isLoading: true }));
+      render(view());
+      expect(screen.getByTestId("explore-loading")).toBeInTheDocument();
+      expect(spacing()).not.toBeNull();
+    });
+
+    it("is shown after an error", () => {
+      hookMock.mockReturnValue(result({ failure: { kind: "error" } }));
+      render(view());
+      expect(spacing()).not.toBeNull();
+    });
+
+    it("is shown, in the group, in the shared view while loading", () => {
+      hookMock.mockReturnValue(result({ isLoading: true }));
+      render(view({ shared: true }));
+      expect(screen.getByTestId("shared-control").contains(spacing())).toBe(true);
+    });
+  });
+
+  it("is in the maximized toolbar, after the shared-view control", () => {
+    hookMock.mockReturnValue(result({ subgraph: fixtureSubgraph(4) }));
+    render(view());
+    fireEvent.click(screen.getByRole("button", { name: "Maximize graph" }));
+    const toolbar = screen.getByRole("toolbar", { name: "Graph controls" });
+    expect(within(toolbar).getByLabelText("Spacing")).toBeInTheDocument();
+    expect(screen.getAllByLabelText("Spacing")).toHaveLength(1);
+    expect(rowOf(spacing()!).previousElementSibling).toBe(within(toolbar).getByTestId("shared-control"));
+  });
+
+  it("is in the maximized toolbar's Layout group in the shared view", () => {
+    hookMock.mockReturnValue(result({ subgraph: sharedSubgraphFixture(3) }));
+    render(view({ shared: true }));
+    fireEvent.click(screen.getByRole("button", { name: "Maximize graph" }));
+    const toolbar = screen.getByRole("toolbar", { name: "Graph controls" });
+    expect(within(toolbar).getByLabelText("Spacing")).toBeInTheDocument();
+    expect(within(toolbar).getByTestId("shared-control").contains(spacing())).toBe(true);
+  });
+});
+

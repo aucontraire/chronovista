@@ -261,8 +261,10 @@ describe("ConnectionExplorerPage", () => {
         [
           "enabled",
           "layers",
+          "layout",
           "maxCategorySize",
           "onLayersChange",
+          "onLayoutChange",
           "onProximityChange",
           "onProximityOnChange",
           "onSharedChange",

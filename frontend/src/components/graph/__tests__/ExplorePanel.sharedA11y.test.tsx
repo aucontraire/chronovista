@@ -5,9 +5,11 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { fireEvent, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { axe } from "jest-axe";
 
 import { ExplorePanel } from "../ExplorePanel";
-import { A_ID, B_ID, PANEL_STATE, sharedPartnerFixture, sharedSubgraphFixture } from "./fixtures";
+import { StatefulPanel } from "./StatefulPanel";
+import { A_ID, B_ID, PANEL_STATE, fixtureSubgraph, sharedPartnerFixture, sharedSubgraphFixture } from "./fixtures";
 
 const hookMock = vi.fn();
 vi.mock("../../../hooks/useNeighborhood", async (importOriginal) => ({
@@ -24,9 +26,13 @@ vi.mock("../../../hooks/useSharedPartners", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../../../hooks/useSharedPartners")>()),
   useSharedPartners: (...args: unknown[]) => listHook(...args),
 }));
+const graphProps: Record<string, unknown>[] = [];
 vi.mock("../ConnectionGraph", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../ConnectionGraph")>()),
-  ConnectionGraph: () => <div data-testid="connection-graph" />,
+  ConnectionGraph: (props: Record<string, unknown>) => {
+    graphProps.push(props);
+    return <div data-testid="connection-graph" />;
+  },
 }));
 
 const result = (overrides: Record<string, unknown> = {}) => ({
@@ -177,5 +183,189 @@ describe("shared view accessibility", () => {
     expect(screen.getByRole("list", { name: "Partners shared by both seeds" })).toHaveAccessibleDescription(
       "Ordered by the weaker of the two transcript connections, then by relationship kind.",
     );
+  });
+
+  describe("the Layout menu (Feature 128)", () => {
+    const withLayout = (layout: "force" | "band", onLayoutChange = vi.fn(), shared = true) => (
+      <ExplorePanel
+        {...PANEL_STATE}
+        shared={shared}
+        layout={layout}
+        onLayoutChange={onLayoutChange}
+        proximityOn={false}
+        onProximityOnChange={vi.fn()}
+        onProximityChange={vi.fn()}
+        seeds={[A_ID, B_ID]}
+        onShowEvidence={vi.fn()}
+      />
+    );
+    const select = () => screen.getByRole("combobox", { name: "Layout" }) as HTMLSelectElement;
+    const liveText = () =>
+      [...document.querySelectorAll('[role="status"], [aria-live]')].map((n) => n.textContent);
+    beforeEach(() => {
+      graphProps.length = 0;
+    });
+
+    it("is named Layout, exposes its value, is reached by Tab and changed from the keyboard", async () => {
+      hookMock.mockReturnValue(result({ subgraph: sharedSubgraphFixture(2) }));
+      const onLayoutChange = vi.fn();
+      const user = userEvent.setup();
+      render(withLayout("force", onLayoutChange));
+      expect(select()).toHaveDisplayValue("Force");
+      for (let i = 0; i < 15 && document.activeElement !== select(); i++) await user.tab();
+      expect(select()).toHaveFocus();
+      await user.selectOptions(select(), "band");
+      expect(onLayoutChange).toHaveBeenCalledWith("band");
+    });
+
+    const stateful = () => (
+      <StatefulPanel initialShared proximityOn={false} onProximityOnChange={vi.fn()} onProximityChange={vi.fn()} seeds={[A_ID, B_ID]} onShowEvidence={vi.fn()} />
+    );
+
+    it("says nothing in any live region when the layout is chosen from the select", async () => {
+      hookMock.mockReturnValue(result({ subgraph: sharedSubgraphFixture(2) }));
+      const user = userEvent.setup();
+      render(stateful());
+      const before = liveText();
+      expect(before.some((t) => t?.includes("2 partners shared by both"))).toBe(true);
+      await user.selectOptions(select(), "band");
+      expect(select()).toHaveDisplayValue("Band");
+      expect(liveText()).toEqual(before);
+    });
+
+    it("asks for nothing when the layout is chosen from the select", async () => {
+      const refetch = vi.fn();
+      hookMock.mockReturnValue(result({ subgraph: sharedSubgraphFixture(2), refetch }));
+      const listRefetch = vi.fn();
+      listHook.mockReturnValue({ page: undefined, isLoading: true, isPlaceholderData: false, isError: false, refetch: listRefetch });
+      const user = userEvent.setup();
+      render(stateful());
+      const request = JSON.stringify(hookMock.mock.calls.at(-1));
+      const calls = hookMock.mock.calls.length;
+      await user.selectOptions(select(), "band");
+      expect(select()).toHaveDisplayValue("Band");
+      expect(refetch).not.toHaveBeenCalled();
+      expect(listRefetch).not.toHaveBeenCalled();
+      // Every query call after the change carries the arguments it had before it.
+      for (const call of hookMock.mock.calls.slice(calls - 1)) expect(JSON.stringify(call)).toBe(request);
+    });
+
+    it("can be changed while placeholder data shows, and applies once the shared data settles", async () => {
+      hookMock.mockReturnValue(result({ subgraph: fixtureSubgraph(3), isPlaceholderData: true }));
+      const user = userEvent.setup();
+      const { rerender } = render(stateful());
+      expect(select()).toBeEnabled();
+      await user.selectOptions(select(), "band");
+      expect(select()).toHaveDisplayValue("Band");
+      expect(graphProps.at(-1)!["layout"]).toBe("force");
+      hookMock.mockReturnValue(result({ subgraph: sharedSubgraphFixture(2) }));
+      rerender(stateful());
+      expect(select()).toHaveDisplayValue("Band");
+      expect(graphProps.at(-1)!["layout"]).toBe("band");
+    });
+
+    it("is the next stop after the shared toggle, below it and its help text", async () => {
+      hookMock.mockReturnValue(result({ subgraph: sharedSubgraphFixture(2) }));
+      const user = userEvent.setup();
+      render(stateful());
+      const box = screen.getByRole("checkbox", { name: "Only partners shared by both seeds" });
+      box.focus();
+      await user.tab();
+      expect(select()).toHaveFocus();
+      const help = document.getElementById("shared-help")!;
+      expect(box.compareDocumentPosition(help) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+      expect(help.compareDocumentPosition(select()) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    });
+
+    it("describes the select, and describes the graph as columns only when Band is applied", () => {
+      hookMock.mockReturnValue(result({ subgraph: sharedSubgraphFixture(2) }));
+      const { rerender } = render(withLayout("force"));
+      expect(select()).toHaveAccessibleDescription("Band lines the shared partners up in columns, in the order of the list.");
+      const force = String(graphProps.at(-1)!["summary"]);
+      expect(force).not.toContain("Arranged in columns");
+      const live = liveText();
+      rerender(withLayout("band"));
+      const band = String(graphProps.at(-1)!["summary"]);
+      expect(band).toBe(`${force} Arranged in columns, in the order of the Shared partners list.`);
+      expect(liveText()).toEqual(live);
+      // Band asked for but the data on screen is not the shared view: still the Force wording.
+      hookMock.mockReturnValue(result({ subgraph: fixtureSubgraph(3), isPlaceholderData: true }));
+      rerender(withLayout("band"));
+      expect(String(graphProps.at(-1)!["summary"])).not.toContain("Arranged in columns");
+    });
+
+    it("gives the select a generated id, not a fixed one", () => {
+      hookMock.mockReturnValue(result({ subgraph: sharedSubgraphFixture(2) }));
+      render(withLayout("force"));
+      expect(select().id).not.toBe("explore-layout");
+      expect(select().id).not.toBe("");
+      expect(screen.getByText("Layout", { selector: "label" })).toHaveAttribute("for", select().id);
+    });
+
+    it("draws the select's border dark enough to see", () => {
+      hookMock.mockReturnValue(result({ subgraph: sharedSubgraphFixture(2) }));
+      render(withLayout("force"));
+      expect(select().className).toContain("border-slate-500");
+    });
+
+    it("is in the maximized toolbar, with its value", async () => {
+      hookMock.mockReturnValue(result({ subgraph: sharedSubgraphFixture(2) }));
+      const user = userEvent.setup();
+      render(withLayout("band"));
+      await user.click(screen.getByRole("button", { name: "Maximize graph" }));
+      const dialog = screen.getByRole("dialog", { name: /maximized/i });
+      expect(within(dialog).getByRole("combobox", { name: "Layout" })).toHaveDisplayValue("Band");
+    });
+
+    it("has no axe violations with the menu in the shared view", async () => {
+      hookMock.mockReturnValue(result({ subgraph: sharedSubgraphFixture(2) }));
+      const { container } = render(withLayout("band"));
+      expect(await axe(container, { rules: { "color-contrast": { enabled: false }, region: { enabled: false } } })).toHaveNoViolations();
+    });
+
+    it("stacks the label above the select below 640 px, with the toggle's focus ring", () => {
+      hookMock.mockReturnValue(result({ subgraph: sharedSubgraphFixture(2) }));
+      render(withLayout("force"));
+      const row = select().parentElement!;
+      expect(row.className).toContain("flex-col");
+      expect(row.className).toContain("sm:flex-row");
+      expect(select().className).toContain("focus-visible:ring-2");
+      expect(screen.getByText("Layout", { selector: "label" })).toHaveAttribute("for", select().id);
+    });
+
+    it("asks for nothing when the layout changes", () => {
+      hookMock.mockReturnValue(result({ subgraph: sharedSubgraphFixture(2) }));
+      listHook.mockReturnValue({ page: undefined, isLoading: true, isPlaceholderData: false, isError: false, refetch: vi.fn() });
+      const { rerender } = render(withLayout("force"));
+      const request = JSON.stringify(hookMock.mock.calls.at(-1));
+      rerender(withLayout("band"));
+      expect(JSON.stringify(hookMock.mock.calls.at(-1))).toBe(request);
+    });
+
+    it("applies a choice made while placeholder data shows once the shared data settles", () => {
+      hookMock.mockReturnValue(result({ subgraph: fixtureSubgraph(3), isPlaceholderData: true }));
+      const { rerender } = render(withLayout("force"));
+      rerender(withLayout("band"));
+      expect(select()).toHaveDisplayValue("Band");
+      expect(graphProps.at(-1)!["layout"]).toBe("force");
+      hookMock.mockReturnValue(result({ subgraph: sharedSubgraphFixture(2) }));
+      rerender(withLayout("band"));
+      expect(graphProps.at(-1)!["layout"]).toBe("band");
+      expect(graphProps.at(-1)!["bandOrder"]).toEqual(["key-p0", "key-p1"]);
+    });
+
+    it("keeps its value when the shared read fails, and lays the band out from the data after a retry", () => {
+      const refetch = vi.fn();
+      hookMock.mockReturnValue(result({ failure: { kind: "error" }, refetch }));
+      const { rerender } = render(withLayout("band"));
+      expect(screen.getByTestId("shared-unavailable")).toBeInTheDocument();
+      expect(select()).toHaveDisplayValue("Band");
+      expect(graphProps.at(-1)?.["layout"] ?? "force").toBe("force");
+      hookMock.mockReturnValue(result({ subgraph: sharedSubgraphFixture(3) }));
+      rerender(withLayout("band"));
+      expect(select()).toHaveDisplayValue("Band");
+      expect(graphProps.at(-1)!["layout"]).toBe("band");
+      expect(graphProps.at(-1)!["bandOrder"]).toEqual(["key-p0", "key-p1", "key-p2"]);
+    });
   });
 });

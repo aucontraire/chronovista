@@ -5,13 +5,14 @@
  */
 
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { fireEvent, render, screen } from "@testing-library/react";
+import { act, fireEvent, render, screen } from "@testing-library/react";
 import {
   MemoryRouter,
   RouterProvider,
   ScrollRestoration,
   createMemoryRouter,
   useLocation,
+  useNavigationType,
 } from "react-router-dom";
 
 import type { EdgeLayer } from "../../api/graph";
@@ -25,10 +26,12 @@ vi.mock("../../hooks/useConnection", () => ({
     health: { status: "complete", servable: true, loaded_at: null, declared_layers: [] },
     isLoading: false,
   }),
-  useGraphPresence: () => ({ present: new Set<string>(), isLoading: false }),
+  useGraphPresence: () => ({ present: new Set<string>([PICKED_ID]), isLoading: false }),
 }));
+const PICKED_ID = "55555555-5555-4555-8555-555555555555";
+const searchMock = vi.fn();
 vi.mock("../../hooks/useEntitySearch", () => ({
-  useEntitySearch: () => ({ entities: [], isLoading: false, isFetched: false, isError: false, isBelowMinChars: true }),
+  useEntitySearch: (text: string) => searchMock(text),
 }));
 vi.mock("../../hooks/useEntityDetail", () => ({
   useEntityDetail: () => ({ entityDetail: undefined, aliasNames: [], isLoading: false }),
@@ -41,7 +44,14 @@ interface PanelProps {
   onLayersChange: (next: ReadonlySet<EdgeLayer>) => void;
   shared: boolean;
   onSharedChange: (on: boolean) => void;
+  layout: "force" | "band";
+  onLayoutChange: (next: "force" | "band") => void;
+  onProximityOnChange: (on: boolean) => void;
+  onProximityChange: (next: { window: number; minVideos: number; maxVideos: number | null; excludeRelated: boolean; hideReviewed: boolean }) => void;
+  onShowEvidence: (a: string, b: string) => void;
 }
+const PARTNER_A = "33333333-3333-4333-8333-333333333333";
+const PARTNER_B = "44444444-4444-4444-8444-444444444444";
 const panelProps = vi.fn();
 vi.mock("../../components/graph/ExplorePanel", () => ({
   ExplorePanel: (props: PanelProps) => {
@@ -50,6 +60,18 @@ vi.mock("../../components/graph/ExplorePanel", () => ({
       <div>
         <button type="button" onClick={() => props.onSharedChange(!props.shared)}>
           toggle shared
+        </button>
+        <button type="button" onClick={() => props.onProximityOnChange(true)}>
+          proximity on
+        </button>
+        <button
+          type="button"
+          onClick={() => props.onProximityChange({ window: 120, minVideos: 2, maxVideos: null, excludeRelated: true, hideReviewed: false })}
+        >
+          proximity settings
+        </button>
+        <button type="button" onClick={() => props.onShowEvidence(PARTNER_A, PARTNER_B)}>
+          show evidence
         </button>
         <button type="button" onClick={() => props.onLayersChange(new Set<EdgeLayer>(["verified", "co_occurrence"]))}>
           set layers
@@ -67,7 +89,13 @@ vi.mock("../../components/graph/ExplorePanel", () => ({
 
 function Probe() {
   const { search } = useLocation();
-  return <output data-testid="search">{search}</output>;
+  const type = useNavigationType();
+  return (
+    <>
+      <output data-testid="search">{search}</output>
+      <output data-testid="nav-type">{type}</output>
+    </>
+  );
 }
 const search = () => screen.getByTestId("search").textContent ?? "";
 const latest = () => panelProps.mock.calls.at(-1)![0] as PanelProps;
@@ -85,6 +113,8 @@ const layerList = (l: ReadonlySet<EdgeLayer>) => [...l].sort();
 describe("ConnectionExplorerPage shared view in the address", () => {
   beforeEach(() => {
     panelProps.mockReset();
+    searchMock.mockReset();
+    searchMock.mockReturnValue({ entities: [], isLoading: false, isFetched: false, isError: false, isBelowMinChars: true });
     connectionMock.mockReset();
     connectionMock.mockReturnValue({ connection: undefined, isLoading: false, failure: null, refetch: vi.fn() });
   });
@@ -176,5 +206,99 @@ describe("ConnectionExplorerPage shared view in the address", () => {
   it("passes the seeds in address order", () => {
     renderAt(`/connections?a=${B_ID}&b=${A_ID}&mode=explore`);
     expect(latest().seeds).toEqual([B_ID, A_ID]);
+  });
+
+  describe("the layout in the address", () => {
+    it("passes band only for layout=band, and force otherwise", () => {
+      renderAt(`${base}&shared=1&layout=band`);
+      expect(latest().layout).toBe("band");
+      renderAt(`${base}&shared=1&layout=junk`);
+      expect(latest().layout).toBe("force");
+      renderAt(`${base}&shared=1`);
+      expect(latest().layout).toBe("force");
+    });
+
+    it("keeps passing band when the shared control is turned off, so the panel decides from its data", () => {
+      renderAt(`${base}&shared=1&layout=band`);
+      fireEvent.click(screen.getByRole("button", { name: "toggle shared" }));
+      expect(search()).not.toContain("shared");
+      expect(search()).toContain("layout=band");
+      expect(latest().shared).toBe(false);
+      expect(latest().layout).toBe("band");
+    });
+
+    it("writes and removes layout, replacing the history entry each time", () => {
+      renderAt(`${base}&shared=1`);
+      expect(screen.getByTestId("nav-type").textContent).toBe("POP");
+      act(() => latest().onLayoutChange("band"));
+      expect(search()).toContain("layout=band");
+      expect(screen.getByTestId("nav-type").textContent).toBe("REPLACE");
+      act(() => latest().onLayoutChange("force"));
+      expect(search()).not.toContain("layout");
+      expect(screen.getByTestId("nav-type").textContent).toBe("REPLACE");
+    });
+
+    it("keeps layout=band in the address while the shared view is off, and uses it again when it is turned on", () => {
+      renderAt(`${base}&layout=band`);
+      expect(latest().shared).toBe(false);
+      expect(search()).toContain("layout=band");
+      fireEvent.click(screen.getByRole("button", { name: "toggle shared" }));
+      expect(search()).toContain("shared=1");
+      expect(search()).toContain("layout=band");
+      expect(latest().shared).toBe(true);
+      expect(latest().layout).toBe("band");
+    });
+
+    it("does not make the shared view of one seed", () => {
+      renderAt(`/connections?a=${A_ID}&mode=explore&shared=1&layout=band`);
+      expect(latest().shared).toBe(false);
+      expect(search()).toContain("layout=band");
+    });
+
+    it("selecting a new entity as a seed clears shared and layout too", () => {
+      searchMock.mockReturnValue({
+        entities: [{ entity_id: PICKED_ID, canonical_name: "Placeholder Entity" }],
+        isLoading: false, isFetched: true, isError: false, isBelowMinChars: false,
+      });
+      renderAt(`/connections?b=${B_ID}&mode=explore&shared=1&layout=band`);
+      fireEvent.change(screen.getByLabelText("Entity A"), { target: { value: "pl" } });
+      fireEvent.click(screen.getByRole("button", { name: "Placeholder Entity" }));
+      expect(search()).toContain(`a=${PICKED_ID}`);
+      expect(search()).not.toContain("shared");
+      expect(search()).not.toContain("layout");
+    });
+
+    it("keeps layout=band through every other address writer", () => {
+      const keeps = (label: string, act: () => void, from = `${base}&shared=1&layout=band`) => {
+        const { unmount } = renderAt(from);
+        act();
+        expect(search(), label).toContain("layout=band");
+        unmount();
+      };
+      keeps("mode to Connect", () => fireEvent.click(screen.getByRole("radio", { name: "Connect" })));
+      keeps("mode to Explore", () => fireEvent.click(screen.getByRole("radio", { name: "Explore" })), `/connections?a=${A_ID}&b=${B_ID}&shared=1&layout=band`);
+      keeps("proximity on", () => fireEvent.click(screen.getByRole("button", { name: "proximity on" })));
+      keeps("proximity settings", () => fireEvent.click(screen.getByRole("button", { name: "proximity settings" })));
+      keeps("layers", () => fireEvent.click(screen.getByRole("button", { name: "set layers" })));
+      keeps("evidence for a pair", () => fireEvent.click(screen.getByRole("button", { name: "show evidence" })));
+      keeps(
+        "the selected pair's evidence",
+        () => fireEvent.click(screen.getByRole("button", { name: "Show the selected pair instead" })),
+        `${base}&shared=1&layout=band&ea=${PARTNER_A}&eb=${PARTNER_B}`,
+      );
+    });
+
+    it("replaces the history entry for the shared control, as for the layout", () => {
+      renderAt(`${base}&shared=1`);
+      fireEvent.click(screen.getByRole("button", { name: "toggle shared" }));
+      expect(screen.getByTestId("nav-type").textContent).toBe("REPLACE");
+    });
+
+    it.each(["Change Entity A", "Change Entity B"])("removes shared and layout when a seed changes (%s)", (name) => {
+      renderAt(`${base}&shared=1&layout=band`);
+      fireEvent.click(screen.getByRole("button", { name }));
+      expect(search()).not.toContain("shared");
+      expect(search()).not.toContain("layout");
+    });
   });
 });

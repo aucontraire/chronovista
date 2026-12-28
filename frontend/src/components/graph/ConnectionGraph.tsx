@@ -272,6 +272,14 @@ interface ConnectionGraphProps {
    * show only on hover or selection. The table keeps every edge and its label.
    */
   sharedView?: boolean;
+  /**
+   * Feature 128: "band" places the two seeds and the shared partners by `bandPositions` instead of
+   * running the force layout. Honoured only with `sharedView`, `seedOrder` and both seeds drawn;
+   * otherwise (and by default) Force, exactly as before.
+   */
+  layout?: "force" | "band";
+  /** Node keys in band order (the shared order the server returns); ignored in Force. */
+  bandOrder?: readonly string[];
 }
 
 let fcoseRegistered = false;
@@ -330,6 +338,146 @@ export function twoSeedStartPositions(
   return positions;
 }
 
+export const BAND_ROWS = 12;
+export const BAND_COLUMN_PITCH = 150;
+export const BAND_ROW_PITCH = 96;
+export const BAND_SEED_GAP = 240;
+
+/** The keys that take a band slot: drawn, not a seed, first occurrence only, in the given order. */
+function bandMembers(
+  model: ConnectionModel,
+  seedKeys: readonly [string, string],
+  bandOrder: readonly string[],
+): string[] {
+  const drawn = new Set(model.nodes.map((n) => n.id));
+  const seen = new Set<string>();
+  const members: string[] = [];
+  for (const key of bandOrder) {
+    if (!drawn.has(key) || key === seedKeys[0] || key === seedKeys[1] || seen.has(key)) continue;
+    seen.add(key);
+    members.push(key);
+  }
+  return members;
+}
+
+/**
+ * Where every drawn node that is neither a seed nor a band member goes: beyond seed one (linked to
+ * it only), beyond seed two (linked to it only), or below the band (any other). A node is linked to
+ * a seed when any model edge joins them, in either direction. Each zone is ordered by node id.
+ */
+function outsideZones(
+  model: ConnectionModel,
+  seedKeys: readonly [string, string],
+  members: ReadonlySet<string>,
+): { left: string[]; right: string[]; below: string[] } {
+  const [one, two] = seedKeys;
+  const toOne = new Set<string>();
+  const toTwo = new Set<string>();
+  for (const e of model.edges) {
+    if (e.source === one) toOne.add(e.target);
+    if (e.target === one) toOne.add(e.source);
+    if (e.source === two) toTwo.add(e.target);
+    if (e.target === two) toTwo.add(e.source);
+  }
+  const left: string[] = [];
+  const right: string[] = [];
+  const below: string[] = [];
+  for (const { id } of model.nodes) {
+    if (id === one || id === two || members.has(id)) continue;
+    const a = toOne.has(id);
+    const b = toTwo.has(id);
+    if (a && !b) left.push(id);
+    else if (b && !a) right.push(id);
+    else below.push(id);
+  }
+  const byId = (x: string, y: string) => (x < y ? -1 : x > y ? 1 : 0);
+  return { left: left.sort(byId), right: right.sort(byId), below: below.sort(byId) };
+}
+
+/**
+ * The Band arrangement (Feature 128): the shared partners in columns between the two seeds, filled
+ * down a column and then across, with every other drawn node outside the band.
+ *
+ * A member's position depends only on its index (x = column * 150, y = row * 96, from the top), so
+ * adding members after it never moves it; the second seed sits one gap after the last column and
+ * moves right when a column opens. Both seeds are level with the middle of the first column.
+ *
+ * `bandOrder` is the shared order the server returns (Feature 127 FR-010: weaker transcript count,
+ * then relationship kind, then name, then id); this function applies no ordering of its own to
+ * members. Keys that are not drawn, repeats and the seeds take no slot. Pure: no canvas, no
+ * randomness, no time.
+ */
+export function bandPositions(
+  model: ConnectionModel,
+  seedKeys: readonly [string, string],
+  bandOrder: readonly string[],
+): Map<string, Point> {
+  const [one, two] = seedKeys;
+  const drawn = new Set(model.nodes.map((n) => n.id));
+  const members = bandMembers(model, seedKeys, bandOrder);
+  const isMember = new Set(members);
+
+  const positions = new Map<string, Point>();
+  const columnCount = Math.ceil(members.length / BAND_ROWS);
+  // The middle of the first column: where the seeds and the side zones are centred.
+  const middle = members.length > 0 ? ((Math.min(members.length, BAND_ROWS) - 1) / 2) * BAND_ROW_PITCH : 0;
+  let lowest = Number.NEGATIVE_INFINITY;
+  members.forEach((id, i) => {
+    const y = (i % BAND_ROWS) * BAND_ROW_PITCH;
+    lowest = Math.max(lowest, y);
+    positions.set(id, { x: Math.floor(i / BAND_ROWS) * BAND_COLUMN_PITCH, y });
+  });
+
+  const oneX = -BAND_SEED_GAP;
+  const twoX = (members.length > 0 ? (columnCount - 1) * BAND_COLUMN_PITCH : 0) + BAND_SEED_GAP;
+  if (drawn.has(one)) positions.set(one, { x: oneX, y: middle });
+  if (drawn.has(two)) positions.set(two, { x: twoX, y: middle });
+
+  const { left, right, below } = outsideZones(model, seedKeys, isMember);
+
+  const sideColumns = (ids: string[], seedX: number, direction: -1 | 1) => {
+    ids.forEach((id, i) => {
+      const column = Math.floor(i / BAND_ROWS);
+      const inColumn = Math.min(BAND_ROWS, ids.length - column * BAND_ROWS);
+      const y = middle + ((i % BAND_ROWS) - (inColumn - 1) / 2) * BAND_ROW_PITCH;
+      lowest = Math.max(lowest, y);
+      positions.set(id, { x: seedX + direction * (column + 1) * BAND_COLUMN_PITCH, y });
+    });
+  };
+  sideColumns(left, oneX, -1);
+  sideColumns(right, twoX, 1);
+
+  const firstRowY = (Number.isFinite(lowest) ? lowest : middle) + BAND_ROW_PITCH;
+  const centreX = members.length > 0 ? ((columnCount - 1) * BAND_COLUMN_PITCH) / 2 : 0;
+  below.forEach((id, i) => {
+    const row = Math.floor(i / BAND_ROWS);
+    const inRow = Math.min(BAND_ROWS, below.length - row * BAND_ROWS);
+    positions.set(id, {
+      x: centreX + ((i % BAND_ROWS) - (inRow - 1) / 2) * BAND_COLUMN_PITCH,
+      y: firstRowY + row * BAND_ROW_PITCH,
+    });
+  });
+  return positions;
+}
+
+/**
+ * What the band is made of, as two strings: `order` is the keys that take a slot, in sequence;
+ * `zones` is which outside node is in which zone. Equal shapes mean nothing in the band or around
+ * it needs placing again; a remembered band is restored only when its shape equals the current one.
+ */
+function bandShape(
+  model: ConnectionModel,
+  seedKeys: readonly [string, string],
+  bandOrder: readonly string[],
+): { order: string; zones: string } {
+  const members = bandMembers(model, seedKeys, bandOrder);
+  const { left, right, below } = outsideZones(model, seedKeys, new Set(members));
+  return {
+    order: members.join("\n"),
+    zones: [`L:${left.join("\n")}`, `R:${right.join("\n")}`, `B:${below.join("\n")}`].join("|"),
+  };
+}
+
 // Co-occurrence overlay edges are drawn but excluded from layout, so they do not
 // pull the two poles together and imply a knowledge-base proximity.
 export function layoutOptionsFor(
@@ -374,6 +522,8 @@ export function ConnectionGraph({
   layoutKey,
   seedOrder,
   sharedView = false,
+  layout: layoutChoice = "force",
+  bandOrder,
 }: ConnectionGraphProps) {
   const containerRef = useRef<HTMLDivElement>(null);
   const cyRef = useRef<Core | null>(null);
@@ -390,6 +540,20 @@ export function ConnectionGraph({
   layoutKeyRef.current = layoutKey;
   const seedOrderRef = useRef(seedOrder);
   seedOrderRef.current = seedOrder;
+  const bandOrderRef = useRef(bandOrder);
+  bandOrderRef.current = bandOrder;
+  const bandOn = layoutChoice === "band" && sharedView;
+  // The model effect re-runs when the order changes, even if the drawn nodes did not.
+  const bandOrderKey = bandOn ? (bandOrder ?? []).join("\n") : "";
+  // The band's order as last placed or restored (`bandShape(...).order`), to tell a changed band from an unchanged one.
+  const appliedBandOrderRef = useRef<string | undefined>(undefined);
+  // Which outside nodes were placed in which zone: a node's links can move it with no node added.
+  const appliedBandZonesRef = useRef<string | undefined>(undefined);
+  // What is on screen is a Band (so it is remembered with its order and zones).
+  const bandShownRef = useRef(false);
+  // Band was asked for but could not be applied (a seed is not drawn): what is on screen is the
+  // Force fallback, which must not be remembered as "the band" under the band key.
+  const bandUnappliedRef = useRef(false);
   // The layout key the drawn graph was last laid out under: a changed key is a different view.
   const appliedKeyRef = useRef<string | undefined>(undefined);
   const maximizedRef = useRef(maximized);
@@ -402,7 +566,9 @@ export function ConnectionGraph({
   const rememberLayout = useCallback((forKey?: string) => {
     const cy = cyRef.current;
     const key = forKey ?? layoutKeyRef.current;
-    if (!cy || !key || layoutRunningRef.current || cy.nodes().length === 0) return;
+    if (!cy || !key || layoutRunningRef.current || bandUnappliedRef.current || cy.nodes().length === 0) {
+      return;
+    }
     const positions: Record<string, { x: number; y: number }> = {};
     cy.nodes().forEach((n) => {
       positions[n.id()] = { ...n.position() };
@@ -411,7 +577,22 @@ export function ConnectionGraph({
       positions,
       // A maximized viewport means nothing in the normal-size canvas; re-fit instead.
       viewport: maximizedRef.current ? null : { pan: { ...cy.pan() }, zoom: cy.zoom() },
+      ...(bandShownRef.current && appliedBandOrderRef.current !== undefined && appliedBandZonesRef.current !== undefined
+        ? { band: { order: appliedBandOrderRef.current, zones: appliedBandZonesRef.current } }
+        : {}),
     });
+  }, []);
+  // A stop we initiate makes cytoscape emit `layoutstop` (fCoSE and preset have no stop of their
+  // own), and the layout key has already moved on by then: remembering from that event would save
+  // the old picture under the new key. So a stop of ours remembers nothing.
+  const stoppingRef = useRef(false);
+  const stopLayout = useCallback(() => {
+    stoppingRef.current = true;
+    try {
+      layoutRef.current?.stop();
+    } finally {
+      stoppingRef.current = false;
+    }
   }, []);
   // Mouse-only affordance (the table carries every full name for assistive tech).
   const [hoverName, setHoverName] = useState<{ name: string; x: number; y: number } | null>(null);
@@ -453,7 +634,7 @@ export function ConnectionGraph({
       });
       cy.on("layoutstop", () => {
         layoutRunningRef.current = false;
-        rememberLayout();
+        if (!stoppingRef.current) rememberLayout();
       });
       cy.on("mouseover", "node", (evt) => {
         const rect = container.getBoundingClientRect();
@@ -532,14 +713,14 @@ export function ConnectionGraph({
       if (onDoubleClick) container.removeEventListener("dblclick", onDoubleClick);
       // Before stopping anything: stopping fires layoutstop, and a half-run layout is not worth keeping.
       rememberLayout(); // captures any drag / pan / zoom since the last layout
-      layoutRef.current?.stop();
+      stopLayout();
       layoutRef.current = null;
       cyRef.current?.destroy();
       cyRef.current = null;
       setHoverName(null);
       setCyReady(false);
     };
-  }, [tooLarge, rememberLayout]);
+  }, [tooLarge, rememberLayout, stopLayout]);
 
   // Maximize/exit and "Fit to view": the canvas caches its pixel size, so resize explicitly (the
   // ResizeObserver also fires, but a fit before it would use the stale size), then fit. The same
@@ -601,28 +782,50 @@ export function ConnectionGraph({
     // A re-render can hand us a new model object with identical content. That must not interrupt a
     // layout already in flight: stopping it mid-way freezes nodes at an intermediate (collapsed,
     // line-like) stage, and nothing would restart it.
-    if (added.length === 0 && stale.length === 0) return;
-
-    layoutRef.current?.stop();
-    layoutRunningRef.current = false;
-    // Keep what the owner arranged under the key being left, before its nodes go.
-    if (keyChanged && appliedKeyRef.current) rememberLayout(appliedKeyRef.current);
-    appliedKeyRef.current = layoutKeyRef.current;
-    stale.remove();
-    if (added.length === 0) return;
-    // Two seeds, fresh: every node starts from a position decided by the graph alone.
-    const seedKeys = (() => {
+    // Band, already on screen (Feature 128, US4): the seeds as the band reads them, and whether its
+    // membership or sequence changed since it was last placed.
+    const resolveSeeds = (): [string, string] | null => {
       const order = seedOrderRef.current;
-      if (incremental || !order) return null;
+      if (!order) return null;
       const keyOf = (entityId: string) =>
         next.find((d) => d.group === "nodes" && d.data["entityId"] === entityId)?.data["id"];
       const one = keyOf(order[0]);
       const two = keyOf(order[1]);
-      return typeof one === "string" && typeof two === "string" && one !== two
-        ? ([one, two] as [string, string])
+      return typeof one === "string" && typeof two === "string" && one !== two ? [one, two] : null;
+    };
+    const liveBandSeeds = bandOn && incremental ? resolveSeeds() : null;
+    const liveShape = liveBandSeeds ? bandShape(model, liveBandSeeds, bandOrderRef.current ?? []) : null;
+    const bandOrderChanged = liveShape !== null && liveShape.order !== appliedBandOrderRef.current;
+    const bandZonesChanged = liveShape !== null && liveShape.zones !== appliedBandZonesRef.current;
+    if (added.length === 0 && stale.length === 0 && !bandOrderChanged && !bandZonesChanged) return;
+    // Nodes (not only edges) coming or going.
+    const nodesChanged =
+      added.some((d) => d.group === "nodes") || cy.nodes().toArray().some((n) => !nextIds.has(n.id()));
+
+    // A layout still running has only intermediate positions: nothing to keep from it.
+    const midLayout = layoutRunningRef.current;
+    stopLayout();
+    layoutRunningRef.current = false;
+    // Keep what the owner arranged under the key being left, before its nodes go.
+    if (keyChanged && appliedKeyRef.current && !midLayout) rememberLayout(appliedKeyRef.current);
+    // Another view starts with a clean slate: the band flag below describes the view being laid out.
+    if (appliedKeyRef.current !== layoutKeyRef.current) bandUnappliedRef.current = false;
+    appliedKeyRef.current = layoutKeyRef.current;
+    stale.remove();
+    const bandWork = liveBandSeeds !== null && (bandOrderChanged || bandZonesChanged || nodesChanged);
+    if (added.length === 0 && !bandWork) return;
+    // Two seeds, fresh: every node starts from a position decided by the graph alone.
+    const seedKeys = incremental ? null : resolveSeeds();
+    // Band (Feature 128): every node starts at its band position and a preset layout keeps it there.
+    if (!incremental) bandUnappliedRef.current = bandOn && !seedKeys;
+    const bandSeeds = bandOn ? (incremental ? liveBandSeeds : seedKeys) : null;
+    const bandAt =
+      bandSeeds && (!incremental || bandWork)
+        ? bandPositions(model, bandSeeds, bandOrderRef.current ?? [])
         : null;
-    })();
-    const starts = seedKeys ? twoSeedStartPositions(model, seedKeys) : null;
+    const shape = bandSeeds ? (incremental ? liveShape : bandShape(model, bandSeeds, bandOrderRef.current ?? [])) : null;
+    if (!incremental) bandShownRef.current = bandSeeds !== null;
+    const starts = bandAt ?? (seedKeys ? twoSeedStartPositions(model, seedKeys) : null);
     cy.add(
       starts
         ? added.map((d) => {
@@ -635,14 +838,16 @@ export function ConnectionGraph({
     // not touch the view.
     if (!incremental) cy.resize();
     // A merged edge can come back or change with a filter; edges alone move no node.
-    if (sharedView && incremental && added.every((d) => d.group === "edges")) return;
+    if (sharedView && incremental && !bandWork && added.every((d) => d.group === "edges")) return;
 
     // Same graph coming back (every node has a remembered position): put it back exactly as it
     // was left — a preset layout, no randomized force layout — and skip the fresh layout.
     const saved = !incremental && layoutKeyRef.current ? getSavedLayout(layoutKeyRef.current) : undefined;
     if (
       saved &&
-      added.every((e) => e.group !== "nodes" || saved.positions[String(e.data["id"])] !== undefined)
+      added.every((e) => e.group !== "nodes" || saved.positions[String(e.data["id"])] !== undefined) &&
+      // A remembered band is only the band while its order and outside zones are what they were.
+      (!bandSeeds || (saved.band?.order === shape?.order && saved.band?.zones === shape?.zones))
     ) {
       const restore = cy.elements().layout({
         name: "preset",
@@ -653,7 +858,33 @@ export function ConnectionGraph({
           : { fit: true, padding: 40 }),
       });
       layoutRef.current = restore;
+      // A restored band is the band for the order now in force: a later change is measured from it.
+      if (bandAt) {
+        appliedBandOrderRef.current = shape?.order;
+        appliedBandZonesRef.current = shape?.zones;
+      }
       restore.run();
+      return;
+    }
+
+    if (bandAt) {
+      appliedBandOrderRef.current = shape?.order;
+      appliedBandZonesRef.current = shape?.zones;
+      // A changed band is laid out whole and fitted; an outside-only change moves only the nodes
+      // outside it, and the view stays where it is.
+      const whole = !incremental || bandOrderChanged;
+      // The seeds sit where the band's width puts them, which has not changed.
+      const inOrder = new Set([...(bandOrderRef.current ?? []), ...(bandSeeds ?? [])]);
+      const band = cy.elements().layout({
+        name: "preset",
+        positions: Object.fromEntries(whole ? bandAt : [...bandAt].filter(([id]) => !inOrder.has(id))),
+        animate: !reducedMotionRef.current,
+        animationDuration: 400,
+        fit: whole,
+        padding: 40,
+      });
+      layoutRef.current = band;
+      band.run();
       return;
     }
 
@@ -680,7 +911,7 @@ export function ConnectionGraph({
     );
     layoutRef.current = layout;
     layout.run();
-  }, [model, cyReady, updateMode, rememberLayout, sharedView, mergeHidden]);
+  }, [model, cyReady, updateMode, rememberLayout, stopLayout, sharedView, mergeHidden, bandOn, bandOrderKey, layoutKey]);
 
   // Focus filters: toggle a class, never add/remove, so the arranged layout is untouched.
   useEffect(() => {

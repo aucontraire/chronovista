@@ -7,7 +7,7 @@
  * and the error banner is non-blocking.
  */
 
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
 
 import { DEFAULT_PROXIMITY_REQUEST } from "../../api/graph";
 import type {
@@ -66,6 +66,9 @@ interface ExplorePanelProps {
   /** Feature 127: show only the partners both seeds share. Offered with exactly two distinct seeds. */
   shared: boolean;
   onSharedChange: (on: boolean) => void;
+  /** Feature 128: how the shared view is arranged. The page keeps it in the address. */
+  layout: "force" | "band";
+  onLayoutChange: (next: "force" | "band") => void;
   /**
    * Opens the evidence for a pair of entities (a tapped proximity edge, or a row's button). The
    * owner moves focus to the evidence.
@@ -87,13 +90,20 @@ const SHARED_LAYER_NAMES: Record<EdgeLayer, string> = {
   proximity: "transcript proximity",
 };
 
+const LAYOUT_HELP = "Band lines the shared partners up in columns, in the order of the list.";
+const BAND_SUMMARY = " Arranged in columns, in the order of the Shared partners list.";
 const SHARED_HELP =
   "Shows the two seeds and only the entities, categories and Wikidata items connected to both, on the layers that are on.";
 const SHARED_ORDER = "Ordered by the weaker of the two transcript connections, then by relationship kind.";
 
 const pinKey = (pin: Pin) => `${pin.seedEntityId}|${pin.partner.entity_id}`;
 const NO_PINS: ReadonlyMap<string, Pin> = new Map();
-const NO_SHARED_PINS: ReadonlyMap<string, SharedPartner> = new Map();
+/** A partner added from the shared list, with its place in the shared order when it was added. */
+interface AddedSharedPartner {
+  row: SharedPartner;
+  rank: number;
+}
+const NO_SHARED_PINS: ReadonlyMap<string, AddedSharedPartner> = new Map();
 
 /** The notice for an explored entity whose proximity layer has no partners to draw; null when it has. */
 function proximityStateNotice(summary: ProximityLayerSummary, name: string): string | null {
@@ -229,6 +239,8 @@ export function ExplorePanel({
   onLayersChange,
   shared,
   onSharedChange,
+  layout,
+  onLayoutChange,
   onShowEvidence,
 }: ExplorePanelProps) {
   // Toggling a layer re-queries with the new `edge_types`. The graph is updated in place
@@ -282,7 +294,7 @@ export function ExplorePanel({
     pins: ReadonlyMap<string, Pin>;
     listFor: string | null;
     /** Partners added from the shared list, by node key. */
-    sharedPins: ReadonlyMap<string, SharedPartner>;
+    sharedPins: ReadonlyMap<string, AddedSharedPartner>;
     sharedListOpen: boolean;
   }
   const emptyAdded = (key: string): Added => ({
@@ -304,7 +316,7 @@ export function ExplorePanel({
   const pinList = useMemo(() => [...pins.values()], [pins]);
   // Each added shared partner's transcript sides as the current settings see them (P4): both seeds,
   // whatever it had when added, so turning the layer on later has the answer ready.
-  const sharedPinList = useMemo(() => [...sharedPins.values()], [sharedPins]);
+  const sharedPinList = useMemo(() => [...sharedPins.values()].map((p) => p.row), [sharedPins]);
   const sharedPinPairs = useMemo(
     () =>
       proximityOnNow && sharedActive
@@ -567,6 +579,32 @@ export function ExplorePanel({
     setMaximized(false);
   }
 
+  // The band's order is the server's shared order, from settled data only: while a refetch's
+  // placeholder shows, the last settled order stays, so the band does not move until the new data
+  // settles.
+  const settledBandOrder = useRef<{ pair: string; order: readonly string[] }>({ pair: "", order: [] });
+  // The shared data on screen answers this pair (not the previous one's, shown as a placeholder
+  // while the new pair loads): the request carries the seeds sorted, like `seedKey`.
+  const sharedIsThisPair = Boolean(base?.shared) && [...(base?.shared?.seeds ?? [])].sort().join("|") === seedKey;
+  // The whole order (first page, then the partners added from the list, at the place they had in the
+  // shared order: not those the first page already holds, nor those the current settings no longer
+  // connect to both seeds) is built from settled data only. A placeholder carries no marks, so
+  // building from it would re-list an excluded partner and move the band.
+  if (!isPlaceholderData && sharedIsThisPair && base?.shared_first_page) {
+    const first = base.shared_first_page.map((r) => r.node_key);
+    const inFirst = new Set(first);
+    const extra = [...sharedPins.values()]
+      .filter((p) => !inFirst.has(p.row.node_key) && merge?.marks.get(p.row.node_key) !== "outside current settings")
+      .sort((x, y) => x.rank - y.rank || (x.row.node_key < y.row.node_key ? -1 : x.row.node_key > y.row.node_key ? 1 : 0))
+      .map((p) => p.row.node_key);
+    settledBandOrder.current = { pair: seedKey, order: [...first, ...extra] };
+  }
+  const bandOrder = settledBandOrder.current.pair === seedKey ? settledBandOrder.current.order : [];
+  // Band only describes this pair's shared data on screen, not the control's state while other data shows.
+  const bandOn = layout === "band" && sharedIsThisPair;
+
+  const layoutId = useId();
+  const layoutHelpId = useId();
   const sharedControl = twoSeeds && (
     <div data-testid="shared-control">
       <ToggleRow checked={shared} onChange={() => onSharedChange(!shared)} describedBy="shared-help" className="text-sm">
@@ -575,6 +613,28 @@ export function ExplorePanel({
       <p id="shared-help" className="ml-6 text-xs text-slate-600">
         {SHARED_HELP}
       </p>
+      {shared && (
+        <div className="mt-2 ml-6">
+          <div className="flex flex-col gap-1 text-sm sm:flex-row sm:items-center sm:gap-2">
+          <label htmlFor={layoutId} className="text-slate-700">
+            Layout
+          </label>
+          <select
+            id={layoutId}
+            aria-describedby={layoutHelpId}
+            value={layout}
+            onChange={(e) => onLayoutChange(e.target.value === "band" ? "band" : "force")}
+            className="rounded-md border border-slate-500 px-2 py-1 text-sm focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600"
+          >
+            <option value="force">Force</option>
+            <option value="band">Band</option>
+          </select>
+          </div>
+          <p id={layoutHelpId} className="mt-1 text-xs text-slate-600">
+            {LAYOUT_HELP}
+          </p>
+        </div>
+      )}
     </div>
   );
   const proximityControls = layers.has("proximity") && (
@@ -630,7 +690,7 @@ export function ExplorePanel({
       update(next);
       return { ...cur, pins: next };
     });
-  const setSharedPins = (update: (pins: Map<string, SharedPartner>) => void) =>
+  const setSharedPins = (update: (pins: Map<string, AddedSharedPartner>) => void) =>
     setAdded((prev) => {
       const cur = prev.seedKey === seedKey ? prev : emptyAdded(seedKey);
       const next = new Map(cur.sharedPins);
@@ -846,8 +906,8 @@ export function ExplorePanel({
               addedKeys={new Set(sharedPins.keys())}
               isDrawn={(row) => merge?.drawnKeys.has(row.node_key) === true}
               isOutside={(row) => sharedRowOutside(row, judgement)}
-              onAdd={(row) => {
-                setSharedPins((next) => void next.set(row.node_key, row));
+              onAdd={(row, rank) => {
+                setSharedPins((next) => void next.set(row.node_key, { row, rank }));
                 setAddedAnnouncement(`${row.node.name} added to the graph.`);
               }}
               onRemove={(row) => setSharedPins((next) => void next.delete(row.node_key))}
@@ -948,6 +1008,8 @@ export function ExplorePanel({
               maxRenderedNodes={NODE_CEILING}
               hiddenIds={hiddenIds}
               sharedView={Boolean(base?.shared)}
+              layout={bandOn ? "band" : "force"}
+              bandOrder={bandOrder}
               {...(twoSeeds && seeds[0] !== undefined && seeds[1] !== undefined
                 ? { seedOrder: [seeds[0], seeds[1]] as [string, string] }
                 : {})}
@@ -957,10 +1019,10 @@ export function ExplorePanel({
               // state's data still shows, its arrangement is not saved under this key.
               layoutKey={
                 twoSeeds
-                  ? `explore|${seeds[0]}>${seeds[1]}|${base?.shared ? "shared" : "full"}`
+                  ? `explore|${seeds[0]}>${seeds[1]}|${base?.shared ? "shared" : "full"}${bandOn ? "|band" : ""}`
                   : `explore|${seedKey}`
               }
-              summary={`Neighborhood graph of ${visibleModel?.nodes.length ?? model.nodes.length} entities and ${visibleModel?.edges.length ?? model.edges.length} relationships. The table below lists the same relationships.`}
+              summary={`Neighborhood graph of ${visibleModel?.nodes.length ?? model.nodes.length} entities and ${visibleModel?.edges.length ?? model.edges.length} relationships. The table below lists the same relationships.${bandOn ? BAND_SUMMARY : ""}`}
             />
           </MaximizeOverlay>
           <button

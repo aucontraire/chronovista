@@ -291,4 +291,6 @@ export const PANEL_STATE = {
   onLayersChange: () => {},
   shared: false,
   onSharedChange: () => {},
+  layout: "force" as "force" | "band",
+  onLayoutChange: () => {},
 };

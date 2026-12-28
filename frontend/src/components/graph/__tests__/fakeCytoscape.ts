@@ -97,7 +97,12 @@ class Coll {
         fake.layoutCalls.push(opts);
         fake.events.push("layout");
       },
-      stop: () => void fake.layoutStops++,
+      // Like cytoscape's generic `layout.stop`: it emits `layoutstop` (fCoSE and preset have no
+      // stop of their own), synchronously and even when the layout already finished.
+      stop: () => {
+        fake.layoutStops++;
+        fake.instances.at(-1)?.emit("layoutstop");
+      },
     };
   }
 }

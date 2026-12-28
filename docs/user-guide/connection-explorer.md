@@ -526,6 +526,31 @@ shared by both seeds** reduces it to the two of them and what they have in commo
    a partner the graph left out, with its lines to both entities.
 5. Untick the box to return to the full neighborhood with the same settings.
 
+#### Lay the shared partners out in order
+
+With the box ticked, a **Layout** menu appears below it, with two choices:
+
+- **Force** (the default) places the partners by a force simulation, as the rest of Explore does.
+  Every shared partner pulls on both entities in the same way, so on a busy pair they gather in a
+  cluster between the two, and where a partner lands means nothing.
+- **Band** puts the first entity on the left and the second on the right, and stands the shared
+  partners in columns of up to 12 between them, in the order of the list: the first partner at the
+  top of the first column, reading down each column and then to the right. Each name is shown under
+  its node, shortened when it is long; hover for the full name. A partner keeps its place when more
+  are added after it, so the strongest stay where you found them.
+
+In Band, a partner you add from **See all** takes its place in the order after the ones the graph
+drew, without moving them. A partner you add keeps the place it had in the list when you added it,
+even if you change the settings afterwards. Other nodes go outside the band: one connected only to
+the first entity goes beyond it on the left, one connected only to the second goes beyond it on the
+right, and anything else (nodes added by expanding a partner, a partner the current settings no
+longer connect to both) goes below. You can drag nodes in Band as in Force; the band is laid out
+again in order when the partners it holds, or their order, change.
+
+Switching between Force and Band keeps each arrangement, including nodes you dragged, as long as the
+graph has not changed in between. The choice is kept in the page address (`layout=band`); choosing a
+different entity returns to Force.
+
 The view is kept in the page address, together with which layers are on, so a link reproduces it.
 The transcript settings (window, video range, **No direct imported relationship**, **Hide transcript
 edges of pairs I've reviewed**) apply to each entity's side separately: if a filter hides the

@@ -7,6 +7,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.144.1] - 2026-12-28
+
+A name written with a curly apostrophe is now found.
+
+### Fixed
+
+- **A name written with a curly apostrophe was not found.** Mention detection treated the
+  typographic apostrophe (’), which phones and word processors insert, as different from the
+  keyboard one ('). An alias such as "Acme's Widget Works" therefore missed a description, title or
+  transcript that wrote "Acme’s Widget Works", and the video was not linked to the entity. The
+  apostrophe look-alikes now match the keyboard apostrophe, the same characters the database
+  already treats as one when it shows an entity's videos.
+
+### Upgrade
+
+No migration. Rebuild the app container. Detection changes only for new scans, so to pick up
+names already missed, rescan titles and descriptions:
+`chronovista entities scan --sources title,description --batch-size 100`.
+
+- **Use `--batch-size 100`.** On a large library the default of 500 can crash with "the number of
+  query arguments cannot exceed 32767" ([#473](https://github.com/aucontraire/chronovista/issues/473)).
+  Nothing is lost when it does, and rerunning is safe: the scan only adds mentions.
+- **The rescan can add more than this fix.** It also writes any title and description mentions an
+  earlier scan never did, such as those in videos added since your last full scan, or those found by
+  aliases added later. Each one matches under rules that were already in place.
+- **`--dry-run` lists every match, including mentions you already have**, so its count is not the
+  number of rows a real run will add.
+
 ## [0.144.0] - 2026-12-28
 
 Give a crowded graph room, or pull a sparse one together.

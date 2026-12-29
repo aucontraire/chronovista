@@ -391,3 +391,49 @@ class TestRecountDryRunSeam:
         # Apply DOES persist.
         await _recount_counters(db_session, dry_run=False)
         assert await _entity_counts(db_session, eid) != before
+
+
+class TestApostropheFoldAgreesWithUnaccent:
+    """The scan's apostrophe fold and ``unaccent`` treat the same characters as "'".
+
+    Detection folds ``_MATCH_APOSTROPHE_CPS`` to "'" in Python; the visible-name check folds with
+    ``lower(unaccent(...))`` in SQL. If the two sets drift, a mention one side accepts the other
+    hides (C1). The guard compares the set with every BMP character ``unaccent`` maps to "'".
+    """
+
+    async def test_set_equals_what_unaccent_maps_to_apostrophe(
+        self, db_session: AsyncSession
+    ) -> None:
+        from sqlalchemy import text
+
+        from chronovista.services.entity_mention_scan_service import (
+            _MATCH_APOSTROPHE_CPS,
+        )
+
+        rows = await db_session.execute(
+            text(
+                "SELECT n FROM generate_series(1, 65535) AS n "
+                "WHERE n NOT BETWEEN 55296 AND 57343 AND n <> 39 "
+                "AND unaccent(chr(n)) = ''''"
+            )
+        )
+        assert {r[0] for r in rows} == set(_MATCH_APOSTROPHE_CPS)
+
+    async def test_curly_apostrophe_mention_surfaces_on_video_panel(
+        self, db_session: AsyncSession
+    ) -> None:
+        # Alias typed with a keyboard apostrophe; the description used U+2019.
+        vid = "vidApos0001"
+        await _seed_video(db_session, vid)
+        eid = await _seed_entity(db_session, "Widget Works of Acme", "organization")
+        await _seed_alias(db_session, eid, "Acme's Widget Works")
+        await _seed_mention(
+            db_session,
+            eid,
+            vid,
+            "Acme\u2019s Widget Works",
+            mention_source="description",
+        )
+        await db_session.flush()
+
+        assert str(eid) in await _panel_entity_ids(db_session, vid)

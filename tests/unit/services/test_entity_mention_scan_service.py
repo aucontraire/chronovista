@@ -3027,6 +3027,33 @@ class TestDiacriticFoldingMetadata:
         assert desc[m.match_start : m.match_end] == "Perú"
         assert m.mention_text == "Perú"
 
+    def test_curly_apostrophe_description_matched_by_ascii_alias(self) -> None:
+        """A description writing "Acme’s Widget Works" (U+2019) is matched by the
+        alias "Acme's Widget Works", and the mention keeps the raw curly text."""
+        from chronovista.models.enums import MentionSource
+
+        pattern = _make_pattern(
+            "Widget Works of Acme", ["Widget Works of Acme", "Acme's Widget Works"]
+        )
+        compiled, by_entity = self._compiled_for(pattern)
+
+        svc = _build_service(MagicMock())
+        curly = "Acme\u2019s Widget Works"
+        desc = f"A statement from {curly} has been issued."
+        mentions, _ = svc._match_text_for_video(
+            video_id="dQw4w9WgXcQ",
+            text=desc,
+            mention_source=MentionSource.DESCRIPTION,
+            compiled_patterns=compiled,
+            pattern_by_entity=by_entity,
+            dry_run=False,
+        )
+
+        assert len(mentions) == 1
+        m = mentions[0]
+        assert m.mention_text == curly
+        assert desc[m.match_start : m.match_end] == curly
+
 
 class TestTranscriptMentionContext:
     """Transcript mentions carry a context snippet (#176).

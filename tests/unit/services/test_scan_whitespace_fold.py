@@ -64,6 +64,44 @@ class TestOffsetMapBackToRaw:
         assert raw[raw_start:raw_end] == raw  # spans the whole "Foo Bar"
 
 
+class TestApostropheFold:
+    """Typographic apostrophes fold to "'" so an alias typed with a keyboard
+    apostrophe matches text written with a curly one, and vice versa."""
+
+    def test_every_look_alike_folds_to_ascii_apostrophe(self) -> None:
+        from chronovista.services.entity_mention_scan_service import (
+            _MATCH_APOSTROPHE_CPS,
+        )
+
+        for cp in _MATCH_APOSTROPHE_CPS:
+            assert _fold_diacritics("Acme" + chr(cp) + "s")[0] == "Acme's", hex(cp)
+
+    def test_right_single_quotation_mark_matches_ascii_alias(self) -> None:
+        raw = "the Acme" + chr(0x2019) + "s Widget Works said"
+        folded, offset_map = _fold_diacritics(raw)
+        m = re.search(r"\bAcme's Widget Works\b", folded)
+        assert m is not None
+        raw_start = offset_map[m.start()]
+        raw_end = offset_map[m.end() - 1] + 1
+        assert raw[raw_start:raw_end] == "Acme" + chr(0x2019) + "s Widget Works"
+
+    def test_curly_alias_matches_ascii_text(self) -> None:
+        alias = _fold_diacritics("Acme" + chr(0x2019) + "s")[0]
+        assert alias in _fold_diacritics("at Acme's today")[0]
+
+    def test_fold_is_one_for_one(self) -> None:
+        raw = chr(0x2018) + "Acme" + chr(0x2019)
+        folded, offset_map = _fold_diacritics(raw)
+        assert folded == "'Acme'"
+        assert offset_map == [0, 1, 2, 3, 4, 5]
+
+    def test_other_quotes_untouched(self) -> None:
+        # Not apostrophes under unaccent either: grave accent, acute accent,
+        # low-9 quotation mark, double quotation marks.
+        for cp in (0x0060, 0x00B4, 0x201A, 0x201C, 0x201D):
+            assert _fold_diacritics(chr(cp))[0] == chr(cp), hex(cp)
+
+
 class TestRegressionSingleSpaced:
     def test_ordinary_single_spaced_text_unchanged(self) -> None:
         # The common case must be byte-identical to the diacritic-only fold.

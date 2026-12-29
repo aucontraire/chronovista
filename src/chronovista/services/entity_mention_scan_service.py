@@ -73,6 +73,14 @@ _MAX_FETCH_RETRIES = 3
 # contiguous match. Zero-width space, ZWNJ, ZWJ, BOM/ZWNBSP, and soft hyphen.
 _MATCH_INVISIBLE_CPS = frozenset({0x200B, 0x200C, 0x200D, 0xFEFF, 0x00AD})
 
+# Apostrophe look-alikes folded to "'" by the match fold: exactly the characters
+# Postgres ``unaccent`` maps to "'", so detection and the ``lower(unaccent(...))``
+# visible-name check agree (C1). Without it an alias typed with a keyboard
+# apostrophe misses text written with a typographic one ("Acme’s").
+_MATCH_APOSTROPHE_CPS = frozenset(
+    {0x2018, 0x2019, 0x201B, 0x2032, 0x02B9, 0x02BB, 0x02BC, 0x02BD, 0x02C8, 0xFF07}
+)
+
 # Spanish high-frequency words for the ASR-form admission gate (FR-003). The gate
 # excludes a multi-word ASR form only when EVERY token is a common word — i.e. the
 # form carries no distinctive token to anchor it to a name. ``_STOPWORDS`` (imported
@@ -199,6 +207,9 @@ def _fold_diacritics(raw: str) -> tuple[str, list[int]]:
     3. **Invisibles** — drops zero-width characters and the soft hyphen
        (U+200B/U+200C/U+200D/U+FEFF/U+00AD), which are not whitespace but would
        otherwise break a contiguous match.
+    4. **Apostrophes** — maps typographic apostrophe look-alikes (``’`` and the
+       others in ``_MATCH_APOSTROPHE_CPS``) to ``'``, one character for one, so
+       an alias written ``Acme's`` matches ``Acme’s``.
 
     The fold is not length-preserving: a pre-composed character may decompose,
     a combining mark or invisible disappears, and a whitespace run shrinks to
@@ -233,6 +244,10 @@ def _fold_diacritics(raw: str) -> tuple[str, list[int]]:
                 prev_was_space = True
             continue
         prev_was_space = False
+        if ord(char) in _MATCH_APOSTROPHE_CPS:
+            folded_chars.append("'")
+            offset_map.append(raw_index)
+            continue
         for decomposed in unicodedata.normalize("NFD", char):
             if unicodedata.category(decomposed) == "Mn":
                 continue

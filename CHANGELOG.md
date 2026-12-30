@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.144.2] - 2026-12-29
+
+A large rescan no longer crashes at the default batch size.
+
+### Fixed
+
+- **The title and description scan crashed on a large library.** With the default `--batch-size
+  500` it could stop with "the number of query arguments cannot exceed 32767"
+  ([#473](https://github.com/aucontraire/chronovista/issues/473)). Mentions were saved in one
+  database statement per batch, and a statement can carry only so many values. They are now saved
+  in pieces that fit, still all-or-nothing per batch. This covers every path that saves mentions in
+  bulk: the scans, the mention repair and batch corrections.
+
+### Upgrade
+
+No migration. Rebuild the app container. `--batch-size 100`, recommended in 0.144.1, is no longer
+needed.
+
 ## [0.144.1] - 2026-12-28
 
 A name written with a curly apostrophe is now found.

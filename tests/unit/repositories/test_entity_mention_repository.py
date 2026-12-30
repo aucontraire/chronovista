@@ -430,6 +430,67 @@ class TestBulkCreateWithConflictSkip:
 
         mock_session.execute.assert_called_once()
 
+    @staticmethod
+    def _bound(statement: Any) -> int:
+        """Values a statement binds, as the PostgreSQL dialect compiles it."""
+        return len(statement.compile(dialect=pg_dialect.dialect()).params)
+
+    async def _bound_per_row(self, repository: EntityMentionRepository) -> int:
+        """What one row costs, measured from the statement the repository sends.
+
+        Counted from the compiled statement, not the model's fields: the
+        generated ``id`` default is bound too.
+        """
+        session = _make_mock_session()
+        session.execute.return_value = MagicMock(rowcount=1)
+        await repository.bulk_create_with_conflict_skip(
+            session, EntityMentionCreateFactory.build_batch(1)
+        )
+        return self._bound(session.execute.call_args.args[0])
+
+    async def test_large_batch_is_chunked_under_the_bind_parameter_cap(
+        self,
+        repository: EntityMentionRepository,
+        mock_session: MagicMock,
+    ) -> None:
+        """More rows than one statement can bind are split into several INSERTs (#473).
+
+        asyncpg refuses a statement with more than 32,767 bound values. Every
+        statement must stay under it, together they must carry every row, and
+        the return value is the sum of their rowcounts.
+        """
+        per_row = await self._bound_per_row(repository)
+        rows = 5000
+        assert rows * per_row > 32767  # one statement would have crashed
+
+        mock_session.execute.return_value = MagicMock(rowcount=7)
+
+        result = await repository.bulk_create_with_conflict_skip(
+            mock_session, EntityMentionCreateFactory.build_batch(rows)
+        )
+
+        statements = [c.args[0] for c in mock_session.execute.call_args_list]
+        bound = [self._bound(s) for s in statements]
+        assert len(statements) > 1
+        assert all(n <= 32767 for n in bound)
+        assert sum(bound) == rows * per_row
+        assert result == 7 * len(statements)
+
+    async def test_batch_that_fits_is_one_statement(
+        self,
+        repository: EntityMentionRepository,
+        mock_session: MagicMock,
+    ) -> None:
+        """The largest batch that fits under the cap is sent as one statement."""
+        per_row = await self._bound_per_row(repository)
+        mock_session.execute.return_value = MagicMock(rowcount=1)
+
+        await repository.bulk_create_with_conflict_skip(
+            mock_session, EntityMentionCreateFactory.build_batch(32767 // per_row)
+        )
+
+        mock_session.execute.assert_called_once()
+
 
 # ---------------------------------------------------------------------------
 # TestDeleteByScope

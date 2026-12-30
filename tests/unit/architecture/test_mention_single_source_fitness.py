@@ -406,13 +406,13 @@ def test_the_proximity_rule_version_carries_the_admitted_kinds(
 
     try:
         monkeypatch.setattr(enums, "ADMITTED_GAP_KINDS", frozenset())
-        assert importlib.reload(proximity_service).MEASUREMENT_RULE_VERSION == "122.0"
+        assert importlib.reload(proximity_service).MEASUREMENT_RULE_VERSION == "122.1"
         monkeypatch.setattr(
             enums, "ADMITTED_GAP_KINDS", frozenset({GapKind.REPEAT, GapKind.FILLER})
         )
         assert (
             importlib.reload(proximity_service).MEASUREMENT_RULE_VERSION
-            == "122.0+filler,repeat"
+            == "122.1+filler,repeat"
         )
     finally:
         monkeypatch.undo()

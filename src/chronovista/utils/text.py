@@ -12,8 +12,30 @@ import unicodedata
 # Zero-width and other invisible formatting characters that are not whitespace
 # (so ``\s`` never matches them) but should be removed: zero-width space,
 # zero-width non-joiner, zero-width joiner, byte-order mark / zero-width
-# no-break space, and the soft hyphen.
-_INVISIBLE_CHARS = "".join(chr(c) for c in (0x200B, 0x200C, 0x200D, 0xFEFF, 0x00AD))
+# no-break space, and the soft hyphen. Shared by the stored-text fold here, the
+# name-matching fold and the counting fold, which must drop the same characters.
+INVISIBLE_CPS: frozenset[int] = frozenset({0x200B, 0x200C, 0x200D, 0xFEFF, 0x00AD})
+
+# Every code point ``str.isspace()`` accepts, which is also what ``\s`` matches in
+# ``str`` mode. Written out rather than derived, because deriving scans all of
+# Unicode on import; a unit test derives it and fails if the two differ.
+WHITESPACE_CPS: frozenset[int] = frozenset(
+    {
+        *range(0x09, 0x0E),
+        *range(0x1C, 0x21),
+        0x85,
+        0xA0,
+        0x1680,
+        *range(0x2000, 0x200B),
+        0x2028,
+        0x2029,
+        0x202F,
+        0x205F,
+        0x3000,
+    }
+)
+
+_INVISIBLE_CHARS = "".join(chr(c) for c in sorted(INVISIBLE_CPS))
 _INVISIBLE_RE = re.compile(f"[{_INVISIBLE_CHARS}]")
 
 # One run of any whitespace (including newlines, tabs, and Unicode spaces such

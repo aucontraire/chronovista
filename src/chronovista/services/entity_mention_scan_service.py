@@ -57,6 +57,7 @@ from chronovista.services.transcript_text_index import (
     SegmentInput,
     TranscriptTextIndex,
 )
+from chronovista.utils.text import INVISIBLE_CPS
 
 logger = logging.getLogger(__name__)
 
@@ -67,11 +68,6 @@ _MIN_ALIAS_LENGTH = 3
 # pagination cannot skip a batch it never received, so the choice is retry or
 # stop; this bounds the retry.
 _MAX_FETCH_RETRIES = 3
-
-# Zero-width / invisible formatting code points stripped by the match fold: they
-# are not whitespace (so ``str.isspace()`` misses them) but would break a
-# contiguous match. Zero-width space, ZWNJ, ZWJ, BOM/ZWNBSP, and soft hyphen.
-_MATCH_INVISIBLE_CPS = frozenset({0x200B, 0x200C, 0x200D, 0xFEFF, 0x00AD})
 
 # Apostrophe look-alikes folded to "'" by the match fold: exactly the characters
 # Postgres ``unaccent`` maps to "'", so detection and the ``lower(unaccent(...))``
@@ -235,7 +231,7 @@ def _fold_diacritics(raw: str) -> tuple[str, list[int]]:
     offset_map: list[int] = []
     prev_was_space = False
     for raw_index, char in enumerate(raw):
-        if ord(char) in _MATCH_INVISIBLE_CPS:
+        if ord(char) in INVISIBLE_CPS:
             continue
         if char.isspace():
             if not prev_was_space:

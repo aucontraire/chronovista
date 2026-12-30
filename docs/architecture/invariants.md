@@ -1,6 +1,6 @@
 # System invariants
 
-*Created 2026-11-25 · Last updated 2026-12-19*
+*Created 2026-11-25 · Last updated 2026-12-30*
 
 This page lists what must stay true in chronovista, whatever a feature changes. Each entry says what the rule is, why
 we know it matters, what enforces it, and how to check it on the data.
@@ -246,6 +246,8 @@ A mention that counts as an association on one page counts on all of them.
   `_gap_ok`: it counts when its kinds are all admitted. Which kinds are admitted is read only through
   `gap_kinds_admitted` and `admitted_gap_kind_values` in `models/enums.py`, also by the scan's own counting decision
   (`TextMatch.counts`) and the matcher (Feature 122).
+- **The name comparison** (`_folded`) reads text the way detection does: it drops the invisible characters and collapses
+  the whitespace that `_fold_diacritics` does (both sets live in `utils/text.py`), then takes `lower(unaccent(...))`.
 - **Status:** Enforced: `tests/unit/architecture/test_asr_provenance_contract.py`,
   `tests/integration/api/test_videos_entity_filter_seam.py`, and
   `test_mention_single_source_fitness.py` (`test_what_counts_has_one_home`, `test_admission_is_decided_in_one_place`,
@@ -253,7 +255,11 @@ A mention that counts as an association on one page counts on all of them.
   checks that an admitted stumble shows on every surface and a revoked one on none, and that the scan's counting
   decision equals the database rule.
 - **Check:** none on data; C3 checks the stored counters.
-- **Receipt:** #262. Surfaces disagreed about whether an entity was in a video.
+- **Receipt:** #262. Surfaces disagreed about whether an entity was in a video. #437: the comparison kept whitespace
+  that detection collapsed, so 28 production matches of a name wrapped across a line break, or written with a
+  non-breaking space, were stored but never counted (measured 2026-12-30). `TestWhitespaceFoldAgreesWithDetection` in
+  `tests/integration/test_accent_insensitive_membership.py` compares the two folds for every whitespace and invisible
+  character.
 
 ### C2: Clean-up never reduces what counts
 
@@ -391,8 +397,8 @@ The evidence panel and the proximity computation use the same mentions.
 
 - **Home:** `positioned_transcript_mention_qualifies` (three call sites).
 - **Status:** Enforced: `test_proximity_single_source_fitness.py`. The rule includes admitted stumbles (Feature 122),
-  so the proximity rule version derives from the admitted kinds (`122.0+<kinds>`): a release that changes them marks
-  every scope stale. On production on 2026-12-02 the API's worker recomputed all 3,384 scopes under
+  so the proximity rule version derives from the admitted kinds (`122.1+<kinds>`): a release that changes them marks
+  every scope stale. The base was bumped to 122.1 when the name comparison changed (#437). On production on 2026-12-02 the API's worker recomputed all 3,384 scopes under
   `122.0+false_start,filler,repeat` by itself, in 8½ minutes.
 - **Check:** none on data; that guard.
 - **Receipt:** Feature 117.

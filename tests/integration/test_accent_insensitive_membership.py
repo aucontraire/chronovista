@@ -437,3 +437,79 @@ class TestApostropheFoldAgreesWithUnaccent:
         await db_session.flush()
 
         assert str(eid) in await _panel_entity_ids(db_session, vid)
+
+
+class TestWhitespaceFoldAgreesWithDetection:
+    """The counting fold reads whitespace and invisibles the way detection does (#437).
+
+    Detection collapses every whitespace run to one space and drops invisible characters before
+    matching, so it finds an alias a description wrapped across a line break. The counting fold
+    compared ``lower(unaccent(...))``, which kept them, so the match was stored but never counted
+    (C1). The guard compares the two folds on a real database for every character in either set.
+    """
+
+    async def test_sql_fold_equals_detection_fold_for_every_space_and_invisible(
+        self, db_session: AsyncSession
+    ) -> None:
+        from sqlalchemy import literal
+
+        from chronovista.repositories.entity_mention_repository import _folded
+        from chronovista.services.entity_mention_scan_service import _fold_diacritics
+        from chronovista.utils.text import INVISIBLE_CPS, WHITESPACE_CPS
+
+        differ = []
+        for cp in sorted(WHITESPACE_CPS | INVISIBLE_CPS):
+            ch = chr(cp)
+            for raw in (
+                f"Ab{ch}Cd",
+                f"Ab {ch} Cd",
+                f"Ab{ch}{ch}Cd",
+                f"{ch}Ab",
+                f"Ab{ch}",
+            ):
+                in_sql = (
+                    await db_session.execute(select(_folded(literal(raw))))
+                ).scalar()
+                if in_sql != _fold_diacritics(raw)[0].lower():
+                    differ.append((hex(cp), raw))
+        assert differ == []
+
+    async def test_a_line_wrapped_alias_counts_on_every_surface(
+        self, db_session: AsyncSession
+    ) -> None:
+        vid = "vidWrap0001"
+        await _seed_video(db_session, vid)
+        eid = await _seed_entity(db_session, "Widget Works of Acme", "organization")
+        await _seed_alias(db_session, eid, "Acme Widget Works")
+        await _seed_mention(
+            db_session,
+            eid,
+            vid,
+            "Acme\nWidget\u00a0 Works",
+            mention_source="description",
+        )
+        await db_session.flush()
+
+        assert str(eid) in await _panel_entity_ids(db_session, vid)
+        _, total = await _video_list(db_session, eid)
+        assert total == 1
+        await _repo.update_entity_counters(db_session, [eid])
+        await db_session.flush()
+        assert await _entity_counts(db_session, eid) == (1, 1)
+
+    async def test_odd_spacing_in_the_stored_name_is_folded_too(
+        self, db_session: AsyncSession
+    ) -> None:
+        vid = "vidWrap0002"
+        await _seed_video(db_session, vid)
+        eid = await _seed_entity(
+            db_session, "Acme\u00a0Widget\u200b Works", "organization"
+        )
+        await _seed_mention(
+            db_session, eid, vid, "Acme Widget Works", mention_source="title"
+        )
+        await db_session.flush()
+
+        await _repo.update_entity_counters(db_session, [eid])
+        await db_session.flush()
+        assert await _entity_counts(db_session, eid) == (1, 1)

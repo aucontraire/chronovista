@@ -1,7 +1,8 @@
 """Unit tests for the ``_folded`` visible-name fold helper (Feature 069).
 
 ``_folded(col)`` is the single accent+case fold shared by every visible-name membership site and the
-counter recompute. It MUST compile to ``lower(unaccent(<col>))`` and be applied to the SQL column, not
+counter recompute. It MUST compile to ``lower(unaccent(...))`` around the whitespace and invisible
+normalisation (#437) and be applied to the SQL column, not
 to a Python-side value — a one-sided or Python-side fold would silently reintroduce the accent-
 sensitivity bug. These are pure SQL-shape assertions; no database needed.
 """

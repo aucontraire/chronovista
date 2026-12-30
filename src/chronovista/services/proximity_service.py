@@ -101,9 +101,10 @@ from chronovista.services.relationship_candidate_service import (
 # changes: every scope computed under an older version then reads as stale and is
 # recomputed (Feature 117, FR-020). The admitted stumble kinds are part of the
 # qualification rule (Feature 122), so a release that changes them changes the
-# version too, without anyone remembering to bump it.
+# version too, without anyone remembering to bump it. 122.1: the visible-name fold
+# collapses whitespace and drops invisibles, as detection does (#437).
 _ADMITTED_GAP_KINDS = ",".join(admitted_gap_kind_values())
-MEASUREMENT_RULE_VERSION = "122.0" + (
+MEASUREMENT_RULE_VERSION = "122.1" + (
     f"+{_ADMITTED_GAP_KINDS}" if _ADMITTED_GAP_KINDS else ""
 )
 

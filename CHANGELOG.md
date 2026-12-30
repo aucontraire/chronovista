@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.144.4] - 2026-12-30
+
+A name written across a line break, or with an unusual space, now counts.
+
+### Fixed
+
+- **Some names were found but never counted.** The scan finds a name even when its words are
+  separated by a line break, a non-breaking space or a double space, or broken by an invisible
+  character, because it tidies the text before matching. Whether a found mention counts is
+  decided by comparing its text with the entity's names, and that comparison did not tidy the
+  text. So such a mention was stored but added nothing to the entity's counts, its list of
+  videos or its transcript neighbours
+  ([#437](https://github.com/aucontraire/chronovista/issues/437)). The comparison now tidies
+  both sides the way the scan does. Nothing that counted before stops counting.
+
+### Upgrade
+
+No migration. Rebuild the app container, then run `chronovista entities recount` so the stored
+counts include these mentions. Transcript neighbours are recomputed automatically in the
+background after the restart, which takes a few minutes.
+
 ## [0.144.3] - 2026-12-29
 
 A correction that touches a very large number of segments no longer fails.

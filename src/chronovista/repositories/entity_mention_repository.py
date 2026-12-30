@@ -116,6 +116,10 @@ _TRANSCRIPT_SCOPE_SOURCES = (
     MentionSource.MANUAL.value,
 )
 
+# asyncpg refuses a statement with more bound values than this (the wire
+# protocol's parameter count is 16-bit).
+_MAX_BIND_PARAMS = 32767
+
 
 def _folded(col: ColumnExpressionArgument[str]) -> ColumnElement[str]:
     """Fold a name column to its case- and accent-insensitive form for visible-name matching.
@@ -614,6 +618,10 @@ class EntityMentionRepository(
         mentions : list[EntityMentionCreate]
             List of entity mentions to insert.
 
+        Rows are sent in chunks that stay under the database driver's cap on
+        bound values per statement (#473), all in the caller's transaction, so
+        the batch is still atomic.
+
         Returns
         -------
         int
@@ -631,9 +639,24 @@ class EntityMentionRepository(
                 v["mention_source"] = v["mention_source"].value
             v["gap_kinds"] = _stored_gap_kinds(v.get("gap_kinds"))
 
-        stmt = insert(EntityMentionDB).values(values).on_conflict_do_nothing()
-        result = await session.execute(stmt)
-        return int(result.rowcount)
+        # A row binds its own values plus one per Python-side column default (the
+        # generated id), so a new column or default cannot bring the limit back.
+        per_row = len(
+            set(values[0])
+            | {
+                c.key
+                for c in EntityMentionDB.__table__.columns
+                if c.default is not None
+            }
+        )
+        rows_per_statement = _MAX_BIND_PARAMS // per_row
+        inserted = 0
+        for start in range(0, len(values), rows_per_statement):
+            chunk = values[start : start + rows_per_statement]
+            stmt = insert(EntityMentionDB).values(chunk).on_conflict_do_nothing()
+            result = await session.execute(stmt)
+            inserted += int(result.rowcount)
+        return inserted
 
     async def delete_by_scope(
         self,

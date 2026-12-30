@@ -1071,8 +1071,8 @@ class TestTagClassifyLink:
     ) -> None:
         """Classify links the tag by NORMALIZED name and adds its display name as alias.
 
-        The entity's canonical name differs from the tag's display name only by a double
-        space, which normalization collapses but the visible-name fold does not. So the
+        The entity's canonical name differs from the tag's display name only by a trailing
+        space, which normalization trims but the visible-name fold does not. So the
         mention "Zeta Quux" qualifies only once classify adds that display name as an
         alias. This is a narrow case (a normalization-equal but fold-different name);
         it is the only way this producer changes evidence in practice.
@@ -1083,7 +1083,7 @@ class TestTagClassifyLink:
         world = await seed_tag_link_world(db_session)
         await db_session.commit()
         await settle(db_session, monkeypatch, world)
-        assert await _records(db_session, world) == [], "double-space name != mention"
+        assert await _records(db_session, world) == [], "trailing-space name != mention"
         before = await _revisions(world, db_session)
 
         result = await tag_management_service().classify(

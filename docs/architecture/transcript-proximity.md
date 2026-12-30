@@ -81,7 +81,7 @@ Each scope has a state in `proximity_scope_states`:
 | **stale** | the transcript, its mentions, or an entity's names changed since it was computed |
 
 A scope is current when its `computed_revision` equals its `revision` and it was computed under the
-current rules version. The version carries the admitted stumble kinds (for example `122.0+filler`), so a
+current rules version. The version carries the admitted stumble kinds (for example `122.1+filler`), so a
 release that admits or revokes a kind marks every scope stale without anyone bumping it by hand. **"Not computed" and "zero records" are different answers**, and consumers can
 tell them apart.
 

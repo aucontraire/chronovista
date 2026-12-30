@@ -139,3 +139,24 @@ class TestNFCOrderRegression:
         out = normalize_segment_text(raw)
         assert unicodedata.is_normalized("NFC", out)
         assert normalize_segment_text(out) == out
+
+
+class TestSharedFoldCharacterSets:
+    def test_whitespace_set_is_exactly_what_python_calls_space(self) -> None:
+        import sys
+
+        from chronovista.utils.text import WHITESPACE_CPS
+
+        derived = {c for c in range(sys.maxunicode + 1) if chr(c).isspace()}
+        assert set(WHITESPACE_CPS) == derived
+
+    def test_whitespace_run_regex_matches_the_same_set(self) -> None:
+        from chronovista.utils.text import _WHITESPACE_RUN_RE, WHITESPACE_CPS
+
+        for cp in WHITESPACE_CPS:
+            assert _WHITESPACE_RUN_RE.fullmatch(chr(cp))
+
+    def test_invisibles_are_not_whitespace(self) -> None:
+        from chronovista.utils.text import INVISIBLE_CPS, WHITESPACE_CPS
+
+        assert not INVISIBLE_CPS & WHITESPACE_CPS

@@ -240,18 +240,19 @@ async def seed_world(
 
 
 async def seed_tag_link_world(session: AsyncSession) -> World:
-    """A world whose entity A is named "Zeta  Quux" (a double space), with no alias, a
+    """A world whose entity A is named "Zeta Quux " (a trailing space), with no alias, a
     mention reading "Zeta Quux", and an active tag "zeta quux".
 
-    Classify links the tag to A by normalized name (normalization collapses the double
-    space) and adds the tag's display name as an alias, which the visible-name fold
-    does not equate with A's name; so the mention counts, and qualifies as proximity
-    evidence, only while classify's alias exists.
+    Classify links the tag to A by normalized name (normalization trims the space) and
+    adds the tag's display name as an alias, which the visible-name fold does not equate
+    with A's name (it collapses whitespace inside a name, as detection does, but does
+    not trim it, #437); so the mention counts, and qualifies as proximity evidence, only
+    while classify's alias exists.
     """
     from tests.factories.entity_association_orm_factory import CanonicalTagDBFactory
 
     world = await seed_world(
-        session, a_name="Zeta  Quux", a_alias=False, a_mention_text="Zeta Quux"
+        session, a_name="Zeta Quux ", a_alias=False, a_mention_text="Zeta Quux"
     )
     session.add(
         CanonicalTagDBFactory(

@@ -23,6 +23,14 @@ one place (`_build_entity_pattern`) is deliberate: the DB-loading path and any
 caller that must match provisional names use the *same* rule, so the two matchers
 cannot silently diverge.
 
+Before matching, the text is also tidied: every run of whitespace (a line break, a
+non-breaking space, a double space) becomes one space, invisible characters such as a
+zero-width space or a soft hyphen are dropped, and curly apostrophes become `'`. So a
+name a description wrapped across two lines is still found. Whether a stored mention
+then **counts** is decided in the database by comparing its text with the entity's
+names, and that comparison tidies both sides the same way, so a mention the scan
+found is not then left uncounted (invariant C1).
+
 Because detection folds diacritics, the matcher genuinely cannot tell two forms
 that fold alike apart (`pena` vs `peña`). That limit shapes several decisions
 below — provenance, alias linkage — rather than being worked around.

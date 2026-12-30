@@ -104,6 +104,7 @@ from chronovista.models.enums import (
 from chronovista.repositories.base import BaseSQLAlchemyRepository
 from chronovista.repositories.canonical_tag_repository import alias_on_live_tag
 from chronovista.services.tag_normalization import TagNormalizationService
+from chronovista.utils.text import INVISIBLE_CPS, WHITESPACE_CPS
 
 # The mention sources that count as "spoken/vouched" evidence under
 # EvidenceScope.TRANSCRIPT (Feature 062 entity intersection). Manual assertions
@@ -121,24 +122,51 @@ _TRANSCRIPT_SCOPE_SOURCES = (
 _MAX_BIND_PARAMS = 32767
 
 
+# The counting fold's constants, inlined as SQL text rather than bound values (bound
+# values would add to every statement's parameter count). Text, not ``literal_column``:
+# a literal column belongs to no table, and SQLAlchemy then cannot infer the left side
+# of a join whose ON clause compares a folded column.
+_FOLD_INVISIBLES = text(" || ".join(f"chr({c})" for c in sorted(INVISIBLE_CPS)))
+_FOLD_WHITESPACE_RUN = text(
+    "'[" + "".join(f"\\u{c:04x}" for c in sorted(WHITESPACE_CPS)) + "]+'"
+)
+
+
 def _folded(col: ColumnExpressionArgument[str]) -> ColumnElement[str]:
-    """Fold a name column to its case- and accent-insensitive form for visible-name matching.
+    """Fold a name column to the form visible-name matching compares.
 
-    Returns ``lower(unaccent(col))`` — the ONE fold shared by every visible-name membership site
-    (video panel, entity video list, the Feature 066 shared resolver, provenance filter) and by the
-    stored-counter recompute, so they cannot drift apart (FR-011, single definition).
+    The ONE fold shared by every visible-name membership site (video panel, entity video
+    list, the Feature 066 shared resolver, provenance filter) and by the stored-counter
+    recompute, so they cannot drift apart (FR-011, single definition). It drops invisible
+    characters, collapses every run of whitespace to one space, then takes
+    ``lower(unaccent(...))``.
 
-    This fold matches how mention **detection** already recognises names (NFD + drop combining marks;
-    ``unaccent`` folds the same Latin diacritics), so a mention detection accepted is not then hidden
-    by membership. It deliberately does NOT match the stored ``*_normalized`` columns, which retain
-    Tier-2 marks (tilde, cedilla) — those are for tag identity, not membership, and are out of scope.
+    This is how mention **detection** reads a name (``_fold_diacritics``): it drops the same
+    invisibles and collapses the same whitespace (both sets live in ``utils.text``), and
+    ``unaccent`` folds the same Latin diacritics and apostrophe look-alikes. So a mention
+    detection accepted is not then hidden by membership, for example a name a description
+    wrapped across a line break (C1, #437). It deliberately does NOT match the stored
+    ``*_normalized`` columns, which retain Tier-2 marks (tilde, cedilla) — those are for tag
+    identity, not membership, and are out of scope.
 
-    Applying it is safe even though ``unaccent`` folds slightly more aggressively than detection
-    (e.g. ``ø→o``): membership is always evaluated per entity (``entity_id = mention.entity_id``), so
-    a wider fold can only ever match a mention to its own entity — never introduce a cross-entity
-    association (data-model INV-2). Requires the ``unaccent`` extension (enabled by migration).
+    Applying it is safe even though ``unaccent`` folds slightly more aggressively than
+    detection (e.g. ``ø→o``): membership is always evaluated per entity
+    (``entity_id = mention.entity_id``), so a wider fold can only ever match a mention to its
+    own entity — never introduce a cross-entity association (data-model INV-2). It is applied
+    to both sides of every comparison, so strengthening it can only make more strings equal:
+    nothing that counted stops counting (C2). Requires the ``unaccent`` extension (enabled by
+    migration).
     """
-    return func.lower(func.unaccent(col))
+    return func.lower(
+        func.unaccent(
+            func.regexp_replace(
+                func.translate(col, _FOLD_INVISIBLES, text("''")),
+                _FOLD_WHITESPACE_RUN,
+                text("' '"),
+                text("'g'"),
+            )
+        )
+    )
 
 
 def _visible_names_subquery(

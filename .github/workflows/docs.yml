@@ -10,9 +10,15 @@ name: Deploy Docs
 on:
   push:
     branches: [master]
+    # Everything the build reads besides src/: docs/changelog.md includes the
+    # root CHANGELOG.md, and the gen-files scripts generate the reference pages.
+    # Every release edits CHANGELOG.md, so each release also refreshes the
+    # reference pages generated from src/.
     paths:
       - "docs/**"
       - "mkdocs.yml"
+      - "CHANGELOG.md"
+      - "scripts/gen_*.py"
       - ".github/workflows/docs.yml"
   workflow_dispatch: {}
 

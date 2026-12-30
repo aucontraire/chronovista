@@ -611,16 +611,16 @@ class EntityMentionRepository(
         segment-bound mentions and ``uq_entity_mentions_manual`` for manual
         mentions.
 
+        Rows are sent in chunks that stay under the database driver's cap on
+        bound values per statement (#473), all in the caller's transaction, so
+        the batch is still atomic.
+
         Parameters
         ----------
         session : AsyncSession
             The database session.
         mentions : list[EntityMentionCreate]
             List of entity mentions to insert.
-
-        Rows are sent in chunks that stay under the database driver's cap on
-        bound values per statement (#473), all in the caller's transaction, so
-        the batch is still atomic.
 
         Returns
         -------

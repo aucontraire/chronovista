@@ -2294,6 +2294,33 @@ class TestLockForHistory:
     async def test_an_empty_set_is_a_no_op(self, db_session: AsyncSession) -> None:
         await TranscriptSegmentRepository().lock_for_history(db_session, [])
 
+    async def test_more_ids_than_one_statement_can_bind_are_all_locked(
+        self, committed_sessions: async_sessionmaker[AsyncSession]
+    ) -> None:
+        """#460: asyncpg refuses a statement with more than 32,767 parameters, so the
+        list is locked in pieces. Ids that match no row still count against the cap.
+        The real segment has the highest id, so it falls in the last piece: it is
+        locked only if every piece ran. Mutations: one statement for every id, and
+        asyncpg raises; only the first piece, and the segment stays free."""
+        async with committed_sessions() as setup:
+            await _seed_video(setup, "undoLock003")
+            await _seed_transcript(setup, "undoLock003", "en")
+            segment = await _seed_segment(setup, "undoLock003", "en")
+            await setup.commit()
+            segment_id = segment.id
+        ids = [segment_id] + [segment_id - n for n in range(1, 40_000)]
+
+        async with committed_sessions() as a, committed_sessions() as probe:
+            await TranscriptSegmentRepository().lock_for_history(a, ids)
+            with pytest.raises(DBAPIError):
+                await probe.execute(
+                    select(TranscriptSegmentDB.id)
+                    .where(TranscriptSegmentDB.id == segment_id)
+                    .with_for_update(nowait=True)
+                )
+            await probe.rollback()
+            await a.rollback()
+
     async def test_inserting_a_row_that_references_a_locked_segment_is_not_blocked(
         self, committed_sessions: async_sessionmaker[AsyncSession]
     ) -> None:

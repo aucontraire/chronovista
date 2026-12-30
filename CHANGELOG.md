@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.144.3] - 2026-12-29
+
+A correction that touches a very large number of segments no longer fails.
+
+### Fixed
+
+- **Locking a very long list of segments failed.** Before a correction is written, its segments
+  are locked so that two writers can't change one segment at once. They were locked in a single
+  database statement, and a statement can carry at most 32,767 values, so a correction over more
+  segments than that would have failed with "the number of query arguments cannot exceed 32767"
+  ([#460](https://github.com/aucontraire/chronovista/issues/460)). No current path sends that
+  many (a batch correction locks at most a few hundred segments at a time), so nothing failed in
+  practice. The segments are now locked in pieces, still in id order, so two writers still can't
+  deadlock.
+
+### Upgrade
+
+No migration. Rebuild the app container.
+
 ## [0.144.2] - 2026-12-29
 
 A large rescan no longer crashes at the default batch size.

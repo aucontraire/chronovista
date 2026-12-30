@@ -8,13 +8,16 @@ per Feature 008: Transcript Segment Table (Phase 2).
 from __future__ import annotations
 
 from datetime import UTC, datetime
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from sqlalchemy.dialects import postgresql as pg_dialect
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from chronovista.db.models import TranscriptSegment as TranscriptSegmentDB
 from chronovista.models.transcript_segment import TranscriptSegmentCreate
+from chronovista.repositories.transcript_correction_repository import ID_CHUNK
 from chronovista.repositories.transcript_segment_repository import (
     TranscriptSegmentRepository,
 )
@@ -613,3 +616,47 @@ class TestTranscriptSegmentRepositoryInitialization:
         """Test repository has correct model attribute."""
         repo = TranscriptSegmentRepository()
         assert repo.model == TranscriptSegmentDB
+
+
+class TestLockForHistoryChunking:
+    """``lock_for_history`` splits a long id list under the driver's parameter cap
+    and keeps the locks in id order across the pieces (#460, P1)."""
+
+    @staticmethod
+    def _locked_ids(statement: Any) -> list[int]:
+        """The ids one lock statement binds, in the order it sends them."""
+        compiled = statement.compile(
+            dialect=pg_dialect.dialect(),
+            compile_kwargs={"render_postcompile": True},
+        )
+        return [v for v in compiled.params.values() if isinstance(v, int)]
+
+    async def test_a_long_list_is_locked_in_ascending_chunks(self) -> None:
+        """Mutations: one statement for every id, or the chunks walked in reverse,
+        and this goes red."""
+        session = AsyncMock(spec=AsyncSession)
+        total = 2 * ID_CHUNK + 7
+        shuffled = list(range(total, 0, -1)) + [5, 5, total]
+
+        await TranscriptSegmentRepository().lock_for_history(session, shuffled)
+
+        chunks = [self._locked_ids(c.args[0]) for c in session.execute.call_args_list]
+        assert len(chunks) == 3
+        assert all(len(chunk) <= ID_CHUNK for chunk in chunks)
+        assert [i for chunk in chunks for i in chunk] == list(range(1, total + 1))
+
+    async def test_a_list_that_fits_is_one_statement(self) -> None:
+        session = AsyncMock(spec=AsyncSession)
+
+        await TranscriptSegmentRepository().lock_for_history(
+            session, list(range(ID_CHUNK, 0, -1))
+        )
+
+        session.execute.assert_awaited_once()
+
+    async def test_an_empty_list_sends_nothing(self) -> None:
+        session = AsyncMock(spec=AsyncSession)
+
+        await TranscriptSegmentRepository().lock_for_history(session, [])
+
+        session.execute.assert_not_awaited()

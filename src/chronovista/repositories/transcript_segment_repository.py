@@ -58,6 +58,7 @@ from chronovista.repositories.base import (
     BaseSQLAlchemyRepository,
     escape_like_pattern,
 )
+from chronovista.repositories.transcript_correction_repository import ID_CHUNK
 
 
 def translate_python_regex_to_posix(pattern: str) -> str:
@@ -1188,8 +1189,10 @@ class TranscriptSegmentRepository(
         there are no history rows to lock, which is how two first corrections both
         wrote version 1.
 
-        Several segments are locked in one statement, in id order, so any two callers
-        lock shared rows in the same order and cannot deadlock on them. Taking these
+        Segments are locked in id order, so any two callers lock shared rows in the
+        same order and cannot deadlock on them. A long list is locked in chunks of
+        ``ID_CHUNK`` ids, ascending across chunks, so the order holds and no statement
+        passes the driver's parameter cap (#460). Taking these
         locks before any proximity scope makes the global order segments (key order)
         → scopes → counters → transcripts (key order) → commit (P1). Locking a row
         this transaction already holds is a no-op. Dry runs and previews never call
@@ -1213,15 +1216,15 @@ class TranscriptSegmentRepository(
         segment_ids : Sequence[int]
             The segments to lock; duplicates and order do not matter.
         """
-        if not segment_ids:
-            return
-        await session.execute(
-            select(TranscriptSegmentDB)
-            .where(TranscriptSegmentDB.id.in_(sorted(set(segment_ids))))
-            .order_by(TranscriptSegmentDB.id)
-            .with_for_update(key_share=True)
-            .execution_options(populate_existing=True)
-        )
+        ids = sorted(set(segment_ids))
+        for start in range(0, len(ids), ID_CHUNK):
+            await session.execute(
+                select(TranscriptSegmentDB)
+                .where(TranscriptSegmentDB.id.in_(ids[start : start + ID_CHUNK]))
+                .order_by(TranscriptSegmentDB.id)
+                .with_for_update(key_share=True)
+                .execution_options(populate_existing=True)
+            )
 
     async def get_video_ids_with_corrections(
         self, session: AsyncSession, video_ids: list[str]

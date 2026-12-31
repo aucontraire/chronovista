@@ -31,6 +31,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from chronovista.repositories.entity_mention_repository import ScanMentionChanges
 from chronovista.services.entity_mention_scan_service import _PatternMatcher
 
 # CRITICAL: Module-level asyncio marker ensures async tests run properly
@@ -1501,12 +1502,11 @@ class TestFullRescan:
         factory = _make_session_factory(session)
         svc = _build_service(factory)
         svc._mention_repo.delete_by_scope = AsyncMock(return_value=0)
-        svc._mention_repo.delete_transcript_mentions_by_segments = AsyncMock(
-            return_value=3
+        stale_id = _make_uuid()
+        svc._mention_repo.scan_mention_changes = AsyncMock(
+            return_value=ScanMentionChanges([stale_id], {entity_id}, set(), [])
         )
-        svc._mention_repo.entities_with_transcript_mentions_in_segments = AsyncMock(
-            return_value=[entity_id]
-        )
+        svc._mention_repo.delete_mentions_by_ids = AsyncMock(return_value=1)
         svc._mention_repo.bulk_create_with_conflict_skip = AsyncMock(return_value=0)
         svc._mention_repo.update_entity_counters = AsyncMock()
         svc._mention_repo.update_alias_counters = AsyncMock()
@@ -1524,8 +1524,9 @@ class TestFullRescan:
 
         # New per-batch delete is used; the old upfront delete_by_scope is not.
         svc._mention_repo.delete_by_scope.assert_not_called()
-        svc._mention_repo.delete_transcript_mentions_by_segments.assert_called_once()
-        kw = svc._mention_repo.delete_transcript_mentions_by_segments.call_args.kwargs
+        assert svc._mention_repo.delete_mentions_by_ids.call_args.args[1] == [stale_id]
+        kw = svc._mention_repo.scan_mention_changes.call_args.kwargs
+        assert kw["spanning"] is False
         assert kw["segment_ids"] == [101]
         assert entity_id in kw["entity_ids"]
         # The delete-affected entity is recomputed even though it matched nothing.
@@ -2718,12 +2719,11 @@ class TestFullRescanSourceScoping:
         factory = _make_session_factory(session)
         svc = _build_service(factory)
         svc._mention_repo.delete_by_scope = AsyncMock(return_value=0)
-        svc._mention_repo.delete_transcript_mentions_by_segments = AsyncMock(
-            return_value=2
+        stale_id = _make_uuid()
+        svc._mention_repo.scan_mention_changes = AsyncMock(
+            return_value=ScanMentionChanges([stale_id], {entity_id}, set(), [])
         )
-        svc._mention_repo.entities_with_transcript_mentions_in_segments = AsyncMock(
-            return_value=[]
-        )
+        svc._mention_repo.delete_mentions_by_ids = AsyncMock(return_value=1)
         svc._mention_repo.bulk_create_with_conflict_skip = AsyncMock(return_value=0)
         svc._mention_repo.update_entity_counters = AsyncMock()
         svc._mention_repo.update_alias_counters = AsyncMock()
@@ -2739,7 +2739,7 @@ class TestFullRescanSourceScoping:
         ):
             await svc.scan(full_rescan=True, dry_run=False)
 
-        svc._mention_repo.delete_transcript_mentions_by_segments.assert_called_once()
+        svc._mention_repo.delete_mentions_by_ids.assert_called_once()
         svc._mention_repo.delete_by_scope.assert_not_called()
 
 

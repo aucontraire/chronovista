@@ -17,6 +17,10 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from chronovista.models.enums import DetectionMethod
+from chronovista.repositories.entity_mention_repository import (
+    MentionSpan,
+    ScanMentionChanges,
+)
 from chronovista.services.entity_mention_scan_service import (
     EntityMentionScanService,
     ScanResult,
@@ -27,14 +31,14 @@ from chronovista.services.entity_mention_scan_service import (
 pytestmark = pytest.mark.asyncio
 
 
-def _pattern(name: str) -> _EntityPattern:
+def _pattern(name: str, *aliases: str) -> _EntityPattern:
     """A minimal entity pattern matching ``name`` (folded alias alternation)."""
     return _EntityPattern(
         entity_id=uuid.uuid4(),
         canonical_name=name,
         entity_type="person",
-        pg_pattern=re.escape(name),
-        alias_names=[name],
+        pg_pattern="|".join(re.escape(n) for n in (name, *aliases)),
+        alias_names=[name, *aliases],
     )
 
 
@@ -48,13 +52,33 @@ def _seg(seg_id: int, text: str) -> SimpleNamespace:
     )
 
 
+def _stored(
+    pat: _EntityPattern, segment_id: int, start: int, end: int, last: int | None = None
+) -> MentionSpan:
+    """A scan-written mention already in the database."""
+    return MentionSpan(
+        id=uuid.uuid4(),
+        entity_id=pat.entity_id,
+        video_id="testvideo01",
+        language_code="en",
+        segment_id=segment_id,
+        end_segment_id=last,
+        match_start=start,
+        match_end=end,
+        mention_text=pat.canonical_name,
+        detection_method="rule_match",
+        counts=True,
+    )
+
+
 async def _run(
     segments: list[SimpleNamespace],
     patterns: list[_EntityPattern],
     *,
     full_rescan: bool = False,
     dry_run: bool = False,
-    delete_affected: list[Any] | None = None,
+    changes: ScanMentionChanges | None = None,
+    stored: list[MentionSpan] | None = None,
 ) -> tuple[list[Any], ScanResult, MagicMock]:
     svc = EntityMentionScanService(session_factory=MagicMock())
     repo = MagicMock()
@@ -65,15 +89,16 @@ async def _run(
         return len(mentions)
 
     repo.bulk_create_with_conflict_skip = AsyncMock(side_effect=_bulk)
-    repo.delete_spanning_mentions_by_segments = AsyncMock(return_value=0)
+    repo.delete_mentions_by_ids = AsyncMock(return_value=0)
     repo.delete_in_segment_mentions_at = AsyncMock(return_value=0)
-    repo.entities_with_transcript_mentions_in_segments = AsyncMock(
-        return_value=delete_affected or []
-    )
+
+    async def _changes(_session: Any, **kwargs: Any) -> ScanMentionChanges:
+        return changes or ScanMentionChanges([], set(), set(), kwargs["mentions"])
+
+    repo.scan_mention_changes = AsyncMock(side_effect=_changes)
     repo.update_entity_counters = AsyncMock()
     repo.update_alias_counters = AsyncMock()
-    # #426: no mention recorded by a correction in these transcripts.
-    repo.transcript_mention_spans = AsyncMock(return_value=[])
+    repo.transcript_mention_spans = AsyncMock(return_value=stored or [])
     svc._mention_repo = repo
 
     session = AsyncMock()
@@ -155,6 +180,7 @@ class TestCrossSegmentDetection:
                 _seg(3, "Bravo again"),
             ],
             [short, long_],
+            stored=[_stored(short, 2, 0, 5), _stored(short, 3, 0, 5)],
         )
 
         # The spanning match is written.
@@ -231,32 +257,69 @@ class TestCrossSegmentDetection:
         assert result.dry_run_matches is not None
         assert len(result.dry_run_matches) == 1
 
-    async def test_full_rescan_deletes_spanning_scope(self) -> None:
+    async def test_full_rescan_compares_spanning_mentions_only(self) -> None:
         pat = _pattern("Alfa Bravo")
         _captured, _result, repo = await _run(
             [_seg(1, "Alfa"), _seg(2, "Bravo")], [pat], full_rescan=True
         )
-        repo.delete_spanning_mentions_by_segments.assert_awaited_once()
+        kwargs = repo.scan_mention_changes.await_args.kwargs
+        assert kwargs["spanning"] is True
+        assert kwargs["segment_ids"] == [1, 2]
 
-    async def test_full_rescan_recounts_deleted_affected_entities(self) -> None:
-        # Under --full, an entity whose span was DELETED but not re-detected (a
-        # different entity still matches, so the transcript isn't empty) must still be
-        # recounted so its stale count is corrected (SC-007 convergence invariant).
-        import uuid as _uuid
-
-        gone = _uuid.uuid4()
-        pat = _pattern("Alfa Bravo")  # this one still matches -> transcript non-empty
+    async def test_full_rescan_recounts_the_entity_of_a_disappeared_span(self) -> None:
+        # An entity whose span is no longer derived must still be recounted, or its
+        # stored count goes stale (SC-007 convergence invariant).
+        gone, row = uuid.uuid4(), uuid.uuid4()
         captured, _result, repo = await _run(
             [_seg(1, "intro Alfa"), _seg(2, "Bravo outro")],
-            [pat],
+            [_pattern("Alfa Bravo")],
             full_rescan=True,
-            delete_affected=[gone],
+            changes=ScanMentionChanges([row], {gone}, {("testvideo01", "en")}, []),
         )
-        assert len(captured) == 1  # the still-matching span is detected
-        repo.update_entity_counters.assert_awaited_once()
-        _session, ids = repo.update_entity_counters.await_args.args
-        assert gone in ids  # the disappeared-span entity is recounted
-        assert pat.entity_id in ids  # and the still-detected one
+        assert captured == []
+        assert repo.delete_mentions_by_ids.await_args.args[1] == [row]
+        assert repo.update_entity_counters.await_args.args[1] == [gone]
+
+    @pytest.mark.parametrize("full_rescan", [True, False])
+    async def test_an_unchanged_transcript_writes_and_recounts_nothing(
+        self, full_rescan: bool
+    ) -> None:
+        """Recounting an entity reads all its mentions in the library, so doing it for
+        transcripts where nothing changed was most of a full scan's time."""
+        pat = _pattern("Alfa Bravo")
+        captured, result, repo = await _run(
+            [_seg(1, "Alfa"), _seg(2, "Bravo")],
+            [pat],
+            full_rescan=full_rescan,
+            changes=ScanMentionChanges([], set(), set(), []),
+            stored=[_stored(pat, 1, 0, 5, last=2)],
+        )
+        assert captured == []
+        assert result.mentions_skipped == 1
+        repo.update_entity_counters.assert_not_awaited()
+        repo.update_alias_counters.assert_not_awaited()
+
+    async def test_a_split_name_replaces_the_alias_stored_at_its_start(self) -> None:
+        """ "Alfa" is stored where "Alfa | Bravo" now begins. It is removed, so its
+        position does not count as taken and the full name is written."""
+        pat = _pattern("Alfa Bravo", "Alfa")
+        captured, _result, repo = await _run(
+            [_seg(1, "Alfa"), _seg(2, "Bravo")], [pat], stored=[_stored(pat, 1, 0, 4)]
+        )
+        targets = repo.delete_in_segment_mentions_at.await_args.kwargs["targets"]
+        assert targets == [(1, pat.entity_id, 0, 4)]
+        assert [(m.segment_id, m.end_segment_id) for m in captured] == [(1, 2)]
+
+    async def test_an_already_removed_overlap_is_not_removed_again(self) -> None:
+        """The overlapped "Bravo" is gone since the last scan: nothing to delete."""
+        short, long_ = _pattern("Bravo"), _pattern("Alfa Bravo")
+        _captured, _result, repo = await _run(
+            [_seg(1, "Alfa"), _seg(2, "Bravo")],
+            [short, long_],
+            stored=[_stored(long_, 1, 0, 5, last=2)],
+        )
+        repo.delete_in_segment_mentions_at.assert_not_awaited()
+        repo.update_entity_counters.assert_not_awaited()
 
     async def test_single_segment_transcript_skipped(self) -> None:
         pat = _pattern("Alfa Bravo")

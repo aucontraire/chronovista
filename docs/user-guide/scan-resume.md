@@ -65,7 +65,8 @@ continues the title phase from where it stopped.
   run; a later `--resume` continues past that bound.
 - **A missing or unreadable resume file is not an error.** The scan warns and
   starts fresh rather than failing or resuming from a bad position.
-- **`--full` stays safe under interrupt.** A full re-scan deletes and re-derives
-  its mentions one batch at a time, committed together, so no segment is ever
-  left with its old mentions removed and the new ones not yet written — even if
-  you stop midway. Manually added mentions are never touched.
+- **`--full` stays safe under interrupt.** A full re-scan re-derives its mentions
+  one batch at a time and commits each batch's changes together, so no segment is
+  ever left with its old mentions removed and the new ones not yet written — even
+  if you stop midway. Transcript mentions that are already right are left as they
+  are. Manually added mentions are never touched.

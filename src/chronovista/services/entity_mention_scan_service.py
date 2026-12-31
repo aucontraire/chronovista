@@ -1294,41 +1294,38 @@ class EntityMentionScanService:
                     matched_video_ids.add(m.video_id)
 
                 if not dry_run:
-                    # (#291) Per-batch, resumable-unit write: mark scopes; under
-                    # --full, delete this batch's existing transcript mentions and
-                    # re-insert the freshly detected ones, then recompute counters
-                    # for every entity this batch changed, and COMMIT — all together.
-                    # The entities whose counts change are those matched now PLUS any
-                    # whose mentions this batch deletes (so an entity that matched
-                    # nothing new but lost mentions is still made consistent).
-                    batch_segment_ids = [r.id for r in batch_rows]
-                    batch_touched: set[uuid.UUID] = {
-                        m.entity_id for m in batch_mentions
-                    }
-                    delete_affected: list[uuid.UUID] = []
+                    # (#291) Per-batch, resumable-unit write: mark scopes, delete the
+                    # stored rows --full no longer derives, insert the new ones, then
+                    # recount every entity this batch changed, and COMMIT together.
+                    # Unchanged rows are not rewritten, and their entities not recounted.
+                    stale_ids: list[uuid.UUID] = []
+                    batch_touched: set[uuid.UUID] = set()
+                    batch_scopes: set[tuple[str, str]] = set()
                     if full_rescan:
-                        delete_affected = await self._mention_repo.entities_with_transcript_mentions_in_segments(
+                        changes = await self._mention_repo.scan_mention_changes(
                             session,
-                            segment_ids=batch_segment_ids,
+                            segment_ids=[r.id for r in batch_rows],
                             entity_ids=scoped_entity_ids,
+                            spanning=False,
+                            mentions=batch_mentions,
                         )
-                        batch_touched.update(delete_affected)
+                        result.mentions_skipped += len(batch_mentions) - len(
+                            changes.missing
+                        )
+                        stale_ids, batch_mentions = changes.stale_ids, changes.missing
+                        batch_touched.update(changes.stale_entity_ids)
+                        batch_scopes.update(changes.stale_scopes)
+                    batch_touched.update(m.entity_id for m in batch_mentions)
 
                     # Feature 116 (T010): mark the (video, language) scopes this batch
                     # changes stale, committed with the batch so invalidation is as
-                    # durable as the mention write. Inserts come from the new mentions;
-                    # pure removals (a --full delete that re-inserts nothing for a
-                    # scope) are covered by the scanned segments when a delete occurs.
+                    # durable as the mention write.
                     # Marked first: lock order P1 (Feature 121 FR-008a).
-                    batch_scopes: set[tuple[str, str]] = {
+                    batch_scopes.update(
                         (m.video_id, m.language_code)
                         for m in batch_mentions
                         if m.language_code is not None
-                    }
-                    if full_rescan and delete_affected:
-                        batch_scopes.update(
-                            (r.video_id, r.language_code) for r in batch_rows
-                        )
+                    )
                     for scope_video_id, scope_language in sorted(batch_scopes):
                         await self._proximity_repo.invalidate_proximity_scopes(
                             session,
@@ -1337,11 +1334,9 @@ class EntityMentionScanService:
                             reason="scan",
                         )
 
-                    if full_rescan:
-                        await self._mention_repo.delete_transcript_mentions_by_segments(
-                            session,
-                            segment_ids=batch_segment_ids,
-                            entity_ids=scoped_entity_ids,
+                    if stale_ids:
+                        await self._mention_repo.delete_mentions_by_ids(
+                            session, stale_ids
                         )
 
                     if batch_mentions:
@@ -1649,7 +1644,10 @@ class EntityMentionScanService:
             recorded: dict[uuid.UUID, list[tuple[int, int]]] = {}
             spanning_found = any(
                 index.resolve_span(m_start, m_end).end_segment_id is not None
-                for _eid, m_start, m_end, _txt, _pat in final_matches
+                for m_start, m_end in (
+                    *((m[1], m[2]) for m in final_matches),
+                    *((shadow[1], shadow[2]) for shadow in winning_shadows),
+                )
             )
             spans_in_transcript = (
                 await self._mention_repo.transcript_mention_spans(
@@ -1767,6 +1765,16 @@ class EntityMentionScanService:
                         if target not in suppression_targets:
                             suppression_targets.append(target)
 
+                # Only rows that exist: a scan that finds them already gone changes
+                # nothing, so it must not mark the transcript or recount anyone.
+                stored_positions = {
+                    (s.segment_id, s.entity_id, s.match_start, s.match_end)
+                    for s in stored_in_segment
+                }
+                suppression_targets = [
+                    t for t in suppression_targets if t in stored_positions
+                ]
+
             mentions: list[EntityMentionCreate] = []
             for entity_id, m_start, m_end, matched_text, pat in final_matches:
                 anchor = index.resolve_span(m_start, m_end)
@@ -1819,32 +1827,48 @@ class EntityMentionScanService:
             if dry_run:
                 result.mentions_found += len(mentions)
                 continue
-            if not mentions and not full_rescan and not suppression_targets:
-                continue
-
-            seg_ids = [s.id for s in segs]
-            touched: set[uuid.UUID] = {m.entity_id for m in mentions}
-            delete_affected: list[uuid.UUID] = []
+            stale_ids: list[uuid.UUID] = []
+            touched: set[uuid.UUID] = set()
+            derived = len(mentions)
             if full_rescan:
-                # An entity whose spanning mention this delete removes must be
-                # recomputed even if nothing new was detected for it — otherwise a
-                # disappeared span leaves a stale count. Mirrors the per-segment
-                # path's delete_affected handling (SC-007 convergence invariant).
-                delete_affected = await self._mention_repo.entities_with_transcript_mentions_in_segments(
-                    session, segment_ids=seg_ids, entity_ids=scoped_entity_ids
+                changes = await self._mention_repo.scan_mention_changes(
+                    session,
+                    segment_ids=[s.id for s in segs],
+                    entity_ids=scoped_entity_ids,
+                    spanning=True,
+                    mentions=mentions,
                 )
-                touched.update(delete_affected)
+                stale_ids, mentions = changes.stale_ids, changes.missing
+                # An entity whose span disappeared is recounted even if nothing new was
+                # detected for it (SC-007 convergence invariant).
+                touched.update(changes.stale_entity_ids)
+            else:
+                # The insert would skip these on their start; dropping them here keeps
+                # an unchanged transcript from being marked and recounted.
+                starts = {
+                    (s.entity_id, s.segment_id, s.match_start)
+                    for s in spans_in_transcript
+                }
+                mentions = [
+                    m
+                    for m in mentions
+                    if (m.entity_id, m.segment_id, m.match_start) not in starts
+                    or (m.segment_id, m.entity_id, m.match_start)
+                    in {t[:3] for t in suppression_targets}
+                ]
+            result.mentions_skipped += derived - len(mentions)
+            if not mentions and not stale_ids and not suppression_targets:
+                continue
+            touched.update(m.entity_id for m in mentions)
+
             # Feature 116 (T010): a spanning-mention add/remove changes proximity too,
             # so mark this transcript's (video, language) stale when it mutates.
             # Marked first: lock order P1 (Feature 121 FR-008a).
-            if mentions or delete_affected or suppression_targets:
-                await self._proximity_repo.invalidate_proximity_scopes(
-                    session, video_id=video_id, language_code=lang, reason="scan"
-                )
-            if full_rescan:
-                await self._mention_repo.delete_spanning_mentions_by_segments(
-                    session, segment_ids=seg_ids, entity_ids=scoped_entity_ids
-                )
+            await self._proximity_repo.invalidate_proximity_scopes(
+                session, video_id=video_id, language_code=lang, reason="scan"
+            )
+            if stale_ids:
+                await self._mention_repo.delete_mentions_by_ids(session, stale_ids)
             if suppression_targets:
                 # Single-pool compete (FR-005/FR-006): remove the in-segment
                 # mentions the surviving spanning match out-competed. Their

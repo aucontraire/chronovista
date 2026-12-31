@@ -366,8 +366,8 @@ class TestIdempotentRerun:
         self, db_session: AsyncSession
     ) -> None:
         """
-        full_rescan=True must delete existing mentions and re-detect,
-        ending with the same total (not doubled).
+        full_rescan=True must re-detect every mention and end with the same
+        total (not doubled).
         """
         await _seed_channel(db_session)
         await _seed_video(db_session, video_id(seed="ir_002"))
@@ -394,9 +394,9 @@ class TestIdempotentRerun:
             (await db_session.execute(select(EntityMentionDB))).scalars().all()
         )
 
-        # Row count must match — full rescan replaces, not doubles
+        # The stored row is already right: kept, neither doubled nor rewritten.
         assert count_after_full == count_after_first
-        assert result2.mentions_found >= 1
+        assert (result2.mentions_found, result2.mentions_skipped) == (0, 1)
 
 
 # ---------------------------------------------------------------------------

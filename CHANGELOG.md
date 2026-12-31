@@ -7,6 +7,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.144.6] - 2026-12-30
+
+A full transcript rescan is much faster, because it only writes what changed.
+
+### Changed
+
+- **`scan --full` leaves mentions that are already right alone.** It used to delete and re-insert
+  every transcript mention, even when the new row was the same as the old one. That made every
+  entity look changed, so each batch recounted all of its entities over every mention they have
+  in the library, which took most of the scan's time. It now compares what it finds with what is
+  stored, and deletes, inserts and recounts only what differs. On a large library (4.2 million
+  segments, 2,607 entities) a full transcript rescan with little to change took 74 minutes, against
+  an estimated 4 hours before. A rescan with much to change gains less.
+- **Unchanged transcripts keep their proximity results.** A full rescan no longer makes the
+  background worker recompute transcript neighbours for transcripts it did not change.
+- **For transcripts, "Mentions found" under `--full` now means newly written mentions.** Ones
+  that were already right are counted under "Mentions skipped", as in a normal scan.
+- **A normal scan no longer recounts entities for names split across segments** that it had
+  already recorded.
+
+### Upgrade
+
+No migration, and no rescan needed. Rebuild the app container.
+
 ## [0.144.5] - 2026-12-30
 
 Scanning for entity names is much faster, and finds the same names.

@@ -8,7 +8,7 @@ for the entity_mentions table.
 from __future__ import annotations
 
 import uuid
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import Any, NamedTuple
 
 from sqlalchemy import (
@@ -472,6 +472,26 @@ def _stored_gap_kinds(kinds: Sequence[GapKind | str] | None) -> list[str] | None
     return None if kinds is None else [GapKind(kind).value for kind in kinds]
 
 
+def _mention_values(mention: EntityMentionCreate) -> dict[str, Any]:
+    """The column values a mention is stored with."""
+    values = mention.model_dump()
+    for column in ("detection_method", "mention_source"):
+        if hasattr(values.get(column), "value"):
+            values[column] = values[column].value
+    values["gap_kinds"] = _stored_gap_kinds(values.get("gap_kinds"))
+    return values
+
+
+class ScanMentionChanges(NamedTuple):
+    """What a full rescan must write: the stored rows it no longer derives, and the
+    derived mentions not stored yet. Everything else is already right."""
+
+    stale_ids: list[uuid.UUID]
+    stale_entity_ids: set[uuid.UUID]
+    stale_scopes: set[tuple[str, str]]
+    missing: list[EntityMentionCreate]
+
+
 class MentionSpan(NamedTuple):
     """A positioned transcript mention's identity and offsets (#426)."""
 
@@ -658,14 +678,7 @@ class EntityMentionRepository(
         if not mentions:
             return 0
 
-        values = [m.model_dump() for m in mentions]
-        # Convert enum fields to their string values
-        for v in values:
-            if hasattr(v["detection_method"], "value"):
-                v["detection_method"] = v["detection_method"].value
-            if hasattr(v.get("mention_source"), "value"):
-                v["mention_source"] = v["mention_source"].value
-            v["gap_kinds"] = _stored_gap_kinds(v.get("gap_kinds"))
+        values = [_mention_values(m) for m in mentions]
 
         # A row binds its own values plus one per Python-side column default (the
         # generated id), so a new column or default cannot bring the limit back.
@@ -743,50 +756,77 @@ class EntityMentionRepository(
         result = await session.execute(stmt)
         return int(result.rowcount)
 
-    async def entities_with_transcript_mentions_in_segments(
+    async def scan_mention_changes(
         self,
         session: AsyncSession,
         *,
         segment_ids: list[int],
-        entity_ids: list[uuid.UUID] | None = None,
-    ) -> list[uuid.UUID]:
-        """Return entity ids with a ``rule_match``/``transcript`` mention in the
-        given segments.
+        entity_ids: list[uuid.UUID],
+        spanning: bool,
+        mentions: list[EntityMentionCreate],
+    ) -> ScanMentionChanges:
+        """Compare what a ``--full`` rescan derived with what is stored.
 
-        Used by the resumable ``--full`` rescan (#291): before a batch deletes its
-        segments' machine-detected mentions, the caller collects the entities
-        whose counts that delete will change, so their counters can be recomputed
-        in the same per-batch commit (keeping counters consistent with committed
-        mentions even for an entity that matches nothing new in the batch).
+        A rescan mostly re-derives the rows it wrote before. Deleting and re-inserting
+        those made every entity in the batch look changed, and each one's counters were
+        recounted over all its mentions in the library, which was most of a full scan's
+        time. Rows equal in every column the scan writes are therefore left alone.
+
+        Only the scan's own transcript rows (:data:`SCAN_DETECTION_METHODS`) are
+        considered, so manual and correction-derived mentions are never stale here.
+        The per-segment pass owns single-segment mentions and the cross-segment pass
+        owns spanning ones (Feature 081); each compares its own kind.
 
         Parameters
         ----------
         session : AsyncSession
             Active async session.
         segment_ids : list[int]
-            Transcript segment ids to look within. An empty list returns ``[]``.
-        entity_ids : list[uuid.UUID] | None, optional
-            Restrict to these entities. ``None`` (default) applies no entity
-            restriction; an empty list matches no entities.
+            The segments that were scanned.
+        entity_ids : list[uuid.UUID]
+            The entities that were scanned for.
+        spanning : bool
+            Compare mentions that span segments (``True``) or lie in one (``False``).
+        mentions : list[EntityMentionCreate]
+            Every mention the scan derived for these segments and entities.
 
         Returns
         -------
-        list[uuid.UUID]
-            Distinct entity ids with a matching mention.
+        ScanMentionChanges
+            The stored rows to delete and the mentions to insert.
         """
-        if not segment_ids:
-            return []
-        stmt = select(distinct(EntityMentionDB.entity_id)).where(
-            EntityMentionDB.segment_id.in_(segment_ids),
-            # Must match what the --full delete removes (SCAN_DETECTION_METHODS):
-            # an entity whose only batch mentions are asr_match still has rows
-            # deleted, so its counters must be recomputed or they go stale.
-            EntityMentionDB.detection_method.in_(SCAN_DETECTION_METHODS),
-            EntityMentionDB.mention_source == "transcript",
+        columns = sorted(EntityMentionCreate.model_fields)
+
+        def key(values: Mapping[str, Any]) -> tuple[Any, ...]:
+            return tuple(
+                tuple(values[c]) if isinstance(values[c], list) else values[c]
+                for c in columns
+            )
+
+        derived = {key(_mention_values(m)): m for m in mentions}
+        end = EntityMentionDB.end_segment_id
+        stored = await session.execute(
+            select(
+                EntityMentionDB.id, *(getattr(EntityMentionDB, c) for c in columns)
+            ).where(
+                EntityMentionDB.segment_id.in_(segment_ids),
+                EntityMentionDB.entity_id.in_(entity_ids),
+                EntityMentionDB.detection_method.in_(SCAN_DETECTION_METHODS),
+                EntityMentionDB.mention_source == "transcript",
+                end.is_not(None) if spanning else end.is_(None),
+            )
         )
-        if entity_ids is not None:
-            stmt = stmt.where(EntityMentionDB.entity_id.in_(entity_ids))
-        return list((await session.execute(stmt)).scalars().all())
+        stale = []
+        for row in stored.mappings():
+            # Popped, so a second stored copy of the same mention is stale.
+            if derived.pop(key(dict(row)), None) is None:
+                stale.append(row)
+        return ScanMentionChanges(
+            stale_ids=[row["id"] for row in stale],
+            stale_entity_ids={row["entity_id"] for row in stale},
+            stale_scopes={(row["video_id"], row["language_code"]) for row in stale},
+            missing=list(derived.values()),
+        )
 
     async def entity_ids_with_mentions_on_transcript(
         self, session: AsyncSession, video_id: str, language_code: str
@@ -811,105 +851,6 @@ class EntityMentionRepository(
             )
         )
         return list((await session.execute(stmt)).scalars().all())
-
-    async def delete_transcript_mentions_by_segments(
-        self,
-        session: AsyncSession,
-        *,
-        segment_ids: list[int],
-        entity_ids: list[uuid.UUID] | None = None,
-    ) -> int:
-        """Delete the rule-scan's own transcript mentions for the given segments.
-
-        The per-batch, segment-scoped counterpart of ``delete_by_scope`` used by
-        the resumable ``--full`` rescan (#291): deleting only the current batch's
-        segments' rule-scan mentions (``SCAN_DETECTION_METHODS`` = ``rule_match`` +
-        ``asr_match``, the methods the scan re-derives) and re-inserting them in
-        the same commit closes the "deleted but not re-detected" window. Manual and
-        correction-derived mentions (and other detection methods / sources) are
-        never touched, so a rescan never clobbers human corrections.
-
-        **Cross-segment (Feature 081):** only NON-spanning mentions
-        (``end_segment_id IS NULL``) are deleted here. A spanning mention is
-        anchored at its first segment but derived from adjacent segments that may
-        fall in a different per-``id`` batch, so the per-segment batch delete would
-        drop it without re-detecting it. Spanning mentions are owned by the
-        per-transcript cross-segment pass, which deletes and re-inserts them under
-        its own transcript-scoped unit.
-
-        Parameters
-        ----------
-        session : AsyncSession
-            Active async session.
-        segment_ids : list[int]
-            Transcript segment ids whose mentions to delete. Empty ``→`` no-op.
-        entity_ids : list[uuid.UUID] | None, optional
-            Restrict the delete to these entities. ``None`` (default) applies no
-            entity restriction; an empty list deletes nothing.
-
-        Returns
-        -------
-        int
-            Number of mention rows deleted.
-        """
-        if not segment_ids:
-            return 0
-        stmt = delete(EntityMentionDB).where(
-            EntityMentionDB.segment_id.in_(segment_ids),
-            EntityMentionDB.detection_method.in_(SCAN_DETECTION_METHODS),
-            EntityMentionDB.mention_source == "transcript",
-            # Spanning mentions are owned by the per-transcript cross-segment pass.
-            EntityMentionDB.end_segment_id.is_(None),
-        )
-        if entity_ids is not None:
-            stmt = stmt.where(EntityMentionDB.entity_id.in_(entity_ids))
-        result = await session.execute(stmt)
-        return int(result.rowcount)
-
-    async def delete_spanning_mentions_by_segments(
-        self,
-        session: AsyncSession,
-        *,
-        segment_ids: list[int],
-        entity_ids: list[uuid.UUID] | None = None,
-    ) -> int:
-        """Delete the rule-scan's SPANNING transcript mentions for these segments.
-
-        The cross-segment counterpart of ``delete_transcript_mentions_by_segments``
-        (Feature 081): the per-transcript cross-segment pass owns spanning mentions
-        (``end_segment_id IS NOT NULL``), deleting and re-inserting them under a
-        transcript-scoped ``--full`` unit so a span anchored in one per-``id`` batch
-        but derived from adjacent segments is never dropped without being
-        re-detected. A spanning mention's anchor ``segment_id`` is always one of the
-        transcript's segments, so scoping by ``segment_id`` covers it.
-
-        Parameters
-        ----------
-        session : AsyncSession
-            Active async session.
-        segment_ids : list[int]
-            The transcript's segment ids. Empty ``→`` no-op.
-        entity_ids : list[uuid.UUID] | None, optional
-            Restrict the delete to these entities. ``None`` applies no restriction;
-            an empty list deletes nothing.
-
-        Returns
-        -------
-        int
-            Number of spanning mention rows deleted.
-        """
-        if not segment_ids:
-            return 0
-        stmt = delete(EntityMentionDB).where(
-            EntityMentionDB.segment_id.in_(segment_ids),
-            EntityMentionDB.detection_method.in_(SCAN_DETECTION_METHODS),
-            EntityMentionDB.mention_source == "transcript",
-            EntityMentionDB.end_segment_id.is_not(None),
-        )
-        if entity_ids is not None:
-            stmt = stmt.where(EntityMentionDB.entity_id.in_(entity_ids))
-        result = await session.execute(stmt)
-        return int(result.rowcount)
 
     async def delete_in_segment_mentions_at(
         self,
@@ -1414,9 +1355,8 @@ class EntityMentionRepository(
         """Return entity ids with a ``rule_match`` metadata mention in the given
         videos for the given sources.
 
-        The metadata counterpart of
-        ``entities_with_transcript_mentions_in_segments`` (#291), so a per-batch
-        ``--full`` metadata rescan can recompute the counters its delete changes.
+        A per-batch ``--full`` metadata rescan (#291) recomputes the counters its
+        delete changes for these.
 
         Parameters
         ----------

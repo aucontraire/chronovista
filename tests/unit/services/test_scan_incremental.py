@@ -13,6 +13,8 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from chronovista.repositories.entity_mention_repository import ScanMentionChanges
+
 pytestmark = pytest.mark.asyncio
 
 
@@ -82,9 +84,8 @@ def _wire(svc: Any) -> None:
     svc._mention_repo.bulk_create_with_conflict_skip = AsyncMock(return_value=0)
     svc._mention_repo.update_entity_counters = AsyncMock()
     svc._mention_repo.update_alias_counters = AsyncMock()
-    svc._mention_repo.delete_transcript_mentions_by_segments = AsyncMock(return_value=0)
-    svc._mention_repo.entities_with_transcript_mentions_in_segments = AsyncMock(
-        return_value=[]
+    svc._mention_repo.scan_mention_changes = AsyncMock(
+        return_value=ScanMentionChanges([], set(), set(), [])
     )
 
 

@@ -81,6 +81,8 @@ ASR forms and longest-match-wins arbitration.
 
 - **Home:** `EntityMentionScanService.detect_in_text`. Arbitration has its own single ranker.
 - **Status:** Enforced: `test_mention_single_source_fitness.py` and `tests/unit/architecture/test_shadowing_invariant.py`.
+  The scan skips entities that share no word with a text (`_PatternMatcher`); `tests/unit/services/test_scan_prefilter.py`
+  checks that skipping them never changes the answer.
 - **Check:** none on data; the guards above.
 - **Receipt:** #426. Corrections used a plain case-insensitive search that disagreed with the scan, so a corrected name
   and a rescan produced different rows.

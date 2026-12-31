@@ -49,9 +49,12 @@ starts fresh rather than resuming from a bad cursor.
 
 ## Why `--full` is safe under interrupt
 
-The upfront delete is gone. Under `--full`, each batch deletes the batch's own
-`rule_match` / transcript-source mentions and re-inserts the freshly-detected
-ones **in the same commit**. At every commit boundary a segment holds either its
+The upfront delete is gone. Under `--full`, each transcript batch compares the
+mentions it detects with the scan's own stored ones, then deletes the stored rows
+it no longer derives and inserts the missing ones **in the same commit**. Rows
+equal in every column the scan writes are not touched
+(`EntityMentionRepository.scan_mention_changes`). Title and description batches
+still delete and re-insert. At every commit boundary a segment holds either its
 pre-run mentions or its re-derived ones — never neither. The guarantee is
 **atomicity per batch**, deliberately *not* a per-entity count floor: a
 legitimate `--full` reduction (an alias was deleted, an exclusion added) *should*
@@ -68,7 +71,10 @@ Per-entity mention counts are recomputed from the mentions table for the entitie
 touched in each committed batch — including entities whose mentions were removed
 by that batch's `--full` delete. Because the recompute reads the table rather than
 adjusting a delta, it is idempotent and correct even if a batch is repeated on
-resume. When a `--full` run completes, a final recompute runs across the whole
+resume. It also reads *all* of an entity's mentions, not only the batch's, which is
+why a batch recounts only the entities it changed: recounting every entity a batch
+merely matched used to be about three quarters of a full scan's time. When a
+`--full` run completes, a final recompute runs across the whole
 scope, so an entity that had stale counters but no rows in any scanned batch is
 still reconciled.
 

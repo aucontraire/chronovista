@@ -17,12 +17,15 @@ from __future__ import annotations
 import uuid
 from datetime import UTC, datetime
 from typing import Any
+from unittest.mock import AsyncMock, patch
 
 import pytest
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from chronovista.db.models import EntityMention as EntityMentionDB
+from chronovista.db.models import NamedEntity as NamedEntityDB
+from chronovista.db.models import TranscriptSegment as TranscriptSegmentDB
 from chronovista.db.models import Video as VideoDB
 from chronovista.services.entity_mention_scan_service import EntityMentionScanService
 from tests.factories.id_factory import channel_id, video_id
@@ -213,6 +216,96 @@ class TestFullRescanDeleteScope:
         assert len(rows) == 4
         assert sum(1 for m in rows if m.mention_source == "manual") == 1
         assert sum(1 for m in rows if m.mention_source == "transcript") == 3
+
+
+class TestFullRescanWritesOnlyChanges:
+    """A full rescan leaves the rows it would write again exactly as they are."""
+
+    async def _scanned(
+        self, session: AsyncSession
+    ) -> tuple[EntityMentionScanService, uuid.UUID, dict[int, EntityMentionDB]]:
+        entity_id = await _seed_three_segments(session)
+        svc = EntityMentionScanService(
+            session_factory=_make_session_factory_from_session(session)
+        )
+        await svc.scan()
+        return svc, entity_id, await self._by_segment(session)
+
+    async def _by_segment(self, session: AsyncSession) -> dict[int, EntityMentionDB]:
+        session.expire_all()
+        rows = (await session.execute(select(EntityMentionDB))).scalars().all()
+        assert len({r.segment_id for r in rows}) == len(rows)
+        return {r.segment_id: r for r in rows if r.segment_id is not None}
+
+    async def test_an_unchanged_library_is_not_written_or_recounted(
+        self, db_session: AsyncSession
+    ) -> None:
+        svc, _entity_id, before = await self._scanned(db_session)
+        ids = {seg: row.id for seg, row in before.items()}
+        recounts = AsyncMock(wraps=svc._mention_repo.update_entity_counters)
+        marks = AsyncMock(wraps=svc._proximity_repo.invalidate_proximity_scopes)
+        with (
+            patch.object(svc._mention_repo, "update_entity_counters", recounts),
+            patch.object(svc._proximity_repo, "invalidate_proximity_scopes", marks),
+        ):
+            result = await svc.scan(batch_size=1, full_rescan=True)
+
+        assert (result.mentions_found, result.mentions_skipped) == (0, 3)
+        after = await self._by_segment(db_session)
+        assert {seg: row.id for seg, row in after.items()} == ids
+        marks.assert_not_awaited()
+        # Only the one recount of every entity that ends a completed --full run.
+        assert recounts.await_count == 1
+
+    @pytest.mark.parametrize(
+        ("column", "wrong"),
+        [
+            ("match_end", 4),
+            ("mention_text", "Foo"),
+            ("mention_context", None),
+            ("detection_method", "asr_match"),
+            ("confidence", 0.5),
+            ("gap_kinds", ["filler"]),
+        ],
+    )
+    async def test_a_row_wrong_in_any_column_is_replaced(
+        self, db_session: AsyncSession, column: str, wrong: Any
+    ) -> None:
+        svc, _entity_id, before = await self._scanned(db_session)
+        segment, *others = sorted(before)
+        ids = {seg: row.id for seg, row in before.items()}
+        right = getattr(before[segment], column)
+        assert right != wrong
+        setattr(before[segment], column, wrong)
+        await db_session.commit()
+
+        result = await svc.scan(full_rescan=True)
+
+        assert (result.mentions_found, result.mentions_skipped) == (1, 2)
+        after = await self._by_segment(db_session)
+        assert getattr(after[segment], column) == right
+        assert {after[s].id for s in others} == {ids[s] for s in others}
+
+    async def test_a_mention_no_longer_derived_goes_and_is_recounted(
+        self, db_session: AsyncSession
+    ) -> None:
+        svc, entity_id, before = await self._scanned(db_session)
+        segment_id = min(before)
+        segment = await db_session.get(TranscriptSegmentDB, segment_id)
+        assert segment is not None
+        segment.text = "nothing to find"
+        await db_session.commit()
+        marks = AsyncMock(wraps=svc._proximity_repo.invalidate_proximity_scopes)
+        with patch.object(svc._proximity_repo, "invalidate_proximity_scopes", marks):
+            # Stopped after the first batch, so the end-of-run recount cannot help.
+            await svc.scan(
+                batch_size=1, full_rescan=True, should_continue=lambda: False
+            )
+
+        assert segment_id not in await self._by_segment(db_session)
+        entity = await db_session.get(NamedEntityDB, entity_id)
+        assert entity is not None and entity.mention_count == 2
+        marks.assert_awaited_once()
 
 
 async def _seed_two_titled_videos(session: AsyncSession) -> None:

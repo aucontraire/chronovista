@@ -571,7 +571,7 @@ chronovista entities list --has-mentions --sort mentions
 | Mode | Flag | Behavior |
 |------|------|----------|
 | Incremental (default) | _(none)_ | Skips segments with existing mentions |
-| Full rescan | `--full` | Deletes existing `rule_match` mentions, then rescans |
+| Full rescan | `--full` | Rescans every segment, then removes scan-found mentions that no longer match and adds missing ones |
 | New entities only | `--new-entities-only` | Only scans entities with zero existing mentions |
 
 ### Limitations

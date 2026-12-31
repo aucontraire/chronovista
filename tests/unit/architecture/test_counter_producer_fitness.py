@@ -41,8 +41,6 @@ MENTION_WRITES = frozenset(
         "bulk_create_with_conflict_skip",
         "delete_mentions_by_ids",
         "delete_by_correction_ids",
-        "delete_transcript_mentions_by_segments",
-        "delete_spanning_mentions_by_segments",
         "delete_in_segment_mentions_at",
         "delete_by_scope",
         "move_mention_offsets",

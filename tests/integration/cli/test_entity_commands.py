@@ -956,10 +956,10 @@ class TestAddAliasCommand:
     def _no_recount(self) -> Iterator[None]:
         """add-alias recounts the entity (Feature 121); that SQL is the mention
         repository's to test, so these mocked-session tests patch it out."""
-        with patch(
-            "chronovista.cli.entity_commands.EntityMentionRepository."
-            "update_entity_counters",
-            new=AsyncMock(),
+        with patch.multiple(
+            "chronovista.cli.entity_commands.EntityMentionRepository",
+            update_entity_counters=AsyncMock(),
+            update_alias_counters=AsyncMock(),
         ):
             yield
 

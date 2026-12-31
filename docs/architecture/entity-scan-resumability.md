@@ -78,6 +78,11 @@ merely matched used to be about three quarters of a full scan's time. When a
 scope, so an entity that had stale counters but no rows in any scanned batch is
 still reconciled.
 
+A `--full` scan of named videos, such as the Scan button on a video page, skips that
+final recompute. It changes only the entities its batches recounted, and recounting
+the library took longer than scanning the video. To reconcile every stored counter,
+run `chronovista entities recount`.
+
 ## Failure isolation
 
 A **detection-phase** failure on a single batch (a parsing error while matching)

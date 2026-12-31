@@ -5165,6 +5165,7 @@ class EntityMentionRepository(
 
         # 6. Update entity counters
         await self.update_entity_counters(session, [entity_id])
+        await self.update_alias_counters(session, [entity_id])
 
         return mention
 
@@ -5212,6 +5213,7 @@ class EntityMentionRepository(
         await session.flush()
 
         await self.update_entity_counters(session, [entity_id])
+        await self.update_alias_counters(session, [entity_id])
 
     async def _get_tag_associated_video_ids(
         self, session: AsyncSession, entity_id: uuid.UUID

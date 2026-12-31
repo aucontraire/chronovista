@@ -1,6 +1,6 @@
 # System invariants
 
-*Created 2026-11-25 · Last updated 2026-12-30*
+*Created 2026-11-25 · Last updated 2026-12-31*
 
 This page lists what must stay true in chronovista, whatever a feature changes. Each entry says what the rule is, why
 we know it matters, what enforces it, and how to check it on the data.
@@ -317,6 +317,9 @@ Since Feature 125 a revert removes the mentions its undone correction created an
     on a recount out of P1's order or after the commit that made its change durable.
   - Each producer has a behavioural test through its real entry point, in
     `tests/integration/services/test_counter_producers.py` or the test the map names.
+  - The same guard makes every recount also refresh the aliases' `occurrence_count`, which the entity page shows, or
+    declare why it cannot change. A full scan of named videos no longer recounts the library, so nothing repairs a
+    missed one until the next library scan or `chronovista entities recount`.
   - Out of the guard's sight, by design: the entities a recount is given (the behavioural tests check them), and a
     commit made by leaving a context manager.
 - **Check:** `C3-entity-counters`. It held on 2026-11-27.

@@ -3369,9 +3369,12 @@ class TestCreateManualAssociation:
         mock_session.flush.side_effect = _flush_side_effect
 
         # Patch update_entity_counters to capture calls
-        with patch.object(
-            repository, "update_entity_counters", new=AsyncMock()
-        ) as mock_counters:
+        with (
+            patch.object(
+                repository, "update_entity_counters", new=AsyncMock()
+            ) as mock_counters,
+            patch.object(repository, "update_alias_counters", new=AsyncMock()),
+        ):
             result = await repository.create_manual_association(
                 mock_session, video_id=video_id, entity_id=entity_id
             )
@@ -3551,9 +3554,12 @@ class TestCreateManualAssociation:
         mock_session.flush = AsyncMock()
         mock_session.refresh = AsyncMock()
 
-        with patch.object(
-            repository, "update_entity_counters", new=AsyncMock()
-        ) as mock_counters:
+        with (
+            patch.object(
+                repository, "update_entity_counters", new=AsyncMock()
+            ) as mock_counters,
+            patch.object(repository, "update_alias_counters", new=AsyncMock()),
+        ):
             await repository.create_manual_association(
                 mock_session, video_id=video_id, entity_id=entity_id
             )

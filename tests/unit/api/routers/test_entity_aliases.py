@@ -130,10 +130,10 @@ def _make_alias_db_row(
 def _no_recount() -> Iterator[None]:
     """The alias endpoints recount the entity (Feature 121); its SQL is the mention
     repository's to test, so these router tests patch it out."""
-    with patch(
-        "chronovista.api.routers.entity_mentions.EntityMentionRepository."
-        "update_entity_counters",
-        new=AsyncMock(),
+    with patch.multiple(
+        "chronovista.api.routers.entity_mentions.EntityMentionRepository",
+        update_entity_counters=AsyncMock(),
+        update_alias_counters=AsyncMock(),
     ):
         yield
 

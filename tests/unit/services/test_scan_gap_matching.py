@@ -32,6 +32,7 @@ from chronovista.services.entity_mention_scan_service import (
     _find_gap_spans,
     _fold_diacritics,
     _match_provenance,
+    _PatternMatcher,
 )
 
 # Module-level asyncio marker so async tests run under coverage (see CLAUDE.md).
@@ -120,7 +121,7 @@ async def _run_scan_batch(
     mentions, _skipped, _preview, _lmw, _excl = await svc._scan_batch(
         AsyncMock(),
         batch_rows=[row],
-        patterns=[pattern],
+        matcher=_PatternMatcher([pattern]),
         full_rescan=True,
         dry_run=True,
         limit=None,
@@ -493,7 +494,7 @@ async def _run_scan_batch_patterns(
     mentions, _skipped, _preview, _lmw, _excl = await svc._scan_batch(
         AsyncMock(),
         batch_rows=[row],
-        patterns=patterns,
+        matcher=_PatternMatcher(patterns),
         full_rescan=True,
         dry_run=True,
         limit=None,

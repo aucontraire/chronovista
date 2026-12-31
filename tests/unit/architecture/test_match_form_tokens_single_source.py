@@ -3,8 +3,8 @@
 Feature 111 makes ASR-error forms matchable: ``_build_entity_pattern`` folds every
 admissible ASR form into the regex alternation ``pg_pattern`` AND into
 ``gap_form_seqs``, so an ASR fold produces a competing/emitted span. The scoped-scan
-widening (``_shared_token_neighbour_ids``) and the cross-segment candidate pre-filter
-(inside ``_scan_cross_segment``) decide *which entities compete / are searched* from an
+widening (``_shared_token_neighbour_ids``) and the candidate pre-filter every matching
+path uses (``_PatternMatcher``) decide *which entities compete / are searched* from an
 entity's token set, and MUST derive that set from the same forms the matcher uses:
 names PLUS admissible ASR folds. :func:`_match_form_tokens` is the single home for that
 union.
@@ -78,8 +78,7 @@ _SANCTIONED_TOKENS_CALLERS = frozenset(
 # never calls ``_tokens`` and so slips the caller guard AND the older textual
 # ``test_token_helper_single_source`` (whose literal spans one line). Keying on
 # ``_TOKEN_RE`` by scope catches every NEW scope that tokenises on its own. It stays
-# blind to a form-side re-inline INSIDE an already-sanctioned scope (e.g.
-# ``_scan_cross_segment``, sanctioned for its text-side ``present_tokens``); the
+# blind to a form-side re-inline INSIDE an already-sanctioned scope; the
 # behavioural differentials in
 # tests/integration/services/test_deliverable_b_asr_token_relation.py cover that
 # residual, catching the instance regardless of spelling.
@@ -90,7 +89,7 @@ _SANCTIONED_TOKEN_RE_SCOPES = frozenset(
         "_any_form_tokenless",  # totality check splits folded forms
         "gap_form_seqs",  # ordered sequences from folded forms
         "_collect_gap_matches",  # TEXT side: tokenises segment text
-        "_scan_cross_segment",  # TEXT side: present_tokens from transcript text
+        "candidates",  # TEXT side: _PatternMatcher, the tokens present in one text
         # TEXT side (Feature 122): tokenises one matched span to re-derive its gap
         # against gap_form_seqs, the same way _collect_gap_matches found it.
         "_match_provenance",

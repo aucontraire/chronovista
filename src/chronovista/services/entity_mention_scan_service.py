@@ -708,6 +708,71 @@ def _compile_entity_regex(pattern: _EntityPattern) -> re.Pattern[str]:
     return re.compile(r"\b(" + pattern.pg_pattern + r")\b", flags)
 
 
+class _PatternMatcher:
+    """Entity patterns compiled once, with an index of which can match a given text.
+
+    Running every entity's regex over every text dominated the scan: thousands of
+    patterns per segment, of which a typical segment can contain about ten. A match
+    needs every word token of the matched form to be in the text, so an entity that
+    shares no token with the text cannot match. :meth:`candidates` skips exactly those,
+    which leaves the matches unchanged.
+
+    Build it once per run; ask for candidates once PER TEXT (segment, title,
+    description). Asking once per batch or per transcript would stay correct and lose
+    the speed-up, because a longer text shares a token with far more entities.
+    """
+
+    def __init__(self, patterns: Iterable[_EntityPattern]) -> None:
+        self.compiled: list[tuple[_EntityPattern, re.Pattern[str]]] = []
+        self._always_run: set[int] = set()
+        self._positions_by_token: dict[str, list[int]] = {}
+        for pattern in patterns:
+            try:
+                regex = _compile_entity_regex(pattern)
+            except re.error:
+                logger.warning(
+                    "Failed to compile regex for entity %s (%s), skipping",
+                    pattern.canonical_name,
+                    pattern.entity_id,
+                )
+                continue
+            position = len(self.compiled)
+            self.compiled.append((pattern, regex))
+            names = (pattern.canonical_name, *pattern.alias_names)
+            # A form with no word tokens (a punctuation-only alias) can still match
+            # between word characters, yet has no token to be found by.
+            if _any_form_tokenless(names, pattern.asr_folds):
+                self._always_run.add(position)
+                continue
+            for key in {
+                self._key(t) for t in _match_form_tokens(names, pattern.asr_folds)
+            }:
+                self._positions_by_token.setdefault(key, []).append(position)
+
+    @staticmethod
+    def _key(casefolded: str) -> str:
+        """Casefolded text with dotless ``ı`` read as ``i``, as ``re.IGNORECASE`` does.
+
+        It is the one letter, after :func:`_fold_diacritics`, that the regex matches
+        and ``casefold`` keeps apart.
+        """
+        return casefolded.replace("\u0131", "i")
+
+    def candidates(
+        self, folded_text: str
+    ) -> list[tuple[_EntityPattern, re.Pattern[str]]]:
+        """The patterns that can match ``folded_text``, in the order they were given.
+
+        The order matters: matches are collected in it, and arbitration breaks ties by
+        it. Positions are looked up, not filtered from the full list, which would cost
+        most of the speed-up.
+        """
+        positions = set(self._always_run)
+        for token in set(_TOKEN_RE.findall(self._key(folded_text.casefold()))):
+            positions.update(self._positions_by_token.get(token, ()))
+        return [self.compiled[i] for i in sorted(positions)]
+
+
 def _build_entity_pattern(
     *,
     entity_id: uuid.UUID,
@@ -890,7 +955,7 @@ class EntityMentionScanService:
         self._detection_patterns: dict[
             tuple[frozenset[uuid.UUID], bool],
             tuple[
-                list[tuple[_EntityPattern, re.Pattern[str]]],
+                _PatternMatcher,
                 list[_EntityPattern],
                 set[uuid.UUID],
             ],
@@ -967,20 +1032,19 @@ class EntityMentionScanService:
             self._detection_patterns[key] = await self._detection_patterns_for(
                 session, list(entity_ids), arbitrate_with_neighbours
             )
-        compiled, match_patterns, write_scope = self._detection_patterns[key]
-        if not compiled:
+        matcher, match_patterns, write_scope = self._detection_patterns[key]
+        if not matcher.compiled:
             return []
         matches, _lmw, _ep = self._detect_matches(
             text,
-            compiled,
-            match_patterns,
+            matcher,
             {p.entity_id: p for p in match_patterns},
             SimpleNamespace(id=segment_id, language_code=language_code),
             False,
             write_scope,
             admit_all=admit_all,
         )
-        regex_of = {pattern.entity_id: regex for pattern, regex in compiled}
+        regex_of = {pattern.entity_id: regex for pattern, regex in matcher.compiled}
         result: list[TextMatch] = []
         for entity_id, start, end, matched_text, pattern in matches:
             provenance = _match_provenance(pattern, matched_text, language_code)
@@ -1110,6 +1174,7 @@ class EntityMentionScanService:
                         entity_ids=extra_ids,
                     )
                     match_patterns = patterns + neighbour_patterns
+            matcher = _PatternMatcher(match_patterns)
 
             # 2. (#291) Under --full, the delete of existing transcript mentions
             #    is done PER BATCH (scoped to that batch's segment ids) and
@@ -1181,7 +1246,7 @@ class EntityMentionScanService:
                     ) = await self._scan_batch(
                         session,
                         batch_rows=batch_rows,
-                        patterns=match_patterns,
+                        matcher=matcher,
                         full_rescan=full_rescan,
                         dry_run=dry_run,
                         limit=limit,
@@ -1484,24 +1549,13 @@ class EntityMentionScanService:
         and is always kept. Under ``full_rescan`` it also deletes and re-inserts
         spanning mentions per transcript (FR-012 scoping).
         """
-        compiled_patterns: list[tuple[_EntityPattern, re.Pattern[str]]] = []
-        for pattern in patterns:
-            try:
-                compiled_patterns.append((pattern, _compile_entity_regex(pattern)))
-            except re.error:
-                continue
-        if not compiled_patterns:
+        matcher = _PatternMatcher(patterns)
+        if not matcher.compiled:
             return
         pattern_by_entity = {p.entity_id: p for p in patterns}
 
-        # Candidate-token pre-filter (perf). Running every entity's regex over
-        # every transcript's full text is O(transcripts x patterns x len) and
-        # dominates the scan (~53 min on the full corpus). Instead, index each
-        # entity by the word tokens of its name forms; per transcript, run only
-        # the regexes of entities sharing at least one token with the text. An
-        # entity sharing no token cannot match (every token of a matched form
-        # must appear for the \b-anchored regex to hit), so this skips only
-        # guaranteed non-matches and leaves the spanning-match set byte-identical.
+        # Only entities sharing a token with the transcript are searched for
+        # (:class:`_PatternMatcher`).
         #
         # LOAD-BEARING INVARIANT: ``TranscriptTextIndex.SEGMENT_SEPARATOR`` is a
         # single space. A name split at a token boundary across segments
@@ -1517,25 +1571,6 @@ class EntityMentionScanService:
                 "cross-segment token pre-filter assumes a single-space segment "
                 "separator; revisit it before changing SEGMENT_SEPARATOR"
             )
-        token_to_entities: dict[str, set[uuid.UUID]] = {}
-        always_run: set[uuid.UUID] = set()
-        for pattern in patterns:
-            names = (pattern.canonical_name, *pattern.alias_names)
-            # Deliverable B: include ASR folds -- compiled_patterns carry ASR forms in
-            # the alternation, so a names-only index prunes a real ASR match before the
-            # regex runs (cross-segment false negative, NOTE 020 / _match_form_tokens).
-            form_tokens = _match_form_tokens(names, pattern.asr_folds)
-            # A match form with no word tokens (a punctuation-only alias, or -- should
-            # admission ever be bypassed -- a token-empty ASR fold) can still match
-            # \b(...)\b between word chars yet carries no gating token, so the entity
-            # must always run. _any_form_tokenless is total over the SAME form set as
-            # form_tokens above, so this never relies on admission being pre-applied.
-            if _any_form_tokenless(names, pattern.asr_folds) or not form_tokens:
-                always_run.add(pattern.entity_id)
-            else:
-                for tok in form_tokens:
-                    token_to_entities.setdefault(tok, set()).add(pattern.entity_id)
-
         for video_id, lang in await self._fetch_transcripts_in_scope(
             session, video_ids, language_code
         ):
@@ -1554,17 +1589,9 @@ class EntityMentionScanService:
                 ]
             )
             folded_text, offset_map = _fold_diacritics(index.text)
-            # Only entities sharing a token with this transcript can match.
-            present_tokens = set(_TOKEN_RE.findall(folded_text.casefold()))
-            candidates = set(always_run)
-            for tok in present_tokens:
-                ents = token_to_entities.get(tok)
-                if ents:
-                    candidates.update(ents)
+            candidates = matcher.candidates(folded_text)
             raw_matches: list[tuple[uuid.UUID, int, int, str, _EntityPattern]] = []
-            for pattern, py_regex in compiled_patterns:
-                if pattern.entity_id not in candidates:
-                    continue
+            for pattern, py_regex in candidates:
                 for match in py_regex.finditer(folded_text):
                     f_start, f_end = match.start(), match.end()
                     if f_end <= f_start:
@@ -1586,7 +1613,7 @@ class EntityMentionScanService:
                 folded_text,
                 offset_map,
                 index.text,
-                [p for p, _ in compiled_patterns if p.entity_id in candidates],
+                [p for p, _ in candidates],
                 lang,
             )
             raw_matches.extend(gap_matches)
@@ -2018,17 +2045,7 @@ class EntityMentionScanService:
             #    together with the batch's re-inserts — see the loop below.
 
             # 3. Pre-compile Python regexes (over the possibly-widened MATCH set)
-            compiled_patterns: list[tuple[_EntityPattern, re.Pattern[str]]] = []
-            for pattern in match_patterns:
-                try:
-                    py_regex = _compile_entity_regex(pattern)
-                    compiled_patterns.append((pattern, py_regex))
-                except re.error:
-                    logger.warning(
-                        "Failed to compile regex for entity %s (%s), skipping",
-                        pattern.canonical_name,
-                        pattern.entity_id,
-                    )
+            matcher = _PatternMatcher(match_patterns)
 
             pattern_by_entity: dict[uuid.UUID, _EntityPattern] = {
                 p.entity_id: p for p in match_patterns
@@ -2091,7 +2108,7 @@ class EntityMentionScanService:
                 try:
                     batch_mentions, batch_previews = self._scan_metadata_batch(
                         batch_rows=batch_rows,
-                        compiled_patterns=compiled_patterns,
+                        matcher=matcher,
                         pattern_by_entity=pattern_by_entity,
                         sources=sources,
                         dry_run=dry_run,
@@ -2288,7 +2305,7 @@ class EntityMentionScanService:
     def _scan_metadata_batch(
         self,
         batch_rows: list[Any],
-        compiled_patterns: list[tuple[_EntityPattern, re.Pattern[str]]],
+        matcher: _PatternMatcher,
         pattern_by_entity: dict[uuid.UUID, _EntityPattern],
         sources: list[str],
         dry_run: bool,
@@ -2300,8 +2317,8 @@ class EntityMentionScanService:
         ----------
         batch_rows : list[Any]
             Video rows from ``_fetch_video_batch``.
-        compiled_patterns : list[tuple[_EntityPattern, re.Pattern[str]]]
-            Pre-compiled entity patterns.
+        matcher : _PatternMatcher
+            The compiled entity patterns.
         pattern_by_entity : dict[uuid.UUID, _EntityPattern]
             Lookup from entity_id to pattern (for exclusion patterns).
         sources : list[str]
@@ -2309,7 +2326,7 @@ class EntityMentionScanService:
         dry_run : bool
             Whether this is a dry-run.
         write_scope : set[uuid.UUID] | None
-            NOTE 020 §2. When the caller widened ``compiled_patterns`` to
+            NOTE 020 §2. When the caller widened ``matcher`` to
             shared-token neighbours so cross-entity longest-match-wins could
             arbitrate, this is the set of entity ids the scan actually WRITES
             for; neighbour matches are dropped after arbitration/exclusion.
@@ -2329,7 +2346,7 @@ class EntityMentionScanService:
                     video_id=row.video_id,
                     text=row.title,
                     mention_source=MentionSource.TITLE,
-                    compiled_patterns=compiled_patterns,
+                    matcher=matcher,
                     pattern_by_entity=pattern_by_entity,
                     dry_run=dry_run,
                     write_scope=write_scope,
@@ -2342,7 +2359,7 @@ class EntityMentionScanService:
                     video_id=row.video_id,
                     text=row.description,
                     mention_source=MentionSource.DESCRIPTION,
-                    compiled_patterns=compiled_patterns,
+                    matcher=matcher,
                     pattern_by_entity=pattern_by_entity,
                     dry_run=dry_run,
                     write_scope=write_scope,
@@ -2357,7 +2374,7 @@ class EntityMentionScanService:
         video_id: str,
         text: str,
         mention_source: MentionSource,
-        compiled_patterns: list[tuple[_EntityPattern, re.Pattern[str]]],
+        matcher: _PatternMatcher,
         pattern_by_entity: dict[uuid.UUID, _EntityPattern],
         dry_run: bool,
         write_scope: set[uuid.UUID] | None = None,
@@ -2376,14 +2393,14 @@ class EntityMentionScanService:
             The text to scan (title or description).
         mention_source : MentionSource
             Source type for the created mentions.
-        compiled_patterns : list[tuple[_EntityPattern, re.Pattern[str]]]
-            Pre-compiled entity patterns.
+        matcher : _PatternMatcher
+            The compiled entity patterns.
         pattern_by_entity : dict[uuid.UUID, _EntityPattern]
             Lookup from entity_id to pattern (for exclusion patterns).
         dry_run : bool
             Whether this is a dry-run.
         write_scope : set[uuid.UUID] | None
-            NOTE 020 §2. When ``compiled_patterns`` was widened to shared-token
+            NOTE 020 §2. When ``matcher`` was widened to shared-token
             neighbours purely so longest-match-wins could arbitrate, this is
             the set of entity ids the scan actually WRITES for. Neighbour
             matches are dropped AFTER arbitration/exclusion but BEFORE dedup,
@@ -2402,8 +2419,9 @@ class EntityMentionScanService:
         # folded text and each folded match is mapped back to RAW offsets so the
         # stored mention_text keeps its accents and offsets point into ``text``.
         folded_text, offset_map = _fold_diacritics(text)
+        candidates = matcher.candidates(folded_text)
         raw_matches: list[tuple[uuid.UUID, int, int, str, _EntityPattern]] = []
-        for pattern, py_regex in compiled_patterns:
+        for pattern, py_regex in candidates:
             for match in py_regex.finditer(folded_text):
                 f_start, f_end = match.start(), match.end()
                 if f_end <= f_start:
@@ -2427,7 +2445,7 @@ class EntityMentionScanService:
             folded_text,
             offset_map,
             text,
-            [p for p, _ in compiled_patterns],
+            [p for p, _ in candidates],
             None,
         )
         raw_matches.extend(gap_matches)
@@ -2882,7 +2900,7 @@ class EntityMentionScanService:
         self,
         session: AsyncSession,
         batch_rows: list[Any],
-        patterns: list[_EntityPattern],
+        matcher: _PatternMatcher,
         full_rescan: bool,
         dry_run: bool,
         limit: int | None,
@@ -2891,7 +2909,7 @@ class EntityMentionScanService:
     ) -> tuple[list[EntityMentionCreate], int, list[dict[str, Any]], int, int]:
         """Scan a batch of segments against all entity patterns.
 
-        For each segment, all entity patterns are matched via ``finditer()``
+        For each segment, the patterns that can match are run via ``finditer()``
         to collect every occurrence.  Matches are then disambiguated with
         longest-match-wins and filtered through exclusion patterns before
         mention rows are created.
@@ -2902,8 +2920,8 @@ class EntityMentionScanService:
             Database session.
         batch_rows : list[Any]
             Segment rows from ``_fetch_segment_batch``.
-        patterns : list[_EntityPattern]
-            Entity patterns to match against.
+        matcher : _PatternMatcher
+            The entity patterns to match against, compiled once per run.
         full_rescan : bool
             Whether this is a full rescan (skip dedup check).
         dry_run : bool
@@ -2913,7 +2931,7 @@ class EntityMentionScanService:
         current_preview_count : int
             Number of preview rows already collected.
         write_scope : set[uuid.UUID] | None
-            NOTE 020 §2. When the caller widened ``patterns`` to shared-token
+            NOTE 020 §2. When the caller widened ``matcher`` to shared-token
             neighbours so cross-entity longest-match-wins could arbitrate, this
             is the set of entity ids the scan actually WRITES for. Neighbour
             matches are dropped AFTER arbitration/exclusion but BEFORE dedup,
@@ -2933,22 +2951,9 @@ class EntityMentionScanService:
         longest_match_skips = 0
         exclusion_pattern_skips = 0
 
-        # Pre-compile all Python regexes
-        compiled_patterns: list[tuple[_EntityPattern, re.Pattern[str]]] = []
-        for pattern in patterns:
-            try:
-                py_regex = _compile_entity_regex(pattern)
-                compiled_patterns.append((pattern, py_regex))
-            except re.error:
-                logger.warning(
-                    "Failed to compile regex for entity %s (%s), skipping",
-                    pattern.canonical_name,
-                    pattern.entity_id,
-                )
-
         # Build a lookup from entity_id to pattern (for exclusion patterns)
         pattern_by_entity: dict[uuid.UUID, _EntityPattern] = {
-            p.entity_id: p for p in patterns
+            p.entity_id: p for p, _ in matcher.compiled
         }
 
         # #426: a full rescan re-derives only its own methods; mentions written
@@ -2991,8 +2996,7 @@ class EntityMentionScanService:
 
             final_matches, lmw_skips, ep_skips = self._detect_matches(
                 effective_text,
-                compiled_patterns,
-                patterns,
+                matcher,
                 pattern_by_entity,
                 row,
                 dry_run,
@@ -3123,7 +3127,7 @@ class EntityMentionScanService:
         entity_ids: list[uuid.UUID],
         arbitrate_with_neighbours: bool,
     ) -> tuple[
-        list[tuple[_EntityPattern, re.Pattern[str]]],
+        _PatternMatcher,
         list[_EntityPattern],
         set[uuid.UUID],
     ]:
@@ -3146,19 +3150,12 @@ class EntityMentionScanService:
                     new_entities_only=False,
                     entity_ids=extra_ids,
                 )
-        compiled: list[tuple[_EntityPattern, re.Pattern[str]]] = []
-        for pattern in match_patterns:
-            try:
-                compiled.append((pattern, _compile_entity_regex(pattern)))
-            except re.error:
-                continue
-        return compiled, match_patterns, write_scope
+        return _PatternMatcher(match_patterns), match_patterns, write_scope
 
     def _detect_matches(
         self,
         effective_text: str,
-        compiled_patterns: list[tuple[_EntityPattern, re.Pattern[str]]],
-        patterns: list[_EntityPattern],
+        matcher: _PatternMatcher,
         pattern_by_entity: dict[uuid.UUID, _EntityPattern],
         row: Any,
         dry_run: bool,
@@ -3182,8 +3179,9 @@ class EntityMentionScanService:
         # reference the real (accented) segment text.
         # ----------------------------------------------------------
         folded_text, offset_map = _fold_diacritics(effective_text)
+        candidates = matcher.candidates(folded_text)
         raw_matches: list[tuple[uuid.UUID, int, int, str, _EntityPattern]] = []
-        for pattern, py_regex in compiled_patterns:
+        for pattern, py_regex in candidates:
             for match in py_regex.finditer(folded_text):
                 f_start, f_end = match.start(), match.end()
                 if f_end <= f_start:
@@ -3206,7 +3204,7 @@ class EntityMentionScanService:
             folded_text,
             offset_map,
             effective_text,
-            patterns,
+            [p for p, _ in candidates],
             row.language_code,
             admit_all=admit_all,
         )

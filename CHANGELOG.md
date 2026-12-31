@@ -7,6 +7,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.144.5] - 2026-12-30
+
+Scanning for entity names is much faster, and finds the same names.
+
+### Changed
+
+- **The entity scan no longer tries every name on every text.** It searched each transcript
+  segment, title and description for every name in the library, though a typical segment shares
+  a word with only about ten of them. It now looks up which names share a word with the text and
+  searches for those only. On a library with 2,607 entities, matching a segment is about 47 times
+  faster and matching a video's title and description about 12 times faster, with identical
+  results. A whole scan gains less, because it also reads and writes the database.
+
+### Fixed
+
+- **A name split across two transcript segments was missed when it was written with the Turkish
+  dotless ı** in one place and an ordinary i in the other. The rest of the scan already matched
+  the two.
+
+### Upgrade
+
+No migration, and no rescan needed. Rebuild the app container.
+
 ## [0.144.4] - 2026-12-30
 
 A name written across a line break, or with an unusual space, now counts.

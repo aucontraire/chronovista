@@ -31,6 +31,8 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from chronovista.services.entity_mention_scan_service import _PatternMatcher
+
 # CRITICAL: Module-level asyncio marker ensures async tests run properly
 # with coverage tools, avoiding silent test-skipping (see CLAUDE.md).
 
@@ -490,7 +492,7 @@ class TestEmptyTextSkip:
         mentions, skipped, _, _, _ = await svc._scan_batch(
             session,
             batch_rows=[empty_seg, non_empty_seg],
-            patterns=[pattern],
+            matcher=_PatternMatcher([pattern]),
             full_rescan=False,
             dry_run=False,
             limit=None,
@@ -525,7 +527,7 @@ class TestEmptyTextSkip:
         mentions, _, _, _, _ = await svc._scan_batch(
             session,
             batch_rows=[none_seg],
-            patterns=[pattern],
+            matcher=_PatternMatcher([pattern]),
             full_rescan=False,
             dry_run=False,
             limit=None,
@@ -567,7 +569,7 @@ class TestZeroAliasHandling:
         mentions, _, _, _, _ = await svc._scan_batch(
             session,
             batch_rows=[seg],
-            patterns=[pattern],
+            matcher=_PatternMatcher([pattern]),
             full_rescan=False,
             dry_run=False,
             limit=None,
@@ -2785,7 +2787,7 @@ async def _run_scan_batch(pattern: Any, effective_text: str) -> list[Any]:
     mentions, _, _, _, ep_skips = await svc._scan_batch(
         session,
         batch_rows=[seg],
-        patterns=[pattern],
+        matcher=_PatternMatcher([pattern]),
         full_rescan=False,
         dry_run=False,
         limit=None,
@@ -2971,21 +2973,15 @@ class TestDiacriticFoldingLoadPatterns:
 class TestDiacriticFoldingMetadata:
     """Metadata-path (``_match_text_for_video``) diacritic-insensitive matching."""
 
-    def _compiled_for(self, pattern: Any) -> tuple[list[Any], dict[Any, Any]]:
-        compiled = [
-            (
-                pattern,
-                re.compile(r"\b(" + pattern.pg_pattern + r")\b", re.IGNORECASE),
-            )
-        ]
-        return compiled, {pattern.entity_id: pattern}
+    def _matcher_for(self, pattern: Any) -> tuple[_PatternMatcher, dict[Any, Any]]:
+        return _PatternMatcher([pattern]), {pattern.entity_id: pattern}
 
     def test_accented_title_matched_by_metadata_scan(self) -> None:
         """A title containing 'Perú' is matched by the ASCII alias 'Peru'."""
         from chronovista.models.enums import MentionSource
 
         pattern = _make_pattern("Peru", ["Peru"])
-        compiled, by_entity = self._compiled_for(pattern)
+        matcher, by_entity = self._matcher_for(pattern)
 
         svc = _build_service(MagicMock())
         title = "A road trip through Perú"
@@ -2993,7 +2989,7 @@ class TestDiacriticFoldingMetadata:
             video_id="dQw4w9WgXcQ",
             text=title,
             mention_source=MentionSource.TITLE,
-            compiled_patterns=compiled,
+            matcher=matcher,
             pattern_by_entity=by_entity,
             dry_run=False,
         )
@@ -3009,7 +3005,7 @@ class TestDiacriticFoldingMetadata:
         from chronovista.models.enums import MentionSource
 
         pattern = _make_pattern("Peru", ["Peru"])
-        compiled, by_entity = self._compiled_for(pattern)
+        matcher, by_entity = self._matcher_for(pattern)
 
         svc = _build_service(MagicMock())
         desc = "cafe\u0301 in Per\u00fa downtown"
@@ -3017,7 +3013,7 @@ class TestDiacriticFoldingMetadata:
             video_id="dQw4w9WgXcQ",
             text=desc,
             mention_source=MentionSource.DESCRIPTION,
-            compiled_patterns=compiled,
+            matcher=matcher,
             pattern_by_entity=by_entity,
             dry_run=False,
         )
@@ -3035,7 +3031,7 @@ class TestDiacriticFoldingMetadata:
         pattern = _make_pattern(
             "Widget Works of Acme", ["Widget Works of Acme", "Acme's Widget Works"]
         )
-        compiled, by_entity = self._compiled_for(pattern)
+        matcher, by_entity = self._matcher_for(pattern)
 
         svc = _build_service(MagicMock())
         curly = "Acme\u2019s Widget Works"
@@ -3044,7 +3040,7 @@ class TestDiacriticFoldingMetadata:
             video_id="dQw4w9WgXcQ",
             text=desc,
             mention_source=MentionSource.DESCRIPTION,
-            compiled_patterns=compiled,
+            matcher=matcher,
             pattern_by_entity=by_entity,
             dry_run=False,
         )
@@ -3090,7 +3086,7 @@ class TestTranscriptMentionContext:
         mentions, _, _, _, _ = await svc._scan_batch(
             session,
             batch_rows=[seg],
-            patterns=[pattern],
+            matcher=_PatternMatcher([pattern]),
             full_rescan=False,
             dry_run=False,
             limit=None,

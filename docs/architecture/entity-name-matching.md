@@ -35,6 +35,21 @@ Because detection folds diacritics, the matcher genuinely cannot tell two forms
 that fold alike apart (`pena` vs `peña`). That limit shapes several decisions
 below — provenance, alias linkage — rather than being worked around.
 
+### Only names that share a word are tried
+
+Running every entity's pattern over every segment would be thousands of searches per
+segment, nearly all of them hopeless. A match needs every word of the matched form to be
+in the text, so an entity that shares *no* word with the text cannot match it. The scan
+builds an index from words to entities once per run (`_PatternMatcher`) and, for each
+text, runs only the patterns of entities that share at least one word with it, typically
+about ten. This is a shortcut, not a rule: it must never change what is found.
+
+Two details matter. The choice is made for each segment, title or description
+separately: a whole transcript shares a word with far more entities, so choosing once per
+transcript would be correct and slow. And the index must treat as equal every letter the
+pattern does, including the Turkish dotless `ı`, which a case-insensitive pattern matches
+with `i`.
+
 ## ASR-error recovery, gated
 
 An ASR-error form is a garble a human has confirmed stands for an entity (stored

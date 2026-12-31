@@ -31,6 +31,7 @@ from chronovista.db.models import EntityMention as EntityMentionDB
 from chronovista.db.models import EntityOperationLog as EntityOperationLogDB
 from chronovista.db.models import EntityPairProximity as EntityPairProximityDB
 from chronovista.db.models import NamedEntity as NamedEntityDB
+from chronovista.db.models import Video as VideoDB
 from chronovista.models.enums import (
     CorrectionType,
     DownloadReason,
@@ -46,6 +47,7 @@ from chronovista.repositories.video_transcript_repository import (
     VideoTranscriptRepository,
 )
 from chronovista.services.batch_correction_service import BatchCorrectionService
+from chronovista.services.entity_mention_scan_service import EntityMentionScanService
 from tests.factories.entity_association_orm_factory import CanonicalTagDBFactory
 from tests.factories.mention_world import (
     A_NAME,
@@ -53,6 +55,7 @@ from tests.factories.mention_world import (
     GARBLE,
     World,
     add_alias,
+    alias_occurrences,
     batch_service,
     correct,
     curation_service,
@@ -65,6 +68,7 @@ from tests.factories.mention_world import (
     scope_state,
     seed_tag_link_world,
     seed_world,
+    session_factory,
     set_text,
     settle,
     tag_management_service,
@@ -111,6 +115,16 @@ async def assert_counts_equal_recount(
             f"entity {entity_id}: stored (mention_count, video_count) "
             f"{stored.get(entity_id)} != recount {want}"
         )
+
+
+async def alias_count(session: AsyncSession, name: str) -> int:
+    """The stored ``occurrence_count`` of the one alias with this name."""
+    alias_id = (
+        await session.execute(
+            select(EntityAliasDB.id).where(EntityAliasDB.alias_name == name)
+        )
+    ).scalar_one()
+    return await alias_occurrences(session, alias_id)
 
 
 async def _pairs_of(session: AsyncSession, entity_id: uuid.UUID) -> int:
@@ -292,6 +306,8 @@ class TestVisibleNameProducers:
         assert response.status_code == 201, response.text
         # One mention per language, both in the one video.
         assert (await stored_counts(db_session, [world.a]))[world.a] == (2, 1)
+        assert await alias_count(db_session, NICK) == 2
+        assert response.json()["data"]["occurrence_count"] == 2
         await assert_counts_equal_recount(db_session, [world.a])
         await assert_seen(api, world.a, 2)
 
@@ -318,6 +334,7 @@ class TestVisibleNameProducers:
 
         assert response.status_code == 200, response.text
         assert (await stored_counts(db_session, [world.a]))[world.a] == (1, 1)
+        assert await alias_count(db_session, NICK) == 1
         await assert_counts_equal_recount(db_session, [world.a])
         await assert_seen(api, world.a, 1)
 
@@ -339,6 +356,7 @@ class TestVisibleNameProducers:
         )
 
         assert (await stored_counts(db_session, [world.a]))[world.a] == (1, 1)
+        assert await alias_count(db_session, NICK) == 1
         await assert_counts_equal_recount(db_session, [world.a])
         await assert_seen(api, world.a, 1)
 
@@ -384,6 +402,7 @@ class TestVisibleNameProducers:
         )
 
         assert (await stored_counts(db_session, [world.a]))[world.a] == (1, 1)
+        assert await alias_count(db_session, NICK) == 1
         await assert_counts_equal_recount(db_session, [world.a])
         await assert_seen(api, world.a, 1)
 
@@ -481,6 +500,7 @@ class TestVisibleNameProducers:
 
         assert not result.entity_created, "classify must link, not create"
         assert (await stored_counts(db_session, [world.a]))[world.a] == (1, 1)
+        assert await alias_count(db_session, "Zeta Quux") == 1
         await assert_seen(api, world.a, 1)
 
         await tag_management_service().undo(db_session, result.operation_id)
@@ -489,6 +509,29 @@ class TestVisibleNameProducers:
         assert (await stored_counts(db_session, [world.a]))[world.a] == (0, 0)
         await assert_counts_equal_recount(db_session, [world.a])
         await assert_seen(api, world.a, 0)
+
+
+class TestManualLinkRecounts:
+    async def test_linking_and_unlinking_a_video_updates_the_alias_count(
+        self, db_session: AsyncSession
+    ) -> None:
+        """A manual link is a mention reading the entity's name, so its alias of that
+        name counts it at once, not at the next scan.
+
+        Entry points: ``create_manual_association``, ``delete_manual_association``.
+        Mutation: remove either one's ``update_alias_counters`` call.
+        """
+        world = await seed_world(db_session, a_mentioned=False)
+        await db_session.commit()
+        repo = EntityMentionRepository()
+
+        await repo.create_manual_association(db_session, world.video_id, world.a)
+        assert await alias_count(db_session, A_NAME) == 1
+        assert (await stored_counts(db_session, [world.a]))[world.a] == (1, 1)
+
+        await repo.delete_manual_association(db_session, world.video_id, world.a)
+        assert await alias_count(db_session, A_NAME) == 0
+        assert (await stored_counts(db_session, [world.a]))[world.a] == (0, 0)
 
 
 class TestVisibleNameEdges:
@@ -836,3 +879,134 @@ class TestScanAndCorrectionRecounts:
 
         assert (await stored_counts(db_session, [world.a]))[world.a] == (1, 1)
         await assert_counts_equal_recount(db_session, [world.a])
+
+
+class TestFullRescanOfOneVideo:
+    """A full rescan of named videos recounts what those videos hold, not the library.
+
+    A video page's Scan button runs this over every entity. With no recount at the end,
+    each batch's own recount is all that keeps the counters right. ``DRIFTED`` marks a
+    counter that only a recount would change.
+    """
+
+    DRIFTED = 99
+
+    async def _full_scan(
+        self, session: AsyncSession, source: str, video_ids: list[str] | None
+    ) -> None:
+        service = EntityMentionScanService(session_factory=session_factory(session))
+        if source == "transcript":
+            await service.scan(video_ids=video_ids, full_rescan=True)
+        else:
+            await service.scan_metadata(
+                sources=[source], video_ids=video_ids, full_rescan=True
+            )
+
+    async def _put_text(
+        self, session: AsyncSession, world: World, source: str, text: str
+    ) -> None:
+        if source == "transcript":
+            await set_text(session, world.seg_a["en"], text)
+        else:
+            await session.execute(
+                update(VideoDB)
+                .where(VideoDB.video_id == world.video_id)
+                .values(title=text)
+            )
+            await session.commit()
+
+    async def _world_with_text(
+        self, session: AsyncSession, source: str, text: str
+    ) -> World:
+        world = await seed_world(
+            session,
+            a_mentioned=False,
+            a_segment_text="nobody is named here",
+            b_segment_text="nor here",
+        )
+        await self._put_text(session, world, source, text)
+        return world
+
+    @pytest.mark.parametrize("source", ["transcript", "title"])
+    async def test_only_a_library_scan_recounts_entities_the_video_lacks(
+        self, db_session: AsyncSession, source: str
+    ) -> None:
+        """Mutation: drop the ``video_ids is None`` condition from either final recount."""
+        world = await self._world_with_text(db_session, source, f"we met {A_NAME}")
+        absent = await make_entity(db_session, "Quillon Absent")
+        await db_session.execute(
+            update(NamedEntityDB)
+            .where(NamedEntityDB.id == absent)
+            .values(mention_count=self.DRIFTED)
+        )
+        await db_session.commit()
+
+        await self._full_scan(db_session, source, [world.video_id])
+        counts = await stored_counts(db_session, [world.a, absent])
+        assert counts[world.a] == (1, 1)
+        assert counts[absent][0] == self.DRIFTED
+
+        await self._full_scan(db_session, source, None)
+        assert (await stored_counts(db_session, [absent]))[absent] == (0, 0)
+
+    @pytest.mark.parametrize("source", ["transcript", "title"])
+    async def test_an_entity_that_loses_its_last_mention_is_counted_at_zero(
+        self, db_session: AsyncSession, source: str
+    ) -> None:
+        """Mutation: drop the deleted rows' entities from the batch's recount."""
+        world = await self._world_with_text(db_session, source, f"we met {A_NAME}")
+        await self._full_scan(db_session, source, [world.video_id])
+        assert (await stored_counts(db_session, [world.a]))[world.a] == (1, 1)
+
+        await self._put_text(db_session, world, source, "nobody at all")
+        await self._full_scan(db_session, source, [world.video_id])
+
+        assert (await stored_counts(db_session, [world.a]))[world.a] == (0, 0)
+
+    async def test_a_name_lost_from_the_description_alone_is_uncounted(
+        self, db_session: AsyncSession
+    ) -> None:
+        """The Scan button sends title and description together.
+
+        Mutation: collect the deleted rows' entities for the first source only.
+        """
+        world = await self._world_with_text(db_session, "title", "nobody is named")
+        service = EntityMentionScanService(session_factory=session_factory(db_session))
+        for description, expected in ((f"with {A_NAME}", (1, 1)), ("alone", (0, 0))):
+            await db_session.execute(
+                update(VideoDB)
+                .where(VideoDB.video_id == world.video_id)
+                .values(description=description)
+            )
+            await db_session.commit()
+
+            await service.scan_metadata(
+                sources=["title", "description"],
+                video_ids=[world.video_id],
+                full_rescan=True,
+            )
+
+            assert (await stored_counts(db_session, [world.a]))[world.a] == expected
+
+    async def test_a_name_inside_another_entitys_split_name_is_uncounted(
+        self, db_session: AsyncSession
+    ) -> None:
+        """The per-segment pass counts the short name; the span pass then removes it.
+
+        Mutation: drop the suppressed rows' entities from the span pass's recount.
+        """
+        first, second = A_NAME.split(" ")
+        world = await seed_world(
+            db_session,
+            a_mentioned=False,
+            a_segment_text=f"the guest is {first}",
+            b_segment_text=f"{second} is speaking",
+        )
+        short = await make_entity(db_session, second)
+        await db_session.commit()
+
+        await self._full_scan(db_session, "transcript", [world.video_id])
+
+        counts = await stored_counts(db_session, [world.a, short])
+        assert counts == {world.a: (1, 1), short: (0, 0)}
+        assert await alias_count(db_session, second) == 0

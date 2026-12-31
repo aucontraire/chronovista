@@ -1980,6 +1980,7 @@ async def create_entity_alias(
         session, entity_id=parsed_entity_id, reason="alias"
     )
     await EntityMentionRepository().update_entity_counters(session, [parsed_entity_id])
+    await EntityMentionRepository().update_alias_counters(session, [parsed_entity_id])
     await session.commit()
     await session.refresh(db_alias)
 
@@ -2096,6 +2097,9 @@ async def update_entity_alias(
         # The rename is an unflushed attribute change; the recount must see it.
         await session.flush()
         await EntityMentionRepository().update_entity_counters(
+            session, [alias.entity_id]
+        )
+        await EntityMentionRepository().update_alias_counters(
             session, [alias.entity_id]
         )
 

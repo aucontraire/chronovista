@@ -427,6 +427,9 @@ def add_alias(
                 await EntityMentionRepository().update_entity_counters(
                     session, [entity.id]
                 )
+                await EntityMentionRepository().update_alias_counters(
+                    session, [entity.id]
+                )
             await session.commit()
 
             details = (
@@ -746,6 +749,9 @@ def edit_alias(
                 # The rename is an unflushed attribute change; the recount must see it.
                 await session.flush()
                 await EntityMentionRepository().update_entity_counters(
+                    session, [found.entity_id]
+                )
+                await EntityMentionRepository().update_alias_counters(
                     session, [found.entity_id]
                 )
             if new_type is not None:

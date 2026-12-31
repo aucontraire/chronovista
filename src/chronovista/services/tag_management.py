@@ -1534,6 +1534,9 @@ class TagManagementService:
                     await EntityMentionRepository().update_entity_counters(
                         session, [entity_id_for_aliases]
                     )
+                    await EntityMentionRepository().update_alias_counters(
+                        session, [entity_id_for_aliases]
+                    )
                     created_entity_alias_ids.append(ea_db.id)
 
         elif entity_type in tag_only_types:

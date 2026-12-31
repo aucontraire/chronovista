@@ -205,6 +205,21 @@ RECOUNTS_PER_FILE: dict[str, int] = {
 }
 
 
+#: Recount an entity but not its aliases' ``occurrence_count``: none of these changes a
+#: mention's text or link, or a remaining alias's name.
+ALIAS_COUNTS_UNCHANGED: frozenset[tuple[str, str]] = frozenset(
+    {
+        # The alias goes, with its own mentions or none; its siblings' are kept.
+        ("cli/entity_commands.py", "remove_alias._run"),
+        ("services/entity_curation_service.py", "EntityCurationService.delete_alias"),
+        ("services/tag_management.py", "TagManagementService._undo_classify"),
+        # The canonical name changes, not an alias.
+        ("services/entity_curation_service.py", "EntityCurationService.update_entity"),
+        ("services/entity_curation_service.py", "EntityCurationService.undo_operation"),
+    }
+)
+
+
 def _name(call: ast.Call) -> str:
     if isinstance(call.func, ast.Attribute):
         return call.func.attr
@@ -338,6 +353,16 @@ def test_every_recount_is_declared() -> None:
     assert recounting == COUNTER_PRODUCERS | COUNTER_ONLY, {
         "undeclared": sorted(recounting - COUNTER_PRODUCERS - COUNTER_ONLY),
         "missing": sorted((COUNTER_PRODUCERS | COUNTER_ONLY) - recounting),
+    }
+
+
+def test_every_recount_covers_the_alias_counts_or_is_exempt() -> None:
+    """The entity page shows each alias's ``occurrence_count``, and only a recount sets
+    it. Mutation: remove one ``update_alias_counters`` call; this names its function."""
+    missing = _calling(RECOUNT) - _calling("update_alias_counters")
+    assert missing == ALIAS_COUNTS_UNCHANGED, {
+        "undeclared": sorted(missing - ALIAS_COUNTS_UNCHANGED),
+        "gone": sorted(ALIAS_COUNTS_UNCHANGED - missing),
     }
 
 

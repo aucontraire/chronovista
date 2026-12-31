@@ -7,6 +7,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.144.7] - 2026-12-31
+
+Scanning one video for entity names finishes sooner, and alias counts are right straight away.
+
+### Changed
+
+- **Scanning a single video no longer recounts every entity in the library.** A video page's Scan
+  button ended by recounting all entities, once for the transcript and once for the title and
+  description, although a scan of one video changes only the entities whose mentions in it changed,
+  and those are already recounted as it goes. Full rescans of a single entity or the whole library
+  still recount everything in their scope.
+- **`transcript normalize-whitespace --apply` is faster for the same reason.** It rescans each
+  video it changes.
+
+### Fixed
+
+- **An alias's occurrence count is updated when it changes, not at the next scan.** Adding or
+  renaming an alias, linking or unlinking a video by hand, and classifying a tag as an existing
+  entity updated the entity's counts but not the alias's. The entity page, and the warning shown
+  before deleting an alias, could show an old number until a scan corrected it.
+
+### Upgrade
+
+No migration, and no rescan needed. Rebuild the app container. If you linked videos by hand or
+edited aliases since your last full scan, run `chronovista entities recount` once to correct their
+alias counts.
+
 ## [0.144.6] - 2026-12-30
 
 A full transcript rescan is much faster, because it only writes what changed.

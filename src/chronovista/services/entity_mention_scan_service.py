@@ -1429,13 +1429,21 @@ class EntityMentionScanService:
             result.completed = exhausted and not stopped_early
 
             # Under --full, a COMPLETED run recomputes counters for ALL scoped
-            # entities: per-batch recompute only covers entities a batch matched
-            # or whose mentions it deleted, so an entity that lost every mention
-            # (or carried a stale count with no rows in any scanned segment) would
-            # otherwise keep a wrong count. On an interrupted run this is skipped
-            # and the eventual resume-to-completion performs it. (FR-008 holds
-            # during the run for entities the run actually touched.)
-            if full_rescan and not dry_run and result.completed and scoped_entity_ids:
+            # entities, unless it names videos: per-batch recompute only covers
+            # entities a batch matched or whose mentions it deleted, so an entity that
+            # lost every mention (or carried a stale count with no rows in any scanned
+            # segment) would otherwise keep a wrong count. On an interrupted run this
+            # is skipped and the eventual resume-to-completion performs it. (FR-008
+            # holds during the run for entities the run actually touched.) A scan of
+            # named videos changes only entities its batches already recounted, and
+            # recounting the library took longer than scanning them.
+            if (
+                full_rescan
+                and not dry_run
+                and result.completed
+                and scoped_entity_ids
+                and video_ids is None
+            ):
                 await self._mention_repo.update_entity_counters(
                     session, scoped_entity_ids
                 )
@@ -2243,9 +2251,15 @@ class EntityMentionScanService:
             result.completed = exhausted and not stopped_early
 
             # Under --full, a COMPLETED metadata run recomputes counters for ALL
-            # scoped entities (same rationale as scan()): zero entities that lost
-            # every mention or carried a stale count.
-            if full_rescan and not dry_run and result.completed and scoped_entity_ids:
+            # scoped entities unless it names videos (same rationale as scan()): zero
+            # entities that lost every mention or carried a stale count.
+            if (
+                full_rescan
+                and not dry_run
+                and result.completed
+                and scoped_entity_ids
+                and video_ids is None
+            ):
                 await self._mention_repo.update_entity_counters(
                     session, scoped_entity_ids
                 )

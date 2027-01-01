@@ -13,21 +13,27 @@
  * - "All N videos loaded" message at end of list
  * - Loads more videos when hasNextPage is true (via hook)
  *
- * Coverage (Feature 052, T008 — Rescan Mentions button):
- * - Renders "Rescan Mentions" button
- * - Button is disabled and shows "Rescanning..." during pending state
+ * Coverage (Feature 052, T008 — Scan for Mentions button):
+ * - Renders "Scan for Mentions" button
+ * - Button is disabled and shows "Scanning..." during pending state
  * - Button has aria-busy="true" during pending state
  * - Button has title tooltip "A scan is already running" during pending state
- * - Success message with mention/video counts appears after scan
- * - Zero-result success message "No mentions found for this entity." appears
+ * - Success message with the video count appears after scan
+ * - Zero-result success message "No entity mentions found." appears
  * - Error message appears and uses role="alert" for persistence
  * - Scan button triggers the mutation when clicked
  */
 
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import { render, screen, fireEvent, within } from "@testing-library/react";
+import { render, screen, fireEvent, within, act } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { MemoryRouter, Routes, Route } from "react-router-dom";
+import {
+  MemoryRouter,
+  Routes,
+  Route,
+  useNavigate,
+  type NavigateFunction,
+} from "react-router-dom";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 
 import { EntityDetailPage } from "../EntityDetailPage";
@@ -687,14 +693,14 @@ describe("EntityDetailPage", () => {
   });
 
   // ---------------------------------------------------------------------------
-  // Rescan Mentions button (Feature 052, T008)
+  // Scan for Mentions button (Feature 052, T008)
   // ---------------------------------------------------------------------------
 
-  describe("Rescan Mentions button", () => {
-    it("renders a 'Rescan Mentions' button in the entity header", () => {
+  describe("Scan for Mentions button", () => {
+    it("renders a 'Scan for Mentions' button in the entity header", () => {
       renderPage();
       expect(
-        screen.getByRole("button", { name: /rescan mentions/i })
+        screen.getByRole("button", { name: /scan for mentions/i })
       ).toBeInTheDocument();
     });
 
@@ -726,7 +732,7 @@ describe("EntityDetailPage", () => {
       } as ReturnType<typeof useScanEntity>);
 
       renderPage();
-      fireEvent.click(screen.getByRole("button", { name: /rescan mentions/i }));
+      fireEvent.click(screen.getByRole("button", { name: /scan for mentions/i }));
 
       expect(mockMutate).toHaveBeenCalledTimes(1);
       const [variables] = mockMutate.mock.calls[0] as [
@@ -744,7 +750,7 @@ describe("EntityDetailPage", () => {
     it("tells the user hand-curated mentions survive the rebuild", () => {
       // The delete is scoped to detection_method='rule_match', so manual and
       // correction-derived mentions are preserved — but nobody can infer that
-      // from a button labelled "Rescan", and the cost of guessing wrong is
+      // from a button labelled "Scan", and the cost of guessing wrong is
       // that they never press it.
       renderPage();
       expect(
@@ -754,11 +760,11 @@ describe("EntityDetailPage", () => {
 
     it("button is enabled in idle state", () => {
       renderPage();
-      const button = screen.getByRole("button", { name: /rescan mentions/i });
+      const button = screen.getByRole("button", { name: /scan for mentions/i });
       expect(button).not.toBeDisabled();
     });
 
-    it("button is disabled and shows 'Rescanning...' text when isPending is true", () => {
+    it("button is disabled and shows 'Scanning...' text when isPending is true", () => {
       vi.mocked(useScanEntity).mockReturnValue({
         mutate: vi.fn(),
         isPending: true,
@@ -780,6 +786,8 @@ describe("EntityDetailPage", () => {
       } as ReturnType<typeof useScanEntity>);
 
       renderPage();
+      // Pending is shown only for the target whose scan was launched here.
+      fireEvent.click(screen.getByRole("button", { name: /scan for mentions/i }));
 
       const button = screen.getByRole("button", { name: /scanning/i });
       expect(button).toBeDisabled();
@@ -807,6 +815,8 @@ describe("EntityDetailPage", () => {
       } as ReturnType<typeof useScanEntity>);
 
       renderPage();
+      // Pending is shown only for the target whose scan was launched here.
+      fireEvent.click(screen.getByRole("button", { name: /scan for mentions/i }));
 
       const button = screen.getByRole("button", { name: /scanning/i });
       expect(button).toHaveAttribute("aria-busy", "true");
@@ -833,6 +843,8 @@ describe("EntityDetailPage", () => {
       } as ReturnType<typeof useScanEntity>);
 
       renderPage();
+      // Pending is shown only for the target whose scan was launched here.
+      fireEvent.click(screen.getByRole("button", { name: /scan for mentions/i }));
 
       const button = screen.getByRole("button", { name: /scanning/i });
       expect(button).toHaveAttribute("title", "A scan is already running");
@@ -840,7 +852,7 @@ describe("EntityDetailPage", () => {
 
     it("button does not have title tooltip in idle state", () => {
       renderPage();
-      const button = screen.getByRole("button", { name: /rescan mentions/i });
+      const button = screen.getByRole("button", { name: /scan for mentions/i });
       expect(button).not.toHaveAttribute("title");
     });
 
@@ -867,7 +879,7 @@ describe("EntityDetailPage", () => {
 
       renderPage("entity-uuid-001");
 
-      const button = screen.getByRole("button", { name: /rescan mentions/i });
+      const button = screen.getByRole("button", { name: /scan for mentions/i });
       fireEvent.click(button);
 
       expect(mockMutate).toHaveBeenCalledOnce();
@@ -877,11 +889,11 @@ describe("EntityDetailPage", () => {
       );
     });
 
-    it("success message with mention and video counts appears after a scan finds results", () => {
+    it("success message with the video count appears after a scan finds results", () => {
       // Simulate the component having received scan result data by rendering
       // with a mutate that immediately calls onSuccess in the click handler.
       // We verify the component shows success message text patterns that match
-      // the actual implementation strings: "Rebuilt N mention(s) across M video(s)."
+      // the actual implementation strings: "Scan complete. Found in N video(s)."
       const mockMutate = vi.fn().mockImplementation((_vars, callbacks) => {
         // Simulate an immediate onSuccess callback
         callbacks?.onSuccess?.({
@@ -918,13 +930,13 @@ describe("EntityDetailPage", () => {
 
       renderPage();
 
-      const button = screen.getByRole("button", { name: /rescan mentions/i });
+      const button = screen.getByRole("button", { name: /scan for mentions/i });
       fireEvent.click(button);
 
-      expect(screen.getByText(/rebuilt 7 mentions across 3 videos/i)).toBeInTheDocument();
+      expect(screen.getByText("Scan complete. Found in 3 videos.")).toBeInTheDocument();
     });
 
-    it("success message 'No mentions found for this entity.' appears when scan returns zero results", () => {
+    it("success message 'No entity mentions found.' appears when scan returns zero results", () => {
       const mockMutate = vi.fn().mockImplementation((_vars, callbacks) => {
         callbacks?.onSuccess?.({
           data: {
@@ -960,11 +972,59 @@ describe("EntityDetailPage", () => {
 
       renderPage();
 
-      const button = screen.getByRole("button", { name: /rescan mentions/i });
+      const button = screen.getByRole("button", { name: /scan for mentions/i });
       fireEvent.click(button);
 
-      expect(screen.getByText(/no mentions found for this entity/i)).toBeInTheDocument();
+      expect(screen.getByText("No entity mentions found.")).toBeInTheDocument();
     });
+
+    it.each([
+      [212, "Scan complete. Found in 212 videos."],
+      [1, "Scan complete. Found in 1 video."],
+    ])(
+      "reports the scan as complete when %i video(s) matched but no mention was newly written",
+      (uniqueVideos, expected) => {
+        const mockMutate = vi.fn().mockImplementation((_vars, callbacks) => {
+          callbacks?.onSuccess?.({
+            data: {
+              mentions_found: 0,
+              unique_videos: uniqueVideos,
+              segments_scanned: 80,
+              mentions_skipped: 0,
+              unique_entities: 1,
+              duration_seconds: 0.2,
+              dry_run: false,
+            },
+          });
+        });
+
+        vi.mocked(useScanEntity).mockReturnValue({
+          mutate: mockMutate,
+          isPending: false,
+          isError: false,
+          error: null,
+          data: undefined,
+          reset: vi.fn(),
+          mutateAsync: vi.fn(),
+          isSuccess: false,
+          isIdle: true,
+          status: "idle",
+          variables: undefined,
+          context: undefined,
+          failureCount: 0,
+          failureReason: null,
+          isPaused: false,
+          submittedAt: 0,
+        } as ReturnType<typeof useScanEntity>);
+
+        renderPage();
+        fireEvent.click(screen.getByRole("button", { name: /scan for mentions/i }));
+
+        // Exact text: the message carries no mention count.
+        expect(screen.getByText(expected)).toBeInTheDocument();
+        expect(screen.queryByText(/no entity mentions found/i)).not.toBeInTheDocument();
+      }
+    );
 
     it("success message uses role='status' for polite announcement", () => {
       const mockMutate = vi.fn().mockImplementation((_vars, callbacks) => {
@@ -1002,12 +1062,12 @@ describe("EntityDetailPage", () => {
 
       renderPage();
 
-      fireEvent.click(screen.getByRole("button", { name: /rescan mentions/i }));
+      fireEvent.click(screen.getByRole("button", { name: /scan for mentions/i }));
 
       // Other panels on the page (e.g. "Referenced by" empty state) also use role=status.
       const statusEl = screen
         .getAllByRole("status")
-        .find((el) => /rebuilt/i.test(el.textContent ?? ""));
+        .find((el) => /scan complete/i.test(el.textContent ?? ""));
       expect(statusEl).toBeInTheDocument();
     });
 
@@ -1037,7 +1097,7 @@ describe("EntityDetailPage", () => {
 
       renderPage();
 
-      fireEvent.click(screen.getByRole("button", { name: /rescan mentions/i }));
+      fireEvent.click(screen.getByRole("button", { name: /scan for mentions/i }));
 
       const alertEl = screen.getByRole("alert");
       expect(alertEl).toBeInTheDocument();
@@ -1070,7 +1130,7 @@ describe("EntityDetailPage", () => {
 
       renderPage();
 
-      fireEvent.click(screen.getByRole("button", { name: /rescan mentions/i }));
+      fireEvent.click(screen.getByRole("button", { name: /scan for mentions/i }));
 
       expect(screen.getByRole("alert")).toHaveTextContent(/entity not found/i);
     });
@@ -1101,7 +1161,7 @@ describe("EntityDetailPage", () => {
 
       renderPage();
 
-      fireEvent.click(screen.getByRole("button", { name: /rescan mentions/i }));
+      fireEvent.click(screen.getByRole("button", { name: /scan for mentions/i }));
 
       expect(screen.getByRole("alert")).toHaveTextContent(/already running/i);
     });
@@ -1134,7 +1194,7 @@ describe("EntityDetailPage", () => {
 
       renderPage();
 
-      fireEvent.click(screen.getByRole("button", { name: /rescan mentions/i }));
+      fireEvent.click(screen.getByRole("button", { name: /scan for mentions/i }));
 
       expect(screen.getByRole("alert")).toHaveTextContent(
         "Database connection lost during scan"
@@ -1162,6 +1222,8 @@ describe("EntityDetailPage", () => {
       } as ReturnType<typeof useScanEntity>);
 
       renderPage();
+      // Pending is shown only for the target whose scan was launched here.
+      fireEvent.click(screen.getByRole("button", { name: /scan for mentions/i }));
 
       expect(
         screen.getByText(/scanning.*this can take a few minutes/i)
@@ -1515,5 +1577,103 @@ describe("EntityDetailPage", () => {
         expect(group.contains(heading)).toBe(true);
       }
     });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// The page instance is reused across entities; scan state must not follow
+// ---------------------------------------------------------------------------
+
+describe("EntityDetailPage scan state across entities", () => {
+  const FIRST = "entity-uuid-001";
+  const SECOND = "entity-uuid-002";
+
+  let navigate: NavigateFunction;
+  let pending: boolean;
+  let callbacks: {
+    onSuccess?: (data: unknown) => void;
+    onError?: (error: unknown) => void;
+  };
+
+  function CaptureNavigate() {
+    navigate = useNavigate();
+    return null;
+  }
+
+  function startScanOnFirst() {
+    render(
+      <QueryClientProvider client={new QueryClient()}>
+        <MemoryRouter initialEntries={[`/entities/${FIRST}`]}>
+          <CaptureNavigate />
+          <Routes>
+            <Route path="/entities/:entityId" element={<EntityDetailPage />} />
+          </Routes>
+        </MemoryRouter>
+      </QueryClientProvider>
+    );
+    fireEvent.click(screen.getByRole("button", { name: /scan for mentions/i }));
+  }
+
+  const goTo = (entityId: string) =>
+    act(() => {
+      void navigate(`/entities/${entityId}`);
+    });
+
+  beforeEach(() => {
+    pending = false;
+    vi.mocked(useScanEntity).mockImplementation(
+      () =>
+        ({
+          isPending: pending,
+          mutate: (_variables: unknown, next: typeof callbacks) => {
+            pending = true;
+            callbacks = next;
+          },
+        }) as unknown as ReturnType<typeof useScanEntity>
+    );
+  });
+
+  function expectIdle() {
+    const button = screen.getByRole("button", { name: /scan for mentions/i });
+    expect(button).toBeEnabled();
+    expect(button).not.toHaveAttribute("aria-busy");
+    expect(button).not.toHaveAttribute("title");
+    expect(screen.queryByText(/scanning/i)).not.toBeInTheDocument();
+  }
+
+  it("shows an idle button on another entity while the first one scans", () => {
+    startScanOnFirst();
+    goTo(SECOND);
+    expectIdle();
+  });
+
+  it("shows 'Scanning...' again on returning to the first entity mid-scan", () => {
+    startScanOnFirst();
+    goTo(SECOND);
+    expectIdle();
+    goTo(FIRST);
+    expect(screen.getByRole("button", { name: /scanning/i })).toBeDisabled();
+  });
+
+  it("does not show the first entity's success on the second", () => {
+    startScanOnFirst();
+    goTo(SECOND);
+    act(() => {
+      pending = false;
+      callbacks.onSuccess?.({ data: { unique_videos: 3 } });
+    });
+    expect(screen.queryByText(/scan complete/i)).not.toBeInTheDocument();
+  });
+
+  it("does not show the first entity's error on the second", () => {
+    startScanOnFirst();
+    goTo(SECOND);
+    act(() => {
+      pending = false;
+      callbacks.onError?.({ message: "Sample failure" });
+    });
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    goTo(FIRST);
+    expect(screen.getByRole("alert")).toHaveTextContent("Sample failure");
   });
 });

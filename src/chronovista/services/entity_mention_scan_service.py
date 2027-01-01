@@ -565,9 +565,13 @@ class ScanResult:
     mentions_skipped : int
         Number of mention matches that were already present (incremental mode).
     unique_entities : int
-        Count of distinct entities that produced at least one mention.
+        Count of distinct entities found. A full rescan counts every entity whose name
+        it found, whether or not anything was written. A normal scan of transcripts
+        counts those with a new mention; of titles and descriptions, every match. A
+        dry run leaves out names a correction already recorded: it reports what would
+        be created.
     unique_videos : int
-        Count of distinct videos that contained at least one mention.
+        Count of distinct videos those entities were found in.
     duration_seconds : float
         Wall-clock time spent on the scan.
     dry_run : bool
@@ -600,6 +604,43 @@ class ScanResult:
     last_processed_id: int | None = None
     last_processed_video_id: str | None = None
     completed: bool = False
+    # What the two counts count, kept so merged results count each id once.
+    entity_ids: set[uuid.UUID] = field(default_factory=set)
+    video_ids: set[str] = field(default_factory=set)
+
+    def add_found(self, found: Iterable[tuple[uuid.UUID, str]]) -> None:
+        """Count these ``(entity_id, video_id)`` pairs as found."""
+        for entity_id, video_id in found:
+            self.entity_ids.add(entity_id)
+            self.video_ids.add(video_id)
+        self.unique_entities = len(self.entity_ids)
+        self.unique_videos = len(self.video_ids)
+
+
+def merge_scan_results(results: Sequence[ScanResult]) -> ScanResult:
+    """The transcript and metadata passes of one scan, as one result.
+
+    Counts are summed, except the entities and videos: the passes find many of the same
+    ones, so those are united. Shared by the API and the CLI.
+    """
+    previews = [r.dry_run_matches for r in results if r.dry_run_matches is not None]
+    entity_ids = {i for r in results for i in r.entity_ids}
+    video_ids = {i for r in results for i in r.video_ids}
+    return ScanResult(
+        segments_scanned=sum(r.segments_scanned for r in results),
+        mentions_found=sum(r.mentions_found for r in results),
+        mentions_skipped=sum(r.mentions_skipped for r in results),
+        unique_entities=len(entity_ids),
+        unique_videos=len(video_ids),
+        duration_seconds=sum(r.duration_seconds for r in results),
+        dry_run=any(r.dry_run for r in results),
+        failed_batches=sum(r.failed_batches for r in results),
+        dry_run_matches=[m for p in previews for m in p] if previews else None,
+        skipped_longest_match=sum(r.skipped_longest_match for r in results),
+        skipped_exclusion_pattern=sum(r.skipped_exclusion_pattern for r in results),
+        entity_ids=entity_ids,
+        video_ids=video_ids,
+    )
 
 
 class _GapForm(NamedTuple):
@@ -1187,9 +1228,6 @@ class EntityMentionScanService:
             if dry_run:
                 result.dry_run_matches = []
 
-            matched_entity_ids: set[uuid.UUID] = set()
-            matched_video_ids: set[str] = set()
-
             last_id = resume_from or 0
             fetch_failures_at_cursor = 0
             stopped_early = False
@@ -1235,6 +1273,7 @@ class EntityMentionScanService:
                     break
 
                 result.segments_scanned += len(batch_rows)
+                recorded: set[tuple[uuid.UUID, str]] = set()
 
                 try:
                     (
@@ -1262,6 +1301,7 @@ class EntityMentionScanService:
                         write_scope=(
                             write_scope if match_patterns is not patterns else None
                         ),
+                        recorded=recorded,
                     )
                 except Exception:
                     logger.warning(
@@ -1288,10 +1328,9 @@ class EntityMentionScanService:
                         checkpoint_callback(last_id)
                     continue
 
-                # Accumulate results
-                for m in batch_mentions:
-                    matched_entity_ids.add(m.entity_id)
-                    matched_video_ids.add(m.video_id)
+                result.add_found((m.entity_id, m.video_id) for m in batch_mentions)
+                if not dry_run:
+                    result.add_found(recorded)
 
                 if not dry_run:
                     # (#291) Per-batch, resumable-unit write: mark scopes, delete the
@@ -1393,9 +1432,6 @@ class EntityMentionScanService:
                 if should_continue is not None and not should_continue():
                     stopped_early = True
                     break
-
-            result.unique_entities = len(matched_entity_ids)
-            result.unique_videos = len(matched_video_ids)
 
             # Feature 081 + 111 US4: per-transcript cross-segment pass. Detects names
             # split across segment boundaries and writes ONE spanning mention per
@@ -1702,6 +1738,8 @@ class EntityMentionScanService:
                         for start, end in recorded.get(entity_id, [])
                     ):
                         result.mentions_skipped += 1
+                        if full_rescan and not dry_run:
+                            result.add_found([(entity_id, video_id)])
                         continue
                     kept.append(candidate)
                 final_matches = kept
@@ -1832,6 +1870,8 @@ class EntityMentionScanService:
                             }
                         )
 
+            if dry_run or full_rescan:
+                result.add_found((m.entity_id, m.video_id) for m in mentions)
             if dry_run:
                 result.mentions_found += len(mentions)
                 continue
@@ -1864,6 +1904,7 @@ class EntityMentionScanService:
                     or (m.segment_id, m.entity_id, m.match_start)
                     in {t[:3] for t in suppression_targets}
                 ]
+                result.add_found((m.entity_id, m.video_id) for m in mentions)
             result.mentions_skipped += derived - len(mentions)
             if not mentions and not stale_ids and not suppression_targets:
                 continue
@@ -2094,9 +2135,6 @@ class EntityMentionScanService:
             if dry_run:
                 result.dry_run_matches = []
 
-            matched_entity_ids: set[uuid.UUID] = set()
-            matched_video_ids: set[str] = set()
-
             last_video_id = resume_from_video_id or ""
             fetch_failures_at_cursor = 0
             stopped_early = False
@@ -2164,9 +2202,7 @@ class EntityMentionScanService:
                         checkpoint_callback(last_video_id)
                     continue
 
-                for m in batch_mentions:
-                    matched_entity_ids.add(m.entity_id)
-                    matched_video_ids.add(m.video_id)
+                result.add_found((m.entity_id, m.video_id) for m in batch_mentions)
 
                 if not dry_run:
                     # (#291) Per-batch, resumable-unit write mirroring scan():
@@ -2244,9 +2280,6 @@ class EntityMentionScanService:
                 if should_continue is not None and not should_continue():
                     stopped_early = True
                     break
-
-            result.unique_entities = len(matched_entity_ids)
-            result.unique_videos = len(matched_video_ids)
 
             result.completed = exhausted and not stopped_early
 
@@ -2944,6 +2977,7 @@ class EntityMentionScanService:
         limit: int | None,
         current_preview_count: int,
         write_scope: set[uuid.UUID] | None = None,
+        recorded: set[tuple[uuid.UUID, str]] | None = None,
     ) -> tuple[list[EntityMentionCreate], int, list[dict[str, Any]], int, int]:
         """Scan a batch of segments against all entity patterns.
 
@@ -2976,6 +3010,9 @@ class EntityMentionScanService:
             counter accounting, and mention/preview building — so they never
             inflate ``*_skips``, trigger a dedup query, or consume the preview
             cap. ``None`` (an unscoped scan) matches and writes every pattern.
+        recorded : set[tuple[uuid.UUID, str]] | None
+            Filled, under a full rescan, with the ``(entity_id, video_id)`` of each
+            match left out because a correction already recorded it: found, not new.
 
         Returns
         -------
@@ -3077,6 +3114,8 @@ class EntityMentionScanService:
                         )
                     ):
                         skipped += 1
+                        if recorded is not None:
+                            recorded.add((entity_id, row.video_id))
                         continue
                     unrecorded.append(candidate)
                 final_matches = unrecorded

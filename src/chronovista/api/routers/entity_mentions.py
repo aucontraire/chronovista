@@ -197,6 +197,7 @@ from chronovista.services.entity_enrichment_service import (
 from chronovista.services.entity_mention_scan_service import (
     EntityMentionScanService,
     ScanResult,
+    merge_scan_results,
 )
 from chronovista.services.image_cache import ImageCacheConfig, ImageCacheService
 from chronovista.services.image_validation import (
@@ -3622,36 +3623,7 @@ async def _dispatch_scan(
     if len(results) == 1:
         return results[0]
 
-    return _merge_scan_results(results)
-
-
-def _merge_scan_results(results: list[ScanResult]) -> ScanResult:
-    """Merge multiple :class:`ScanResult` instances into one.
-
-    Numeric fields are summed.  ``dry_run`` is taken from the first result.
-
-    Parameters
-    ----------
-    results : list[ScanResult]
-        Two or more results to merge.
-
-    Returns
-    -------
-    ScanResult
-        Combined result.
-    """
-    merged = ScanResult(dry_run=results[0].dry_run)
-    for r in results:
-        merged.segments_scanned += r.segments_scanned
-        merged.mentions_found += r.mentions_found
-        merged.mentions_skipped += r.mentions_skipped
-        merged.unique_entities += r.unique_entities
-        merged.unique_videos += r.unique_videos
-        merged.duration_seconds += r.duration_seconds
-        merged.failed_batches += r.failed_batches
-        merged.skipped_longest_match += r.skipped_longest_match
-        merged.skipped_exclusion_pattern += r.skipped_exclusion_pattern
-    return merged
+    return merge_scan_results(results)
 
 
 def _scan_result_to_data(result: ScanResult) -> ScanResultData:

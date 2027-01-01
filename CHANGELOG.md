@@ -7,6 +7,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.144.8] - 2026-12-31
+
+The Scan buttons say what they do, and their message says what the scan found.
+
+### Changed
+
+- **The buttons say "Scan", not "Rescan".** On a video page it is now "Scan for Entity Mentions",
+  and on an entity page "Scan for Mentions", whether or not you have scanned before. What they do
+  is unchanged.
+- **The message after a scan says what was found, not how many mentions were written.** A video
+  page shows "Scan complete. 43 entities found in this video." and an entity page "Scan complete.
+  Found in 212 videos." The old "Rebuilt N mentions" had come to mean mostly new mentions, since a
+  full rescan leaves the ones that are already right alone.
+
+### Fixed
+
+- **An entity page no longer says "No mentions found" when nothing had changed.** Since 0.144.6,
+  scanning an entity whose mentions were all up to date could say so. The mentions were never
+  affected.
+- **Each entity and video is counted once.** One found both in the transcript and in the title or
+  description was counted twice in the message and the API. The command line took the larger of
+  the two counts, which was too low when they found different ones
+  ([#481](https://github.com/aucontraire/chronovista/issues/481)).
+- **Names found only across two segments are counted,** and so are names a correction had already
+  recorded.
+- **A scan's progress and message stay with the entity or video it was for.** Opening another entity
+  while a scan ran showed "Scanning..." there, and then the first entity's result.
+
+### Upgrade
+
+No migration, and no rescan needed. Rebuild the app container.
+
 ## [0.144.7] - 2026-12-31
 
 Scanning one video for entity names finishes sooner, and alias counts are right straight away.

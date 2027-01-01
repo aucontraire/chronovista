@@ -68,6 +68,7 @@ from chronovista.services.entity_enrichment_service import get_enrichment_servic
 from chronovista.services.entity_mention_scan_service import (
     EntityMentionScanService,
     ScanResult,
+    merge_scan_results,
 )
 from chronovista.services.tag_normalization import TagNormalizationService
 from chronovista.services.wikidata_client import WikidataClient, WikidataUnavailable
@@ -1959,79 +1960,6 @@ def audit_mentions(
         raise typer.Exit(1)
 
 
-def _merge_scan_results(
-    transcript_result: ScanResult | None,
-    metadata_result: ScanResult | None,
-) -> ScanResult:
-    """Merge two ScanResult objects from transcript and metadata scans.
-
-    Sums all numeric fields and combines dry_run_matches lists.  If only
-    one result is provided, it is returned directly.
-
-    Parameters
-    ----------
-    transcript_result : ScanResult | None
-        Result from the transcript scan, or ``None`` if transcript was not scanned.
-    metadata_result : ScanResult | None
-        Result from the metadata scan, or ``None`` if no metadata sources.
-
-    Returns
-    -------
-    ScanResult
-        Merged aggregate statistics.
-    """
-    if transcript_result is None and metadata_result is None:
-        return ScanResult()
-    if transcript_result is None:
-        return metadata_result  # type: ignore[return-value]
-    if metadata_result is None:
-        return transcript_result
-
-    # Combine dry_run_matches
-    combined_matches: list[dict[str, Any]] | None = None
-    if (
-        transcript_result.dry_run_matches is not None
-        or metadata_result.dry_run_matches is not None
-    ):
-        combined_matches = []
-        if transcript_result.dry_run_matches:
-            combined_matches.extend(transcript_result.dry_run_matches)
-        if metadata_result.dry_run_matches:
-            combined_matches.extend(metadata_result.dry_run_matches)
-
-    # unique_entities and unique_videos: we take the max since we cannot easily
-    # merge the underlying sets here; in practice the CLI display does not need
-    # exact deduplication across the two result objects.
-    return ScanResult(
-        segments_scanned=transcript_result.segments_scanned
-        + metadata_result.segments_scanned,
-        mentions_found=transcript_result.mentions_found
-        + metadata_result.mentions_found,
-        mentions_skipped=transcript_result.mentions_skipped
-        + metadata_result.mentions_skipped,
-        unique_entities=max(
-            transcript_result.unique_entities, metadata_result.unique_entities
-        ),
-        unique_videos=max(
-            transcript_result.unique_videos, metadata_result.unique_videos
-        ),
-        duration_seconds=transcript_result.duration_seconds
-        + metadata_result.duration_seconds,
-        dry_run=transcript_result.dry_run or metadata_result.dry_run,
-        failed_batches=transcript_result.failed_batches
-        + metadata_result.failed_batches,
-        dry_run_matches=combined_matches,
-        skipped_longest_match=(
-            transcript_result.skipped_longest_match
-            + metadata_result.skipped_longest_match
-        ),
-        skipped_exclusion_pattern=(
-            transcript_result.skipped_exclusion_pattern
-            + metadata_result.skipped_exclusion_pattern
-        ),
-    )
-
-
 @entity_app.command("scan")
 def scan_entities(
     entity_type: Annotated[
@@ -2301,7 +2229,9 @@ def scan_entities(
                         limit=limit,
                     )
 
-            result = _merge_scan_results(transcript_result, metadata_result)
+            result = merge_scan_results(
+                [r for r in (transcript_result, metadata_result) if r]
+            )
 
             if not result.dry_run_matches:
                 console.print(
@@ -2544,7 +2474,9 @@ def scan_entities(
                     "off.[/yellow]"
                 )
 
-            result = _merge_scan_results(transcript_result_live, metadata_result_live)
+            result = merge_scan_results(
+                [r for r in (transcript_result_live, metadata_result_live) if r]
+            )
 
             # Summary label: "Segments scanned" vs "Videos scanned"
             if has_metadata_sources:

@@ -44,7 +44,7 @@
  * anchor markup, so no assertion needed to change).
  */
 
-import { render, screen, fireEvent, waitFor } from "@testing-library/react";
+import { render, screen, fireEvent, waitFor, act } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { MemoryRouter } from "react-router-dom";
@@ -562,38 +562,38 @@ describe("EntityMentionsPanel", () => {
   });
 
   // ---------------------------------------------------------------------------
-  // Rescan Entity Mentions button (T012, Feature 052)
+  // Scan for Entity Mentions button (T012, Feature 052)
   // ---------------------------------------------------------------------------
 
-  describe("Rescan Entity Mentions button (T012)", () => {
+  describe("Scan for Entity Mentions button (T012)", () => {
     it("renders the scan button when hasTranscript is true", () => {
       renderPanel({ entities: [], hasTranscript: true });
       expect(
-        screen.getByRole("button", { name: /rescan entity mentions/i })
+        screen.getByRole("button", { name: /scan for entity mentions/i })
       ).toBeInTheDocument();
     });
 
     it("does not render the scan button when hasTranscript is false", () => {
       renderPanel({ entities: [], hasTranscript: false });
       expect(
-        screen.queryByRole("button", { name: /rescan entity mentions/i })
+        screen.queryByRole("button", { name: /scan for entity mentions/i })
       ).not.toBeInTheDocument();
     });
 
     it("does not render the scan button when hasTranscript is omitted (default)", () => {
       renderPanel({ entities: [] });
       expect(
-        screen.queryByRole("button", { name: /rescan entity mentions/i })
+        screen.queryByRole("button", { name: /scan for entity mentions/i })
       ).not.toBeInTheDocument();
     });
 
     it("scan button is enabled in idle state", () => {
       renderPanel({ entities: [], hasTranscript: true });
-      const button = screen.getByRole("button", { name: /rescan entity mentions/i });
+      const button = screen.getByRole("button", { name: /scan for entity mentions/i });
       expect(button).not.toBeDisabled();
     });
 
-    it("shows 'Rescanning...' and disables the button when isPending is true", () => {
+    it("shows 'Scanning...' and disables the button when isPending is true", () => {
       (useScanVideoEntities as Mock).mockReturnValue({
         mutate: vi.fn(),
         isPending: true,
@@ -604,6 +604,8 @@ describe("EntityMentionsPanel", () => {
       });
 
       renderPanel({ entities: [], hasTranscript: true });
+      // Pending is shown only for the target whose scan was launched here.
+      fireEvent.click(screen.getByRole("button", { name: /scan for entity mentions/i }));
 
       const button = screen.getByRole("button", { name: /scanning/i });
       expect(button).toBeDisabled();
@@ -621,6 +623,8 @@ describe("EntityMentionsPanel", () => {
       });
 
       renderPanel({ entities: [], hasTranscript: true });
+      // Pending is shown only for the target whose scan was launched here.
+      fireEvent.click(screen.getByRole("button", { name: /scan for entity mentions/i }));
 
       const button = screen.getByRole("button", { name: /scanning/i });
       expect(button).toHaveAttribute("aria-busy", "true");
@@ -639,7 +643,7 @@ describe("EntityMentionsPanel", () => {
 
       renderPanel({ entities: [], videoId: VIDEO_ID, hasTranscript: true });
 
-      fireEvent.click(screen.getByRole("button", { name: /rescan entity mentions/i }));
+      fireEvent.click(screen.getByRole("button", { name: /scan for entity mentions/i }));
 
       expect(mockMutate).toHaveBeenCalledOnce();
       expect(mockMutate).toHaveBeenCalledWith(
@@ -666,7 +670,7 @@ describe("EntityMentionsPanel", () => {
       });
 
       renderPanel({ entities: [], videoId: VIDEO_ID, hasTranscript: true });
-      fireEvent.click(screen.getByRole("button", { name: /rescan entity mentions/i }));
+      fireEvent.click(screen.getByRole("button", { name: /scan for entity mentions/i }));
 
       const [variables] = mockMutate.mock.calls[0] as [
         { options?: { full_rescan?: boolean; sources?: string[] } },
@@ -683,7 +687,7 @@ describe("EntityMentionsPanel", () => {
     it("tells the user hand-curated mentions survive the rebuild", () => {
       // The delete is scoped to detection_method='rule_match', so manual and
       // correction-derived mentions are preserved — but nobody can infer that
-      // from a button labelled "Rescan", and the cost of guessing wrong is
+      // from a button labelled "Scan", and the cost of guessing wrong is
       // that they never press it.
       renderPanel({ entities: [], hasTranscript: true });
 
@@ -692,7 +696,7 @@ describe("EntityMentionsPanel", () => {
       ).toBeInTheDocument();
     });
 
-    it("shows success message 'Rebuilt M mentions across N entities' after scan finds results", () => {
+    it("shows success message 'Scan complete. N entities found in this video.' after scan finds results", () => {
       const mockMutate = vi.fn().mockImplementation((_vars, callbacks) => {
         callbacks?.onSuccess?.({
           data: {
@@ -718,12 +722,12 @@ describe("EntityMentionsPanel", () => {
 
       renderPanel({ entities: [], hasTranscript: true });
 
-      fireEvent.click(screen.getByRole("button", { name: /rescan entity mentions/i }));
+      fireEvent.click(screen.getByRole("button", { name: /scan for entity mentions/i }));
 
-      expect(screen.getByText(/rebuilt 12 mentions across 4 entities/i)).toBeInTheDocument();
+      expect(screen.getByText("Scan complete. 4 entities found in this video.")).toBeInTheDocument();
     });
 
-    it("shows 'No entity mentions found' when scan returns zero results", () => {
+    it("shows 'No entity mentions found.' when scan returns zero results", () => {
       const mockMutate = vi.fn().mockImplementation((_vars, callbacks) => {
         callbacks?.onSuccess?.({
           data: {
@@ -749,9 +753,44 @@ describe("EntityMentionsPanel", () => {
 
       renderPanel({ entities: [], hasTranscript: true });
 
-      fireEvent.click(screen.getByRole("button", { name: /rescan entity mentions/i }));
+      fireEvent.click(screen.getByRole("button", { name: /scan for entity mentions/i }));
 
       expect(screen.getByText(/no entity mentions found/i)).toBeInTheDocument();
+    });
+
+    it("reports the scan as complete when entities were found but no mention was newly written", () => {
+      const mockMutate = vi.fn().mockImplementation((_vars, callbacks) => {
+        callbacks?.onSuccess?.({
+          data: {
+            unique_entities: 43,
+            mentions_found: 0,
+            segments_scanned: 60,
+            mentions_skipped: 0,
+            unique_videos: 1,
+            duration_seconds: 0.2,
+            dry_run: false,
+          },
+        });
+      });
+
+      (useScanVideoEntities as Mock).mockReturnValue({
+        mutate: mockMutate,
+        isPending: false,
+        isError: false,
+        error: null,
+        data: null,
+        reset: vi.fn(),
+      });
+
+      renderPanel({ entities: [], hasTranscript: true });
+
+      fireEvent.click(screen.getByRole("button", { name: /scan for entity mentions/i }));
+
+      // Exact text: the message carries no mention count.
+      expect(screen.getByRole("status")).toHaveTextContent(
+        /^Scan complete\. 43 entities found in this video\.$/
+      );
+      expect(screen.queryByText(/no entity mentions found/i)).not.toBeInTheDocument();
     });
 
     it("success message uses role='status' for polite accessibility announcement", () => {
@@ -780,7 +819,7 @@ describe("EntityMentionsPanel", () => {
 
       renderPanel({ entities: [], hasTranscript: true });
 
-      fireEvent.click(screen.getByRole("button", { name: /rescan entity mentions/i }));
+      fireEvent.click(screen.getByRole("button", { name: /scan for entity mentions/i }));
 
       expect(screen.getByRole("status")).toBeInTheDocument();
     });
@@ -801,14 +840,14 @@ describe("EntityMentionsPanel", () => {
 
       renderPanel({ entities: [], hasTranscript: true });
 
-      fireEvent.click(screen.getByRole("button", { name: /rescan entity mentions/i }));
+      fireEvent.click(screen.getByRole("button", { name: /scan for entity mentions/i }));
 
       const alert = screen.getByRole("alert");
       expect(alert).toBeInTheDocument();
       expect(alert).toHaveTextContent(/scan failed/i);
     });
 
-    it("singular entity/mention labels used when counts are exactly 1", () => {
+    it("singular entity label used when the count is exactly 1", () => {
       const mockMutate = vi.fn().mockImplementation((_vars, callbacks) => {
         callbacks?.onSuccess?.({
           data: {
@@ -834,9 +873,9 @@ describe("EntityMentionsPanel", () => {
 
       renderPanel({ entities: [], hasTranscript: true });
 
-      fireEvent.click(screen.getByRole("button", { name: /rescan entity mentions/i }));
+      fireEvent.click(screen.getByRole("button", { name: /scan for entity mentions/i }));
 
-      expect(screen.getByText(/rebuilt 1 mention across 1 entity/i)).toBeInTheDocument();
+      expect(screen.getByText("Scan complete. 1 entity found in this video.")).toBeInTheDocument();
     });
 
     it("error message persists (does not auto-dismiss) after failed scan", () => {
@@ -856,7 +895,7 @@ describe("EntityMentionsPanel", () => {
 
       renderPanel({ entities: [], hasTranscript: true });
 
-      fireEvent.click(screen.getByRole("button", { name: /rescan entity mentions/i }));
+      fireEvent.click(screen.getByRole("button", { name: /scan for entity mentions/i }));
 
       // Advance timers past the 3-second auto-dismiss window
       vi.advanceTimersByTime(5000);
@@ -883,7 +922,7 @@ describe("EntityMentionsPanel", () => {
 
       renderPanel({ entities: [], hasTranscript: true });
 
-      fireEvent.click(screen.getByRole("button", { name: /rescan entity mentions/i }));
+      fireEvent.click(screen.getByRole("button", { name: /scan for entity mentions/i }));
 
       expect(screen.getByRole("alert")).toHaveTextContent(/already running/i);
     });
@@ -904,7 +943,7 @@ describe("EntityMentionsPanel", () => {
 
       renderPanel({ entities: [], hasTranscript: true });
 
-      fireEvent.click(screen.getByRole("button", { name: /rescan entity mentions/i }));
+      fireEvent.click(screen.getByRole("button", { name: /scan for entity mentions/i }));
 
       expect(screen.getByRole("alert")).toHaveTextContent("Transcript fetch timed out");
     });
@@ -920,6 +959,8 @@ describe("EntityMentionsPanel", () => {
       });
 
       renderPanel({ entities: [], hasTranscript: true });
+      // Pending is shown only for the target whose scan was launched here.
+      fireEvent.click(screen.getByRole("button", { name: /scan for entity mentions/i }));
 
       expect(
         screen.getByText(/scanning.*this can take a few minutes/i)
@@ -1409,6 +1450,103 @@ describe("EntityMentionsPanel", () => {
           expect(screen.queryByText("Quux Research Lab")).not.toBeInTheDocument();
         });
       });
+    });
+  });
+
+  // The panel instance is reused across videos; scan state must not follow.
+  describe("Scan state across videos", () => {
+    const SECOND_VIDEO_ID = "test-video-002";
+
+    let pending: boolean;
+    let callbacks: {
+      onSuccess?: (data: unknown) => void;
+      onError?: (error: unknown) => void;
+    };
+
+    beforeEach(() => {
+      pending = false;
+      (useScanVideoEntities as Mock).mockImplementation(() => ({
+        isPending: pending,
+        mutate: (_variables: unknown, next: typeof callbacks) => {
+          pending = true;
+          callbacks = next;
+        },
+        reset: vi.fn(),
+      }));
+    });
+
+    const panel = (videoId: string) => (
+      <MemoryRouter>
+        <EntityMentionsPanel
+          videoId={videoId}
+          entities={[]}
+          isLoading={false}
+          hasTranscript
+        />
+      </MemoryRouter>
+    );
+
+    function startScanOnFirst() {
+      const { rerender } = render(panel(VIDEO_ID));
+      fireEvent.click(screen.getByRole("button", { name: /scan for entity mentions/i }));
+      return (videoId: string) => rerender(panel(videoId));
+    }
+
+    function expectIdle() {
+      const button = screen.getByRole("button", { name: /scan for entity mentions/i });
+      expect(button).toBeEnabled();
+      expect(button).not.toHaveAttribute("aria-busy");
+      expect(button.parentElement).not.toHaveAttribute("title");
+      expect(screen.queryByText(/scanning/i)).not.toBeInTheDocument();
+    }
+
+    it("shows an idle button on another video while the first one scans", () => {
+      const show = startScanOnFirst();
+      show(SECOND_VIDEO_ID);
+      expectIdle();
+    });
+
+    it("shows 'Scanning...' again on returning to the first video mid-scan", () => {
+      const show = startScanOnFirst();
+      show(SECOND_VIDEO_ID);
+      expectIdle();
+      show(VIDEO_ID);
+      expect(screen.getByRole("button", { name: /scanning/i })).toBeDisabled();
+    });
+
+    it("does not show the first video's success on the second", () => {
+      const show = startScanOnFirst();
+      show(SECOND_VIDEO_ID);
+      act(() => {
+        pending = false;
+        callbacks.onSuccess?.({ data: { unique_entities: 4 } });
+      });
+      expect(screen.queryByText(/scan complete/i)).not.toBeInTheDocument();
+    });
+
+    it("does not show the first video's error on the second", () => {
+      const show = startScanOnFirst();
+      show(SECOND_VIDEO_ID);
+      act(() => {
+        pending = false;
+        callbacks.onError?.({ message: "Sample failure" });
+      });
+      expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+      show(VIDEO_ID);
+      expect(screen.getByRole("alert")).toHaveTextContent("Sample failure");
+    });
+
+    it("formats the entity count with thousands separators", () => {
+      startScanOnFirst();
+      act(() => {
+        pending = false;
+        callbacks.onSuccess?.({ data: { unique_entities: 1234 } });
+      });
+      expect(
+        screen.getByText(
+          `Scan complete. ${(1234).toLocaleString()} entities found in this video.`
+        )
+      ).toBeInTheDocument();
     });
   });
 });

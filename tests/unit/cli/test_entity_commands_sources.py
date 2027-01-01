@@ -22,6 +22,7 @@ Feature 054 -- Multi-Source Entity Mention Detection
 from __future__ import annotations
 
 import asyncio
+import uuid
 from typing import Any
 from unittest.mock import MagicMock, patch
 
@@ -29,6 +30,7 @@ import pytest
 from typer.testing import CliRunner
 
 from chronovista.cli.entity_commands import entity_app
+from chronovista.services.entity_mention_scan_service import ScanResult
 from tests.factories import id_factory
 
 # ---------------------------------------------------------------------------
@@ -746,3 +748,60 @@ class TestDryRunTitleOutputFormat:
         assert (
             "12.5" in output
         ), f"Expected real start_time '12.5' for transcript row; got: {output[:600]}"
+
+
+class TestBothPassesAreUnited:
+    """#481: an entity or video both passes found counts once, and one only one pass
+    found still counts. Real ``ScanResult`` objects: a mock's id sets read as empty.
+
+    Mutations: sum the two passes, take the larger, or leave one out of the merge.
+    """
+
+    @pytest.mark.parametrize("dry_run", [True, False], ids=["dry-run", "live"])
+    def test_summary_counts_each_entity_and_video_once(self, dry_run: bool) -> None:
+        both, transcript_only, title_only = (uuid.uuid4() for _ in range(3))
+        transcript = ScanResult(mentions_found=3, dry_run=dry_run, completed=True)
+        transcript.add_found([(both, "v1"), (transcript_only, "v2")])
+        metadata = ScanResult(
+            mentions_found=4, dry_run=dry_run, completed=True, failed_batches=1
+        )
+        metadata.add_found([(both, "v1"), (title_only, "v3"), (title_only, "v4")])
+        if dry_run:
+            transcript.dry_run_matches = [_make_dry_run_transcript_match()]
+            metadata.dry_run_matches = [_make_dry_run_title_match()]
+
+        async def scan(**kwargs: Any) -> ScanResult:
+            return transcript
+
+        async def scan_metadata(**kwargs: Any) -> ScanResult:
+            return metadata
+
+        service = MagicMock(scan=scan, scan_metadata=scan_metadata)
+        args = ["scan", "--sources", "transcript,title"]
+        with (
+            patch("chronovista.cli.entity_commands.db_manager"),
+            patch(
+                "chronovista.cli.entity_commands.EntityMentionScanService",
+                return_value=service,
+            ),
+            patch(
+                "chronovista.cli.entity_commands.asyncio.run",
+                side_effect=_run_coro_via_fake_asyncio_run,
+            ),
+        ):
+            result = CliRunner().invoke(
+                entity_app,
+                [*args, "--dry-run"] if dry_run else args,
+                env={"COLUMNS": "200"},
+            )
+
+        output = " ".join(result.stdout.split())
+        assert result.exit_code == 0, output
+        if dry_run:
+            assert "7 mentions would be created across 4 videos for 3 entities" in (
+                output
+            )
+        else:
+            assert "Unique entities: 3" in output
+            assert "Unique videos: 4" in output
+            assert "Failed batches: 1" in output

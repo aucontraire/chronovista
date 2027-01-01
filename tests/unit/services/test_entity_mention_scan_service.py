@@ -1774,8 +1774,16 @@ class TestScanResult:
 class TestFailedBatchHandling:
     """Verify that batch failures are caught, counted, and the scan continues."""
 
-    async def test_failed_fetch_increments_failed_batches(self) -> None:
-        """A fetch exception must increment failed_batches and not abort scan."""
+    @pytest.mark.parametrize("method", ["scan", "scan_metadata"])
+    @pytest.mark.parametrize(
+        ("fetch_errors", "failed_batches", "completed"),
+        [(2, 0, True), (3, 1, False)],
+        ids=["retry-works", "gives-up"],
+    )
+    async def test_only_an_abandoned_fetch_is_a_failed_batch(
+        self, method: str, fetch_errors: int, failed_batches: int, completed: bool
+    ) -> None:
+        """A fetch that works on a retry left nothing unscanned."""
         from chronovista.services.entity_mention_scan_service import _EntityPattern
 
         entity_id = _make_uuid()
@@ -1796,28 +1804,26 @@ class TestFailedBatchHandling:
 
         fetch_calls = 0
 
-        async def failing_then_empty(
-            _session: Any,
-            video_ids: Any,
-            language_code: Any,
-            batch_size: int,
-            after_id: int,
-        ) -> list[Any]:
+        async def failing_then_empty(*args: Any, **kwargs: Any) -> list[Any]:
             nonlocal fetch_calls
             fetch_calls += 1
-            if fetch_calls == 1:
+            if fetch_calls <= fetch_errors:
                 raise RuntimeError("DB connection timeout")
-            return []  # Second call ends the loop
+            return []  # Ends the loop
 
         svc._mention_repo.update_entity_counters = AsyncMock()
         svc._mention_repo.update_alias_counters = AsyncMock()
         with (
             patch.object(svc, "_load_entity_patterns", return_value=[fake_pattern]),
             patch.object(svc, "_fetch_segment_batch", side_effect=failing_then_empty),
+            patch.object(svc, "_fetch_video_batch", side_effect=failing_then_empty),
+            patch.object(svc, "_scan_cross_segment"),
         ):
-            result = await svc.scan()
+            result = await (
+                svc.scan() if method == "scan" else svc.scan_metadata(sources=["title"])
+            )
 
-        assert result.failed_batches == 1
+        assert (result.failed_batches, result.completed) == (failed_batches, completed)
 
     async def test_failed_scan_batch_increments_failed_batches(self) -> None:
         """A _scan_batch exception must increment failed_batches and continue."""

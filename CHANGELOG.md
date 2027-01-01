@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.144.10] - 2027-01-01
+
+A scan that missed some of your text says so.
+
+### Fixed
+
+- **The page no longer says "Scan complete" when part of the scan failed.** It now says that the
+  scan is incomplete, with what was found so far, and asks you to scan again. What the scan did
+  reach is saved as before. The API's scan result has a new field for this, `failed_batches`: the
+  number of batches of text left unscanned.
+- **A read that fails and then works on a retry no longer counts as a failure.** Nothing was missed,
+  but the command line said "Scan Complete (with failures)".
+- **The user guide no longer says that an interrupted scan changes nothing.** A scan saves one batch
+  at a time, so it keeps what it finished.
+
+### Upgrade
+
+No migration, and no rescan needed. Rebuild the app container.
+
 ## [0.144.9] - 2026-12-31
 
 You can leave a page while it scans, and its result is there when you come back.

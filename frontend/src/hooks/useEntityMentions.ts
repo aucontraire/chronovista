@@ -1018,6 +1018,8 @@ export type ScanOutcome = {
   jobId: string | null;
 } & (
   | { kind: "success"; result: ScanResultData }
+  /** Some text was left unscanned. */
+  | { kind: "partial"; result: ScanResultData }
   | { kind: "error"; error: ApiError }
 );
 
@@ -1116,7 +1118,7 @@ function useTargetScan(kind: ScanJobKind, targetId: string): UseScanResult {
       } else if (finished.result) {
         outcome = {
           jobId: finished.job_id,
-          kind: "success",
+          kind: finished.result.failed_batches > 0 ? "partial" : "success",
           result: finished.result,
         };
       }

@@ -1317,6 +1317,8 @@ export interface ScanResultData {
   unique_videos: number;
   duration_seconds: number;
   dry_run: boolean;
+  /** Batches of text left unscanned; their mentions are as before the scan. */
+  failed_batches: number;
 }
 
 /** Response envelope for entity scan endpoints. */

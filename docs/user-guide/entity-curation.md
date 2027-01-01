@@ -181,8 +181,9 @@ chronovista entities scan --full --entity-id <entity-uuid> \
 !!! tip "Your own work is safe"
     A rebuild deletes and regenerates **machine-detected** mentions only.
     Mentions you added by hand, and those derived from your transcript
-    corrections, are untouched. The delete and the rebuild also run in one
-    transaction, so an interrupted scan leaves the entity exactly as it was.
+    corrections, are untouched. The rebuild saves one batch of text at a time,
+    so a scan that stops partway keeps what it finished and leaves the rest as
+    it was. Scan again to complete it.
 
 Expect minutes rather than seconds: transcript segments are not indexed by
 entity, so even a single-entity rescan reads all of them.
@@ -191,6 +192,10 @@ You can leave the page while it runs. The scan runs on the server, and the page
 picks it up again when you come back or reload. Its result stays until you
 dismiss it or leave, and is shown once. Restarting the server stops a running
 scan, so press the button again after a restart.
+
+**Scan incomplete** means some text could not be scanned. What the scan did
+reach is saved, and mentions in the rest are as they were before, so scan again.
+If it keeps happening, the server log says which batch failed and why.
 
 ## Step 4 — confirm
 

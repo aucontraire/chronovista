@@ -47,6 +47,7 @@ def _make_scan_result_data(**overrides: object) -> ScanResultData:
         "unique_videos": 2,
         "duration_seconds": 1.23,
         "dry_run": False,
+        "failed_batches": 0,
     }
     defaults.update(overrides)
     return ScanResultData(**defaults)  # type: ignore[arg-type]
@@ -293,6 +294,20 @@ class TestScanResultData:
                 unique_videos=0,
                 duration_seconds=0.0,
                 dry_run=False,
+                failed_batches=0,
+            )
+
+    def test_missing_failed_batches_raises_validation_error(self) -> None:
+        """Required, so a partly failed scan cannot be pass as complete."""
+        with pytest.raises(ValidationError):
+            ScanResultData(  # type: ignore[call-arg]
+                segments_scanned=1,
+                mentions_found=0,
+                mentions_skipped=0,
+                unique_entities=0,
+                unique_videos=0,
+                duration_seconds=0.0,
+                dry_run=False,
             )
 
     def test_missing_dry_run_raises_validation_error(self) -> None:
@@ -305,6 +320,7 @@ class TestScanResultData:
                 unique_entities=0,
                 unique_videos=0,
                 duration_seconds=0.0,
+                failed_batches=0,
             )
 
     def test_large_count_values_stored(self) -> None:

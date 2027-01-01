@@ -63,7 +63,8 @@ function succeed(
   kind: ScanJobKind,
   targetId: string,
   count = 3,
-  dryRun = false
+  dryRun = false,
+  failedBatches = 0
 ) {
   const job = jobs.get(`${kind}:${targetId}`)!;
   jobs.set(`${kind}:${targetId}`, {
@@ -77,6 +78,7 @@ function succeed(
       unique_videos: count,
       duration_seconds: 1,
       dry_run: dryRun,
+      failed_batches: failedBatches,
     },
   });
 }
@@ -202,7 +204,7 @@ async function clickScan() {
 }
 
 const found = (count: number) => `Scan complete. Found in ${count} videos.`;
-const message = () => screen.queryByText(/scan complete|scan stopped/i);
+const message = () => screen.queryByText(/scan complete|scan incomplete|scan stopped/i);
 
 function expectScanning() {
   expect(button()).toHaveTextContent("Scanning...");
@@ -325,6 +327,61 @@ describe("coming back to a scan", () => {
     await go(A);
     expect(screen.getByText(found(11))).toBeInTheDocument();
     expect(screen.queryByText(found(22))).not.toBeInTheDocument();
+  });
+});
+
+describe("a partly failed scan", () => {
+  it.each([
+    [
+      "entity",
+      "entity-a",
+      A,
+      ["entity-detail", "entity-a"],
+      "Found in 3 videos so far.",
+    ],
+    [
+      "video",
+      "video-1",
+      VIDEO,
+      ["video-entities", "video-1"],
+      "3 entities found so far.",
+    ],
+  ] as const)(
+    "on the %s page: refreshes, is shown once and can be dismissed",
+    async (kind, id, path, key, text) => {
+      const view = openApp(path);
+      await tick();
+      await clickScan();
+      succeed(kind, id, 3, false, 2);
+      await tick(2100);
+      expect(message()).toHaveTextContent(text);
+      expect(message()).toHaveTextContent(/^Scan incomplete/);
+      expect(view.refreshes([...key])).toBe(1);
+
+      const dismiss = screen.getByRole("button", {
+        name: "Dismiss scan message",
+      });
+      dismiss.focus();
+      fireEvent.click(dismiss);
+      expect(message()).not.toBeInTheDocument();
+      expect(button()).toHaveFocus();
+
+      reload(view, path);
+      await tick();
+      expect(message()).not.toBeInTheDocument();
+    }
+  );
+
+  it("is not repeated once it has been shown", async () => {
+    startJob("entity", "entity-a");
+    succeed("entity", "entity-a", 3, false, 1);
+    openApp(A);
+    await tick();
+    expect(message()).toHaveTextContent(/^Scan incomplete/);
+
+    await go(B);
+    await go(A);
+    expect(message()).not.toBeInTheDocument();
   });
 });
 

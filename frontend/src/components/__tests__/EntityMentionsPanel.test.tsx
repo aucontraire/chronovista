@@ -222,13 +222,21 @@ function mockScan(state: Partial<ScanState> = {}): ScanState {
   return value;
 }
 
+type ScanResult = Extract<
+  NonNullable<ScanState["outcome"]>,
+  { result: unknown }
+>["result"];
+
 const succeeded = (counts: Record<string, unknown>): ScanState["outcome"] => ({
   jobId: "job-1",
   kind: "success",
-  result: counts as unknown as Extract<
-    NonNullable<ScanState["outcome"]>,
-    { kind: "success" }
-  >["result"],
+  result: counts as unknown as ScanResult,
+});
+
+const partial = (counts: Record<string, unknown>): ScanState["outcome"] => ({
+  jobId: "job-1",
+  kind: "partial",
+  result: { failed_batches: 1, ...counts } as unknown as ScanResult,
 });
 
 const failed = (error: {
@@ -697,6 +705,7 @@ describe("EntityMentionsPanel", () => {
           unique_videos: 1,
           duration_seconds: 0.4,
           dry_run: false,
+          failed_batches: 0,
         }),
       });
 
@@ -715,6 +724,7 @@ describe("EntityMentionsPanel", () => {
           unique_videos: 1,
           duration_seconds: 0.2,
           dry_run: false,
+          failed_batches: 0,
         }),
       });
 
@@ -733,6 +743,7 @@ describe("EntityMentionsPanel", () => {
           unique_videos: 1,
           duration_seconds: 0.2,
           dry_run: false,
+          failed_batches: 0,
         }),
       });
 
@@ -755,6 +766,7 @@ describe("EntityMentionsPanel", () => {
           unique_videos: 1,
           duration_seconds: 0.2,
           dry_run: false,
+          failed_batches: 0,
         }),
       });
 
@@ -762,6 +774,27 @@ describe("EntityMentionsPanel", () => {
 
       expect(screen.getByRole("status")).toBeInTheDocument();
     });
+
+    it.each([
+      [4, " 4 entities found so far."],
+      [1, " 1 entity found so far."],
+      [0, ""],
+    ])(
+      "reports a partial scan with %i entities as incomplete",
+      (uniqueEntities, found) => {
+        mockScan({ outcome: partial({ unique_entities: uniqueEntities }) });
+
+        renderPanel({ entities: [], hasTranscript: true });
+
+        const status = screen.getByRole("status");
+        expect(status.textContent).toBe(
+          `Scan incomplete: some text could not be scanned.${found} Please scan again.`
+        );
+        expect(status.parentElement).toHaveClass("text-amber-800");
+        expect(status.parentElement).not.toHaveClass("text-green-700");
+        expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+      }
+    );
 
     it("shows error message with role='alert' when scan fails", () => {
       mockScan({ outcome: failed({ status: 500, message: "Scan failed. Please try again." }) });
@@ -783,6 +816,7 @@ describe("EntityMentionsPanel", () => {
           unique_videos: 1,
           duration_seconds: 0.1,
           dry_run: false,
+          failed_batches: 0,
         }),
       });
 

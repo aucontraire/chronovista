@@ -3637,6 +3637,7 @@ def _scan_result_to_data(result: ScanResult) -> ScanResultData:
         unique_videos=result.unique_videos,
         duration_seconds=result.duration_seconds,
         dry_run=result.dry_run,
+        failed_batches=result.failed_batches,
     )
 
 

@@ -1425,7 +1425,7 @@ export function EntityDetailPage() {
       // in place, and the user sees a scan "succeed" while the wrong
       // matches survive. The delete is scoped to detection_method
       // 'rule_match', so manual and correction-derived mentions are
-      // untouched, and the whole delete-and-rebuild is one transaction.
+      // untouched, and each batch is deleted and rebuilt together.
       full_rescan: true,
     });
   }
@@ -1437,6 +1437,13 @@ export function EntityDetailPage() {
       unique_videos === 0
         ? "No entity mentions found."
         : `Scan complete. Found in ${unique_videos.toLocaleString()} video${unique_videos === 1 ? "" : "s"}.`;
+  } else if (scanOutcome?.kind === "partial") {
+    const { unique_videos } = scanOutcome.result;
+    const found =
+      unique_videos === 0
+        ? ""
+        : ` Found in ${unique_videos.toLocaleString()} video${unique_videos === 1 ? "" : "s"} so far.`;
+    scanText = `Scan incomplete: some text could not be scanned.${found} Please scan again.`;
   } else if (scanOutcome) {
     const { status, message } = scanOutcome.error;
     if (status === 404) {
@@ -1855,7 +1862,9 @@ export function EntityDetailPage() {
                   className={`text-sm border rounded-md px-3 py-1.5 ${
                     scanOutcome.kind === "success"
                       ? "text-green-700 bg-green-50 border-green-200"
-                      : "text-red-700 bg-red-50 border-red-200"
+                      : scanOutcome.kind === "partial"
+                        ? "text-amber-800 bg-amber-50 border-amber-200"
+                        : "text-red-700 bg-red-50 border-red-200"
                   }`}
                   onDismiss={
                     isScanning

@@ -167,7 +167,7 @@ today; there is no CLI or UI switch for it yet. Like the other tools, it is
 scan runs, and an incremental scan only *adds* — it never retracts what an
 earlier rule matched. So any subtractive change needs a full rebuild.
 
-Press **Rescan Mentions** on the entity detail page. It always rebuilds rather
+Press **Scan for Mentions** on the entity detail page. It always rebuilds rather
 than adding, so there is no mode to choose. Toggling **Match case** triggers it
 for you.
 

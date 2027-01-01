@@ -1407,11 +1407,19 @@ export function EntityDetailPage() {
   const [searchParams, setSearchParams] = useSearchParams();
 
   // T008: Scan for mentions button state.
-  type ScanMessageType = "success" | "error" | null;
-  const [scanMessage, setScanMessage] = useState<string | null>(null);
-  const [scanMessageType, setScanMessageType] = useState<ScanMessageType>(null);
+  // This page instance is reused across entities, so both the launched scan
+  // and its result message record which entity they belong to.
+  const [scanTargetId, setScanTargetId] = useState<string | null>(null);
+  const [scanMessage, setScanMessage] = useState<{
+    entityId: string;
+    text: string;
+    kind: "success" | "error";
+  } | null>(null);
   const scanTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const scanMutation = useScanEntity();
+  const isScanning = scanMutation.isPending && scanTargetId === entityId;
+  const shownScanMessage =
+    scanMessage?.entityId === entityId ? scanMessage : null;
 
   // Clear scan auto-dismiss timer on unmount.
   useEffect(() => {
@@ -1424,8 +1432,8 @@ export function EntityDetailPage() {
 
   function handleScanClick() {
     if (!entityId) return;
+    setScanTargetId(entityId);
     setScanMessage(null);
-    setScanMessageType(null);
     if (scanTimerRef.current !== null) {
       clearTimeout(scanTimerRef.current);
       scanTimerRef.current = null;
@@ -1447,16 +1455,14 @@ export function EntityDetailPage() {
       },
       {
         onSuccess: (data) => {
-          const { mentions_found, unique_videos } = data.data;
+          const { unique_videos } = data.data;
           const msg =
-            mentions_found === 0
-              ? "No mentions found for this entity."
-              : `Rebuilt ${mentions_found.toLocaleString()} mention${mentions_found === 1 ? "" : "s"} across ${unique_videos.toLocaleString()} video${unique_videos === 1 ? "" : "s"}.`;
-          setScanMessage(msg);
-          setScanMessageType("success");
+            unique_videos === 0
+              ? "No entity mentions found."
+              : `Scan complete. Found in ${unique_videos.toLocaleString()} video${unique_videos === 1 ? "" : "s"}.`;
+          setScanMessage({ entityId, text: msg, kind: "success" });
           scanTimerRef.current = setTimeout(() => {
             setScanMessage(null);
-            setScanMessageType(null);
           }, 3000);
         },
         onError: (err) => {
@@ -1473,8 +1479,7 @@ export function EntityDetailPage() {
             // backend's actual failure reason instead of a generic message.
             msg = err.message || "Scan failed. Please try again.";
           }
-          setScanMessage(msg);
-          setScanMessageType("error");
+          setScanMessage({ entityId, text: msg, kind: "error" });
           // Error messages persist until the user retries — no auto-dismiss.
         },
       }
@@ -1821,12 +1826,12 @@ export function EntityDetailPage() {
               <button
                 type="button"
                 onClick={handleScanClick}
-                disabled={scanMutation.isPending}
-                aria-busy={scanMutation.isPending ? "true" : undefined}
-                title={scanMutation.isPending ? "A scan is already running" : undefined}
+                disabled={isScanning}
+                aria-busy={isScanning ? "true" : undefined}
+                title={isScanning ? "A scan is already running" : undefined}
                 className="inline-flex items-center gap-2 px-4 py-2 text-sm font-medium text-white bg-indigo-600 hover:bg-indigo-700 disabled:bg-indigo-400 disabled:cursor-not-allowed rounded-md focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 focus-visible:ring-offset-2 transition-colors"
               >
-                {scanMutation.isPending ? (
+                {isScanning ? (
                   <>
                     <svg
                       className="w-4 h-4 animate-spin"
@@ -1849,15 +1854,15 @@ export function EntityDetailPage() {
                         d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z"
                       />
                     </svg>
-                    Rescanning...
+                    Scanning...
                     <span className="sr-only">Rebuilding mentions for this entity...</span>
                   </>
                 ) : (
-                  "Rescan Mentions"
+                  "Scan for Mentions"
                 )}
               </button>
 
-              {!scanMutation.isPending && (
+              {!isScanning && (
                 <p className="text-sm text-slate-500">
                   Rebuilds every detected mention from the entity's current aliases
                   and exclusion patterns. Mentions you added or corrected by hand
@@ -1865,7 +1870,7 @@ export function EntityDetailPage() {
                 </p>
               )}
 
-              {scanMutation.isPending && (
+              {isScanning && (
                 <p
                   role="status"
                   aria-live="polite"
@@ -1875,21 +1880,21 @@ export function EntityDetailPage() {
                 </p>
               )}
 
-              {scanMessage !== null && scanMessageType === "success" && (
+              {shownScanMessage?.kind === "success" && (
                 <p
                   role="status"
                   aria-live="polite"
                   className="text-sm text-green-700 bg-green-50 border border-green-200 rounded-md px-3 py-1.5"
                 >
-                  {scanMessage}
+                  {shownScanMessage.text}
                 </p>
               )}
-              {scanMessage !== null && scanMessageType === "error" && (
+              {shownScanMessage?.kind === "error" && (
                 <p
                   role="alert"
                   className="text-sm text-red-700 bg-red-50 border border-red-200 rounded-md px-3 py-1.5"
                 >
-                  {scanMessage}
+                  {shownScanMessage.text}
                 </p>
               )}
             </div>

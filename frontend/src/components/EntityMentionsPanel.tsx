@@ -561,7 +561,13 @@ export function EntityMentionsPanel({
   // T012: Scan for entity mentions in this video's transcripts.
   const scanMutation = useScanVideoEntities();
 
+  // The panel is reused across videos, so both the launched scan and its
+  // result message record which video they belong to.
+  const [scanTargetId, setScanTargetId] = useState<string | null>(null);
+  const isScanning = scanMutation.isPending && scanTargetId === videoId;
+
   const [scanMessage, setScanMessage] = useState<{
+    videoId: string;
     text: string;
     kind: "success" | "error";
   } | null>(null);
@@ -572,6 +578,9 @@ export function EntityMentionsPanel({
     const timer = setTimeout(() => setScanMessage(null), 3000);
     return () => clearTimeout(timer);
   }, [scanMessage]);
+
+  const shownScanMessage =
+    scanMessage?.videoId === videoId ? scanMessage : null;
 
   // Show skeleton while loading
   if (isLoading) {
@@ -664,17 +673,17 @@ export function EntityMentionsPanel({
       {hasTranscript && (
         <div className="border-t border-gray-100 pt-4 flex flex-wrap items-center gap-3">
           <span
-            title={scanMutation.isPending ? "A scan is already running" : undefined}
+            title={isScanning ? "A scan is already running" : undefined}
             className="inline-block"
           >
             <button
               type="button"
-              disabled={scanMutation.isPending}
-              aria-disabled={scanMutation.isPending}
-              aria-busy={scanMutation.isPending ? "true" : undefined}
+              disabled={isScanning}
+              aria-disabled={isScanning}
+              aria-busy={isScanning ? "true" : undefined}
               onClick={() => {
+                setScanTargetId(videoId);
                 setScanMessage(null);
-                scanMutation.reset();
                 scanMutation.mutate(
                   {
                     videoId,
@@ -696,15 +705,15 @@ export function EntityMentionsPanel({
                   },
                   {
                     onSuccess: (result) => {
-                      const { unique_entities, mentions_found } = result.data;
-                      if (unique_entities === 0 && mentions_found === 0) {
-                        setScanMessage({ text: "No entity mentions found", kind: "success" });
-                      } else {
-                        setScanMessage({
-                          text: `Rebuilt ${mentions_found} ${mentions_found === 1 ? "mention" : "mentions"} across ${unique_entities} ${unique_entities === 1 ? "entity" : "entities"}`,
-                          kind: "success",
-                        });
-                      }
+                      const { unique_entities } = result.data;
+                      setScanMessage({
+                        videoId,
+                        text:
+                          unique_entities === 0
+                            ? "No entity mentions found."
+                            : `Scan complete. ${unique_entities.toLocaleString()} ${unique_entities === 1 ? "entity" : "entities"} found in this video.`,
+                        kind: "success",
+                      });
                     },
                     onError: (err) => {
                       const status = (err as { status?: number } | null)?.status;
@@ -712,30 +721,30 @@ export function EntityMentionsPanel({
                         status === 409
                           ? "A scan is already running for this video."
                           : err.message || "Scan failed. Please try again.";
-                      setScanMessage({ text, kind: "error" });
+                      setScanMessage({ videoId, text, kind: "error" });
                     },
                   }
                 );
               }}
               className={`inline-flex items-center px-4 py-2 text-sm font-medium rounded-lg focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:ring-offset-2 transition-colors ${
-                scanMutation.isPending
+                isScanning
                   ? "bg-indigo-400 text-white cursor-not-allowed"
                   : "bg-indigo-600 hover:bg-indigo-700 text-white"
               }`}
             >
-              {scanMutation.isPending ? (
+              {isScanning ? (
                 <>
                   <SpinnerIcon className="w-4 h-4 mr-2 animate-spin" />
-                  Rescanning...
+                  Scanning...
                   <span className="sr-only">Rebuilding mentions for this video...</span>
                 </>
               ) : (
-                "Rescan Entity Mentions"
+                "Scan for Entity Mentions"
               )}
             </button>
           </span>
 
-          {!scanMutation.isPending && (
+          {!isScanning && (
             <p className="text-sm text-slate-500">
               Rebuilds this video's detected mentions from every entity's
               current aliases and exclusion patterns. Mentions you added or
@@ -745,7 +754,7 @@ export function EntityMentionsPanel({
 
           {/* In-progress announcement — separate from the button so screen
               readers not focused on the button still hear it via aria-live. */}
-          {scanMutation.isPending && (
+          {isScanning && (
             <p
               role="status"
               aria-live="polite"
@@ -756,17 +765,17 @@ export function EntityMentionsPanel({
           )}
 
           {/* Inline result message */}
-          {scanMessage !== null && (
+          {shownScanMessage !== null && (
             <p
-              role={scanMessage.kind === "error" ? "alert" : "status"}
-              aria-live={scanMessage.kind === "error" ? undefined : "polite"}
+              role={shownScanMessage.kind === "error" ? "alert" : "status"}
+              aria-live={shownScanMessage.kind === "error" ? undefined : "polite"}
               className={`text-sm font-medium ${
-                scanMessage.kind === "success"
+                shownScanMessage.kind === "success"
                   ? "text-green-700"
                   : "text-red-700"
               }`}
             >
-              {scanMessage.text}
+              {shownScanMessage.text}
             </p>
           )}
         </div>

@@ -345,9 +345,10 @@ class TestScanVideoEntitiesSourcesParameter:
 
         When ``sources: ["transcript", "title", "description"]``, both
         ``scan()`` and ``scan_metadata()`` should be called, and the
-        results merged.
+        results merged. An entity or video both found is counted once (#481).
         """
         video_id = id_factory.video_id(seed="scan_all_sources")
+        first, second, both, fourth = (uuid.uuid4() for _ in range(4))
         mock_session = _make_video_session(video_id)
 
         transcript_result = ScanResult(
@@ -357,6 +358,8 @@ class TestScanVideoEntitiesSourcesParameter:
             unique_entities=3,
             unique_videos=1,
             duration_seconds=1.5,
+            entity_ids={first, second, both},
+            video_ids={video_id},
         )
         metadata_result = ScanResult(
             segments_scanned=50,
@@ -365,6 +368,8 @@ class TestScanVideoEntitiesSourcesParameter:
             unique_entities=2,
             unique_videos=1,
             duration_seconds=0.5,
+            entity_ids={both, fourth},
+            video_ids={video_id},
         )
 
         mock_service = MagicMock()
@@ -395,8 +400,8 @@ class TestScanVideoEntitiesSourcesParameter:
         assert result["segments_scanned"] == 150
         assert result["mentions_found"] == 8
         assert result["mentions_skipped"] == 3
-        assert result["unique_entities"] == 5
-        assert result["unique_videos"] == 2
+        assert result["unique_entities"] == 4
+        assert result["unique_videos"] == 1
         assert result["duration_seconds"] == pytest.approx(2.0)
 
     async def test_sources_tag_on_video_endpoint_returns_422(self) -> None:

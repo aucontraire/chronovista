@@ -656,3 +656,69 @@ describe("useScanVideoEntities — cache invalidation", () => {
     expect(invalidateSpy).not.toHaveBeenCalled();
   });
 });
+
+// ---------------------------------------------------------------------------
+// A scan replaced by a later one
+// ---------------------------------------------------------------------------
+
+describe("a scan replaced by a later one", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  const job = (jobId: string, targetId: string, status: ScanJob["status"]) =>
+    ({ job_id: jobId, target_id: targetId, status, result: null, error: null }) as ScanJob;
+
+  it.each(["while it is polled", "before its launch returns"])(
+    "still invalidates the first target's queries when replaced %s",
+    async (when) => {
+      let releaseFirst: () => void = () => {};
+      const firstLaunch = new Promise<ScanJob>((resolve) => {
+        releaseFirst = () => resolve(job("job-1", "entity-one", "running"));
+      });
+      mockedScanEntity.mockImplementation((entityId) =>
+        entityId === "entity-one"
+          ? firstLaunch
+          : Promise.resolve(job("job-2", "entity-two", "running"))
+      );
+      mockedGetScanJob.mockImplementation((jobId) =>
+        Promise.resolve(
+          jobId === "job-1"
+            ? job("job-1", "entity-one", "succeeded")
+            : job("job-2", "entity-two", "running")
+        )
+      );
+      const queryClient = createQueryClient();
+      const invalidate = vi.spyOn(queryClient, "invalidateQueries");
+      const onSuccess = vi.fn();
+      const { result } = renderHook(() => useScanEntity(), {
+        wrapper: createWrapper(queryClient),
+      });
+
+      if (when === "while it is polled") {
+        mockedGetScanJob.mockImplementationOnce(() =>
+          Promise.resolve(job("job-1", "entity-one", "running"))
+        );
+        releaseFirst();
+        act(() => result.current.mutate({ entityId: "entity-one" }));
+        await waitFor(() => expect(mockedGetScanJob).toHaveBeenCalled());
+        act(() => result.current.mutate({ entityId: "entity-two" }, { onSuccess }));
+      } else {
+        act(() => result.current.mutate({ entityId: "entity-one" }));
+        act(() => result.current.mutate({ entityId: "entity-two" }, { onSuccess }));
+        await act(async () => releaseFirst());
+      }
+
+      await waitFor(
+        () =>
+          expect(invalidate).toHaveBeenCalledWith({
+            queryKey: ["entity-detail", "entity-one"],
+          }),
+        { timeout: 5000 }
+      );
+      expect(onSuccess).not.toHaveBeenCalled();
+      expect(result.current.isPending).toBe(true);
+    },
+    10000
+  );
+});

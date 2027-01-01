@@ -6,7 +6,13 @@
  * - useEntityVideos(entityId, params) — infinite-scroll videos for an entity
  */
 
-import { useQuery, useInfiniteQuery, useMutation, useQueryClient } from "@tanstack/react-query";
+import {
+  useQuery,
+  useQueries,
+  useInfiniteQuery,
+  useMutation,
+  useQueryClient,
+} from "@tanstack/react-query";
 import { useCallback, useEffect, useRef, useState } from "react";
 
 import {
@@ -1015,20 +1021,25 @@ function scanJobKey(jobId: string | null) {
  * Polls GET /scan-jobs/{jobId} every `SCAN_POLL_INTERVAL_MS` while the job's
  * status is "running". Disabled when `jobId` is null.
  */
-function useScanJobPoll(jobId: string | null) {
-  return useQuery<ScanJob, ApiError>({
+function scanJobQuery(jobId: string | null) {
+  return {
     queryKey: scanJobKey(jobId),
     // FR-004/FR-005: TanStack Query provides signal; cancelled on key change or unmount.
-    queryFn: ({ signal }) => getScanJob(jobId as string, signal),
+    queryFn: ({ signal }: { signal: AbortSignal }) =>
+      getScanJob(jobId as string, signal),
     enabled: jobId !== null,
-    refetchInterval: (query) => {
+    refetchInterval: (query: { state: { data?: ScanJob | undefined } }) => {
       const status = query.state.data?.status;
       return status === "running" ? SCAN_POLL_INTERVAL_MS : false;
     },
     staleTime: SCAN_POLL_INTERVAL_MS,
     gcTime: 5 * 60 * 1000,
-    retry: false,
-  });
+    retry: false as const,
+  };
+}
+
+function useScanJobPoll(jobId: string | null) {
+  return useQuery<ScanJob, ApiError>(scanJobQuery(jobId));
 }
 
 /** Callbacks invoked once a launched scan job reaches a terminal status. */
@@ -1063,6 +1074,9 @@ export interface UseScanFlowResult<TVariables> {
  * synchronous mutation: `mutate(variables, { onSuccess, onError })`,
  * `isPending`, `data`, `error`.
  *
+ * The result and callbacks follow the latest `mutate` only. A job replaced by
+ * a later `mutate` is still polled so that its caches get invalidated.
+ *
  * @param launch - Fetcher that POSTs the scan request and returns the job_id
  * @param getInvalidationKeys - Given the job's target_id, returns the query
  *   keys to invalidate once the job succeeds
@@ -1078,14 +1092,22 @@ function useScanJobFlow<TVariables>(
   // for the same job (the poll query can re-render with the same terminal
   // status multiple times).
   const settledJobIdRef = useRef<string | null>(null);
+  const latestVariablesRef = useRef<TVariables | null>(null);
+  const [replacedJobIds, setReplacedJobIds] = useState<string[]>([]);
+  const invalidatedJobIdsRef = useRef(new Set<string>());
 
   const launchMutation = useMutation<ScanJob, ApiError, TVariables>({
     mutationFn: launch,
-    onSuccess: (job) => {
+    onSuccess: (job, variables) => {
+      if (variables !== latestVariablesRef.current) {
+        setReplacedJobIds((ids) => [...ids, job.job_id]);
+        return;
+      }
       settledJobIdRef.current = null;
       setActiveJobId(job.job_id);
     },
-    onError: (err) => {
+    onError: (err, variables) => {
+      if (variables !== latestVariablesRef.current) return;
       const callbacks = callbacksRef.current;
       callbacksRef.current = null;
       callbacks?.onError?.(err);
@@ -1093,6 +1115,20 @@ function useScanJobFlow<TVariables>(
   });
 
   const { data: job } = useScanJobPoll(activeJobId);
+  const replacedJobs = useQueries({
+    queries: replacedJobIds.map(scanJobQuery),
+  });
+
+  useEffect(() => {
+    for (const { data } of replacedJobs) {
+      if (data?.status !== "succeeded") continue;
+      if (invalidatedJobIdsRef.current.has(data.job_id)) continue;
+      invalidatedJobIdsRef.current.add(data.job_id);
+      for (const queryKey of getInvalidationKeys(data.target_id)) {
+        void queryClient.invalidateQueries({ queryKey: queryKey as unknown[] });
+      }
+    }
+  }, [replacedJobs, queryClient, getInvalidationKeys]);
 
   useEffect(() => {
     if (!job || job.status === "running") return;
@@ -1119,12 +1155,16 @@ function useScanJobFlow<TVariables>(
 
   const mutate = useCallback(
     (variables: TVariables, callbacks?: ScanFlowCallbacks) => {
+      if (activeJobId !== null && settledJobIdRef.current !== activeJobId) {
+        setReplacedJobIds((ids) => [...ids, activeJobId]);
+      }
+      latestVariablesRef.current = variables;
       callbacksRef.current = callbacks ?? null;
       settledJobIdRef.current = null;
       setActiveJobId(null);
       launchMutation.mutate(variables);
     },
-    [launchMutation]
+    [activeJobId, launchMutation]
   );
 
   const reset = useCallback(() => {

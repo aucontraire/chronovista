@@ -251,7 +251,7 @@ chronovista entities list --no-mentions
 # 1. Apply corrections (e.g., fix ASR errors for an entity name)
 chronovista corrections find-replace --pattern 'Ada Love\w+' --replacement 'Ada Lovelace' --regex
 
-# 2. Rescan for entity mentions (corrections create new aliases automatically)
+# 2. Scan for entity mentions (corrections create new aliases automatically)
 chronovista entities scan --full
 ```
 

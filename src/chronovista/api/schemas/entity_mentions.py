@@ -1150,6 +1150,8 @@ class ScanResultData(BaseModel):
         Wall-clock time spent on the scan.
     dry_run : bool
         Whether this was a dry-run (no writes).
+    failed_batches : int
+        Batches left unscanned. The job still succeeds: the rest was saved.
     """
 
     model_config = ConfigDict(strict=True)
@@ -1171,6 +1173,9 @@ class ScanResultData(BaseModel):
         ..., description="Wall-clock time spent on the scan"
     )
     dry_run: bool = Field(..., description="Whether this was a dry-run (no writes)")
+    failed_batches: int = Field(
+        ..., description="Batches left unscanned; the scan is incomplete when above 0"
+    )
 
 
 class ScanResultResponse(BaseModel):

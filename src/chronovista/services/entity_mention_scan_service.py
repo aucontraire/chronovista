@@ -577,7 +577,8 @@ class ScanResult:
     dry_run : bool
         Whether this was a dry-run (no writes).
     failed_batches : int
-        Number of segment batches that raised an exception.
+        Number of batches left unscanned: one that raised while being searched, or the
+        fetch the scan gave up on. A fetch that worked on a retry lost nothing.
     dry_run_matches : list[dict] | None
         Preview match data when ``dry_run=True``, else ``None``.
     skipped_longest_match : int
@@ -1252,11 +1253,11 @@ class EntityMentionScanService:
                         last_id,
                         exc_info=True,
                     )
-                    result.failed_batches += 1
                     fetch_failures_at_cursor += 1
                     # Clear any aborted transaction before retrying the fetch.
                     await session.rollback()
                     if fetch_failures_at_cursor >= _MAX_FETCH_RETRIES:
+                        result.failed_batches += 1
                         logger.error(
                             "Aborting scan: %d consecutive fetch failures after "
                             "id=%d. Scanned %d segments before stopping.",
@@ -2153,10 +2154,10 @@ class EntityMentionScanService:
                         last_video_id,
                         exc_info=True,
                     )
-                    result.failed_batches += 1
                     fetch_failures_at_cursor += 1
                     await session.rollback()
                     if fetch_failures_at_cursor >= _MAX_FETCH_RETRIES:
+                        result.failed_batches += 1
                         logger.error(
                             "Aborting metadata scan: %d consecutive fetch "
                             "failures after video_id=%r. Scanned %d videos "

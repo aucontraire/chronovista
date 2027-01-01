@@ -34,6 +34,7 @@ const RESULT = {
   unique_videos: 1,
   duration_seconds: 120.3,
   dry_run: false,
+  failed_batches: 0,
 };
 
 function makeJob(
@@ -166,6 +167,20 @@ describe.each(CASES)(
         jobId: "job-1",
         kind: "success",
         result: RESULT,
+      });
+      expect(keys()).toEqual(invalidated);
+    });
+
+    it("reports a partly failed scan as partial, and still refreshes", async () => {
+      const partly = { ...RESULT, failed_batches: 1 };
+      const { result, keys } = await run({
+        status: "succeeded",
+        result: partly,
+      });
+      expect(result.current.outcome).toEqual({
+        jobId: "job-1",
+        kind: "partial",
+        result: partly,
       });
       expect(keys()).toEqual(invalidated);
     });

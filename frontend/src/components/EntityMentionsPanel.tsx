@@ -575,6 +575,13 @@ export function EntityMentionsPanel({
       unique_entities === 0
         ? "No entity mentions found."
         : `Scan complete. ${unique_entities.toLocaleString()} ${unique_entities === 1 ? "entity" : "entities"} found in this video.`;
+  } else if (scanOutcome?.kind === "partial") {
+    const { unique_entities } = scanOutcome.result;
+    const found =
+      unique_entities === 0
+        ? ""
+        : ` ${unique_entities.toLocaleString()} ${unique_entities === 1 ? "entity" : "entities"} found so far.`;
+    scanText = `Scan incomplete: some text could not be scanned.${found} Please scan again.`;
   } else if (scanOutcome) {
     scanText =
       scanOutcome.error.status === 409
@@ -746,7 +753,9 @@ export function EntityMentionsPanel({
               className={`text-sm font-medium ${
                 scanOutcome.kind === "success"
                   ? "text-green-700"
-                  : "text-red-700"
+                  : scanOutcome.kind === "partial"
+                    ? "text-amber-800"
+                    : "text-red-700"
               }`}
               onDismiss={
                 isScanning

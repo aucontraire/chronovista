@@ -5,7 +5,7 @@ import { recordSeenScan } from "../stores/scanStore";
 interface ScanMessageProps {
   /** Job whose result this is; null for a launch error. */
   jobId: string | null;
-  kind: "success" | "error";
+  kind: "success" | "partial" | "error";
   text: string;
   /** Styles the message and its dismiss button together. */
   className: string;

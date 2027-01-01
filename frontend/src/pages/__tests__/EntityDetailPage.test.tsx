@@ -213,13 +213,21 @@ function mockScan(state: Partial<ScanState> = {}): ScanState {
   return value;
 }
 
+type ScanResult = Extract<
+  NonNullable<ScanState["outcome"]>,
+  { result: unknown }
+>["result"];
+
 const succeeded = (counts: Record<string, unknown>): ScanState["outcome"] => ({
   jobId: "job-1",
   kind: "success",
-  result: counts as unknown as Extract<
-    NonNullable<ScanState["outcome"]>,
-    { kind: "success" }
-  >["result"],
+  result: counts as unknown as ScanResult,
+});
+
+const partial = (counts: Record<string, unknown>): ScanState["outcome"] => ({
+  jobId: "job-1",
+  kind: "partial",
+  result: { failed_batches: 1, ...counts } as unknown as ScanResult,
 });
 
 const failed = (error: {
@@ -809,6 +817,7 @@ describe("EntityDetailPage", () => {
           unique_entities: 1,
           duration_seconds: 0.5,
           dry_run: false,
+          failed_batches: 0,
         }),
       });
 
@@ -827,6 +836,7 @@ describe("EntityDetailPage", () => {
           unique_entities: 0,
           duration_seconds: 0.2,
           dry_run: false,
+          failed_batches: 0,
         }),
       });
 
@@ -850,6 +860,7 @@ describe("EntityDetailPage", () => {
             unique_entities: 1,
             duration_seconds: 0.2,
             dry_run: false,
+            failed_batches: 0,
           }),
         });
 
@@ -871,6 +882,7 @@ describe("EntityDetailPage", () => {
           unique_entities: 1,
           duration_seconds: 0.3,
           dry_run: false,
+          failed_batches: 0,
         }),
       });
 
@@ -882,6 +894,30 @@ describe("EntityDetailPage", () => {
         .find((el) => /scan complete/i.test(el.textContent ?? ""));
       expect(statusEl).toBeInTheDocument();
     });
+
+    it.each([
+      [212, " Found in 212 videos so far."],
+      [1, " Found in 1 video so far."],
+      [0, ""],
+    ])(
+      "reports a partial scan with %i video(s) as incomplete",
+      (uniqueVideos, found) => {
+        mockScan({ outcome: partial({ unique_videos: uniqueVideos }) });
+
+        renderPage();
+
+        const message = screen.getByText(/scan incomplete/i);
+        expect(message.textContent).toBe(
+          `Scan incomplete: some text could not be scanned.${found} Please scan again.`
+        );
+        expect(message).toHaveAttribute("role", "status");
+        expect(message).toHaveAttribute("aria-live", "polite");
+        expect(message.parentElement).toHaveClass("text-amber-800", "bg-amber-50");
+        expect(message.parentElement).not.toHaveClass("text-green-700");
+        expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+        expect(screen.queryByText(/no entity mentions found/i)).not.toBeInTheDocument();
+      }
+    );
 
     it("error message appears with role='alert' when scan fails", () => {
       mockScan({ outcome: failed({ status: 500, message: "Internal server error" }) });

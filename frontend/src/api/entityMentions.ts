@@ -1329,8 +1329,8 @@ export interface ScanResultResponse {
 //
 // Scan endpoints now launch a background job (202) instead of blocking for
 // the scan's full duration (which can exceed the client request timeout on
-// large corpora). Callers poll GET /scan-jobs/{job_id} until the job reaches
-// a terminal status.
+// large corpora). Callers poll the target's latest scan until it reaches a
+// terminal status.
 // ---------------------------------------------------------------------------
 
 /** What a scan job targets. */
@@ -1341,7 +1341,7 @@ export type ScanJobStatus = "running" | "succeeded" | "failed";
 
 /**
  * State of an asynchronous entity-mention scan job, as returned both when a
- * scan is launched (202) and when polled via GET /scan-jobs/{job_id}.
+ * scan is launched (202) and when its target's latest scan is looked up.
  *
  * Jobs are tracked in an in-memory registry on the backend — ephemeral, does
  * not survive a server restart.
@@ -1375,7 +1375,7 @@ export interface ScanJobResponse {
  * all videos.
  *
  * The backend runs the scan as a background job and returns immediately
- * (202) with the job's initial "running" state. Poll `getScanJob(job_id)`
+ * (202) with the job's initial "running" state. Poll `getLatestEntityScan`
  * for progress and the final result.
  *
  * @param entityId - UUID of the named entity to scan for
@@ -1400,7 +1400,7 @@ export async function scanEntity(
  * single video's transcripts.
  *
  * The backend runs the scan as a background job and returns immediately
- * (202) with the job's initial "running" state. Poll `getScanJob(job_id)`
+ * (202) with the job's initial "running" state. Poll `getLatestVideoScan`
  * for progress and the final result.
  *
  * @param videoId - YouTube video ID whose transcripts should be scanned
@@ -1423,27 +1423,33 @@ export async function scanVideoEntities(
   return res.data;
 }
 
-/**
- * Fetches the current state of an asynchronous scan job.
- *
- * While the job is running, `status` is "running" and `result` is null. On
- * completion it becomes "succeeded" (with `result` metrics) or "failed"
- * (with `error`).
- *
- * @param jobId - Scan job identifier returned by scanEntity/scanVideoEntities
- * @param signal - Optional AbortSignal for cancellation (FR-005)
- * @returns The current ScanJob state
- * @throws ApiError with status 404 if the job is unknown (including after a
- *   server restart, since jobs are in-memory only)
- */
-export async function getScanJob(
-  jobId: string,
+async function getLatestScan(
+  path: string,
   signal?: AbortSignal
-): Promise<ScanJob> {
-  const res = await apiFetch<ScanJobResponse>(`/scan-jobs/${jobId}`, {
+): Promise<ScanJob | null> {
+  const res = await apiFetch<{ data: ScanJob | null }>(path, {
     ...(signal !== undefined ? { externalSignal: signal } : {}),
   });
   return res.data;
+}
+
+/**
+ * Fetches the most recently started scan of an entity, running or finished.
+ * Null if the server knows of none (none run, or restarted since).
+ */
+export function getLatestEntityScan(
+  entityId: string,
+  signal?: AbortSignal
+): Promise<ScanJob | null> {
+  return getLatestScan(`/entities/${entityId}/scan`, signal);
+}
+
+/** The same for a video. */
+export function getLatestVideoScan(
+  videoId: string,
+  signal?: AbortSignal
+): Promise<ScanJob | null> {
+  return getLatestScan(`/videos/${videoId}/scan-entities`, signal);
 }
 
 // ---------------------------------------------------------------------------

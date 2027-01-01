@@ -187,6 +187,11 @@ chronovista entities scan --full --entity-id <entity-uuid> \
 Expect minutes rather than seconds: transcript segments are not indexed by
 entity, so even a single-entity rescan reads all of them.
 
+You can leave the page while it runs. The scan runs on the server, and the page
+picks it up again when you come back or reload. Its result stays until you
+dismiss it or leave, and is shown once. Restarting the server stops a running
+scan, so press the button again after a restart.
+
 ## Step 4 — confirm
 
 Re-read the contexts from Step 1. The false positives should be gone and the

@@ -4,6 +4,7 @@ Covers:
   - POST /api/v1/entities/{entity_id}/scan
   - POST /api/v1/videos/{video_id}/scan-entities
   - GET  /api/v1/scan-jobs/{job_id}
+  - GET  on both scan URLs (the target's latest job)
 
 The scan endpoints are asynchronous (fire-and-poll): the POST endpoints
 validate the request, launch the scan as an ``asyncio`` background task, and
@@ -1028,3 +1029,47 @@ class TestScanJobStatusEndpoint:
             response = await async_client.get(_scan_job_url(unknown_job_id))
 
         assert response.status_code == 404, response.text
+
+
+class TestLatestScanJob:
+    """GET on the scan URLs follows a real launch from running to finished."""
+
+    @pytest.mark.parametrize("kind", ["entity", "video"])
+    async def test_lookup_follows_the_launched_job(
+        self,
+        async_client: AsyncClient,
+        seed_scan_data: dict[str, Any],
+        kind: str,
+    ) -> None:
+        url = (
+            _entity_scan_url(seed_scan_data["entity_id_str"])
+            if kind == "entity"
+            else _video_scan_url(_VIDEO_ID)
+        )
+        release = asyncio.Event()
+
+        async def _scan(**_: Any) -> ScanResult:
+            await release.wait()
+            return _make_scan_result(unique_videos=7)
+
+        with (
+            patch("chronovista.api.deps.youtube_oauth") as mock_oauth,
+            patch(
+                "chronovista.api.routers.entity_mentions._get_scan_service"
+            ) as mock_get_service,
+        ):
+            mock_oauth.is_authenticated.return_value = True
+            mock_get_service.return_value = MagicMock(scan=_scan)
+
+            launched = (await async_client.post(url)).json()["data"]
+            running = (await async_client.get(url)).json()["data"]
+            conflict = await async_client.post(url)
+            release.set()
+            await _poll_scan_job(async_client, launched["job_id"])
+            finished = (await async_client.get(url)).json()["data"]
+
+        assert running["job_id"] == finished["job_id"] == launched["job_id"]
+        assert running["status"] == "running"
+        assert conflict.status_code == 409
+        assert finished["status"] == "succeeded"
+        assert finished["result"]["unique_videos"] == 7

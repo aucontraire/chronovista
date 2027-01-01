@@ -46,12 +46,10 @@ vi.mock("../../hooks/useEntityMentions", () => ({
     isSuccess: false,
   })),
   useScanEntity: vi.fn(() => ({
-    mutate: scanMutate,
-    isPending: false,
-    isError: false,
-    error: null,
-    data: null,
-    reset: vi.fn(),
+    isScanning: false,
+    outcome: null,
+    scan: scanMutate,
+    dismiss: vi.fn(),
   })),
   useScanVideoEntities: vi.fn(() => ({
     mutate: vi.fn(),
@@ -228,10 +226,8 @@ describe("EntityDetailPage — alias name/type edit (#289)", () => {
     await waitFor(() => {
       expect(scanMutate).toHaveBeenCalledTimes(1);
     });
-    const [variables] = scanMutate.mock.calls[0] as [
-      { options?: { full_rescan?: boolean } },
-    ];
-    expect(variables.options?.full_rescan).toBe(true);
+    const [options] = scanMutate.mock.calls[0] as [{ full_rescan?: boolean }];
+    expect(options.full_rescan).toBe(true);
   });
 
   it("changing only the type calls updateEntityAlias with only alias_type, and does NOT rescan", async () => {

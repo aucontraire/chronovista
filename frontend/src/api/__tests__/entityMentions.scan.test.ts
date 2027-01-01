@@ -1,5 +1,5 @@
 /**
- * Tests for scanEntity, scanVideoEntities, and getScanJob in
+ * Tests for scanEntity, scanVideoEntities, and the latest-scan lookups in
  * api/entityMentions.ts (Feature: async entity scan).
  *
  * Coverage:
@@ -15,15 +15,17 @@
  * - scanVideoEntities: no longer overrides the request timeout
  * - scanVideoEntities: returns the unwrapped ScanJob on success
  * - scanVideoEntities: propagates ApiError on failure
- * - getScanJob: correct endpoint URL construction with job ID
- * - getScanJob: forwards an external AbortSignal
- * - getScanJob: returns the unwrapped ScanJob for running/succeeded/failed states
- * - getScanJob: propagates ApiError (404) for an unknown job
+ * - getLatestEntityScan / getLatestVideoScan: URL, AbortSignal, null answer
  */
 
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { apiFetch } from "../config";
-import { scanEntity, scanVideoEntities, getScanJob } from "../entityMentions";
+import {
+  getLatestEntityScan,
+  getLatestVideoScan,
+  scanEntity,
+  scanVideoEntities,
+} from "../entityMentions";
 import type { ScanJob, ScanJobResponse } from "../entityMentions";
 
 vi.mock("../config", async () => {
@@ -368,100 +370,30 @@ describe("scanVideoEntities", () => {
 });
 
 // ===========================================================================
-// getScanJob
+// getLatestEntityScan / getLatestVideoScan
 // ===========================================================================
 
-describe("getScanJob", () => {
+describe.each([
+  ["getLatestEntityScan", getLatestEntityScan, "/entities/target-1/scan"],
+  ["getLatestVideoScan", getLatestVideoScan, "/videos/target-1/scan-entities"],
+] as const)("%s", (_name, getLatest, url) => {
   beforeEach(() => {
     vi.clearAllMocks();
   });
 
-  it("calls apiFetch on the correct scan-job status endpoint", async () => {
-    mockedApiFetch.mockResolvedValueOnce(makeScanJobResponse());
-
-    await getScanJob(JOB_ID);
-
-    expect(mockedApiFetch).toHaveBeenCalledOnce();
-    expect(mockedApiFetch).toHaveBeenCalledWith(
-      `/scan-jobs/${JOB_ID}`,
-      expect.any(Object)
-    );
-  });
-
-  it("forwards an external AbortSignal when provided", async () => {
-    mockedApiFetch.mockResolvedValueOnce(makeScanJobResponse());
-    const controller = new AbortController();
-
-    await getScanJob(JOB_ID, controller.signal);
-
-    const callArgs = mockedApiFetch.mock.calls[0];
-    const options = callArgs?.[1] as Record<string, unknown> | undefined;
-    expect(options?.externalSignal).toBe(controller.signal);
-  });
-
-  it("omits externalSignal when no signal is provided", async () => {
-    mockedApiFetch.mockResolvedValueOnce(makeScanJobResponse());
-
-    await getScanJob(JOB_ID);
-
-    const callArgs = mockedApiFetch.mock.calls[0];
-    const options = callArgs?.[1] as Record<string, unknown> | undefined;
-    expect(options?.externalSignal).toBeUndefined();
-  });
-
-  it("returns the unwrapped ScanJob while running (result null)", async () => {
-    const response = makeScanJobResponse({ status: "running" });
+  it("gets the target's latest job, forwarding the abort signal", async () => {
+    const response = makeScanJobResponse();
     mockedApiFetch.mockResolvedValueOnce(response);
+    const { signal } = new AbortController();
 
-    const result = await getScanJob(JOB_ID);
-
-    expect(result.status).toBe("running");
-    expect(result.result).toBeNull();
-    expect(result.error).toBeNull();
-  });
-
-  it("returns the unwrapped ScanJob with result metrics when succeeded", async () => {
-    const response = makeScanJobResponse({
-      status: "succeeded",
-      finished_at: "2026-07-19T12:03:00Z",
-      result: {
-        segments_scanned: 150,
-        mentions_found: 8,
-        mentions_skipped: 2,
-        unique_entities: 3,
-        unique_videos: 1,
-        duration_seconds: 120.4,
-        dry_run: false,
-      },
+    await expect(getLatest("target-1", signal)).resolves.toEqual(response.data);
+    expect(mockedApiFetch).toHaveBeenCalledExactlyOnceWith(url, {
+      externalSignal: signal,
     });
-    mockedApiFetch.mockResolvedValueOnce(response);
-
-    const result = await getScanJob(JOB_ID);
-
-    expect(result.status).toBe("succeeded");
-    expect(result.result?.mentions_found).toBe(8);
-    expect(result.finished_at).toBe("2026-07-19T12:03:00Z");
   });
 
-  it("returns the unwrapped ScanJob with an error message when failed", async () => {
-    const response = makeScanJobResponse({
-      status: "failed",
-      finished_at: "2026-07-19T12:01:00Z",
-      error: "Database connection lost during scan",
-    });
-    mockedApiFetch.mockResolvedValueOnce(response);
-
-    const result = await getScanJob(JOB_ID);
-
-    expect(result.status).toBe("failed");
-    expect(result.error).toBe("Database connection lost during scan");
-    expect(result.result).toBeNull();
-  });
-
-  it("propagates a 404 ApiError for an unknown job id", async () => {
-    const apiError = { type: "server", message: "Scan job not found", status: 404 };
-    mockedApiFetch.mockRejectedValueOnce(apiError);
-
-    await expect(getScanJob("unknown-job-id")).rejects.toEqual(apiError);
+  it("returns null when there is no scan", async () => {
+    mockedApiFetch.mockResolvedValueOnce({ data: null });
+    await expect(getLatest("target-1")).resolves.toBeNull();
   });
 });

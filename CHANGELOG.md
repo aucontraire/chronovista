@@ -7,6 +7,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.144.9] - 2026-12-31
+
+You can leave a page while it scans, and its result is there when you come back.
+
+### Added
+
+- **An API lookup for the latest scan of one entity or video:** `GET /entities/{entity_id}/scan`
+  and `GET /videos/{video_id}/scan-entities`. They return the newest scan job, running or finished,
+  or `null` when there is none.
+
+### Changed
+
+- **A scan's result stays on screen until you dismiss it or leave the page.** It used to disappear
+  after three seconds.
+
+### Fixed
+
+- **A page finds its scan again after you leave it or reload.** The button looked idle while the
+  scan was still running, and the result never appeared. Now it shows "Scanning..." and then the
+  result, or the error if the scan failed while you were away
+  ([#483](https://github.com/aucontraire/chronovista/issues/483)).
+- **The counts refresh when a scan ends, whichever page you are on.**
+- **A scan is followed while its browser tab is in the background.**
+- **Two scans at once each show their result on their own page.** Only the later one did.
+- **The button no longer stays on "Scanning..." if the server restarts during a scan.** The page
+  says that the scan stopped.
+
+### Upgrade
+
+No migration, and no rescan needed. Rebuild the app container.
+
 ## [0.144.8] - 2026-12-31
 
 The Scan buttons say what they do, and their message says what the scan found.

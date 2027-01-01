@@ -16,6 +16,7 @@
 
 import React, { useEffect, useRef, useState } from "react";
 import { Link, useParams, useSearchParams } from "react-router-dom";
+import { ScanMessage } from "../components/ScanMessage";
 
 import { CooccurringPanel } from "../components/entity/CooccurringPanel";
 import { SharedCategoriesPanel } from "../components/entity/SharedCategoriesPanel";
@@ -1407,83 +1408,48 @@ export function EntityDetailPage() {
   const [searchParams, setSearchParams] = useSearchParams();
 
   // T008: Scan for mentions button state.
-  // This page instance is reused across entities, so both the launched scan
-  // and its result message record which entity they belong to.
-  const [scanTargetId, setScanTargetId] = useState<string | null>(null);
-  const [scanMessage, setScanMessage] = useState<{
-    entityId: string;
-    text: string;
-    kind: "success" | "error";
-  } | null>(null);
-  const scanTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const scanMutation = useScanEntity();
-  const isScanning = scanMutation.isPending && scanTargetId === entityId;
-  const shownScanMessage =
-    scanMessage?.entityId === entityId ? scanMessage : null;
-
-  // Clear scan auto-dismiss timer on unmount.
-  useEffect(() => {
-    return () => {
-      if (scanTimerRef.current !== null) {
-        clearTimeout(scanTimerRef.current);
-      }
-    };
-  }, []);
+  const scanButtonRef = useRef<HTMLButtonElement>(null);
+  const {
+    isScanning,
+    outcome: scanOutcome,
+    scan,
+    dismiss: dismissScan,
+  } = useScanEntity(entityId ?? "");
 
   function handleScanClick() {
-    if (!entityId) return;
-    setScanTargetId(entityId);
-    setScanMessage(null);
-    if (scanTimerRef.current !== null) {
-      clearTimeout(scanTimerRef.current);
-      scanTimerRef.current = null;
+    scan({
+      sources: ["transcript", "title", "description"],
+      // Always a full rebuild, never incremental. An incremental scan only
+      // ADDS, so any subtractive edit — removing an alias, adding an
+      // exclusion pattern — leaves the mentions it should have retracted
+      // in place, and the user sees a scan "succeed" while the wrong
+      // matches survive. The delete is scoped to detection_method
+      // 'rule_match', so manual and correction-derived mentions are
+      // untouched, and the whole delete-and-rebuild is one transaction.
+      full_rescan: true,
+    });
+  }
+
+  let scanText = "";
+  if (scanOutcome?.kind === "success") {
+    const { unique_videos } = scanOutcome.result;
+    scanText =
+      unique_videos === 0
+        ? "No entity mentions found."
+        : `Scan complete. Found in ${unique_videos.toLocaleString()} video${unique_videos === 1 ? "" : "s"}.`;
+  } else if (scanOutcome) {
+    const { status, message } = scanOutcome.error;
+    if (status === 404) {
+      scanText = "Entity not found. Please refresh the page.";
+    } else if (status === 409) {
+      scanText = "A scan is already running for this entity.";
+    } else if (status === 503 || status === 500) {
+      scanText = "Scan service unavailable. Please try again later.";
+    } else {
+      // The scan launched but failed while running — surface the
+      // backend's actual failure reason instead of a generic message.
+      scanText = message || "Scan failed. Please try again.";
     }
-    scanMutation.mutate(
-      {
-        entityId,
-        options: {
-          sources: ["transcript", "title", "description"],
-          // Always a full rebuild, never incremental. An incremental scan only
-          // ADDS, so any subtractive edit — removing an alias, adding an
-          // exclusion pattern — leaves the mentions it should have retracted
-          // in place, and the user sees a scan "succeed" while the wrong
-          // matches survive. The delete is scoped to detection_method
-          // 'rule_match', so manual and correction-derived mentions are
-          // untouched, and the whole delete-and-rebuild is one transaction.
-          full_rescan: true,
-        },
-      },
-      {
-        onSuccess: (data) => {
-          const { unique_videos } = data.data;
-          const msg =
-            unique_videos === 0
-              ? "No entity mentions found."
-              : `Scan complete. Found in ${unique_videos.toLocaleString()} video${unique_videos === 1 ? "" : "s"}.`;
-          setScanMessage({ entityId, text: msg, kind: "success" });
-          scanTimerRef.current = setTimeout(() => {
-            setScanMessage(null);
-          }, 3000);
-        },
-        onError: (err) => {
-          const status = (err as { status?: number } | null)?.status;
-          let msg: string;
-          if (status === 404) {
-            msg = "Entity not found. Please refresh the page.";
-          } else if (status === 409) {
-            msg = "A scan is already running for this entity.";
-          } else if (status === 503 || status === 500) {
-            msg = "Scan service unavailable. Please try again later.";
-          } else {
-            // The scan launched but failed while running — surface the
-            // backend's actual failure reason instead of a generic message.
-            msg = err.message || "Scan failed. Please try again.";
-          }
-          setScanMessage({ entityId, text: msg, kind: "error" });
-          // Error messages persist until the user retries — no auto-dismiss.
-        },
-      }
-    );
   }
 
   // Refreshes the entity-detail cache (and therefore the alias list, which
@@ -1824,6 +1790,7 @@ export function EntityDetailPage() {
             {/* T008: Scan for mentions button + inline feedback */}
             <div className="mt-5 flex flex-wrap items-center gap-3">
               <button
+                ref={scanButtonRef}
                 type="button"
                 onClick={handleScanClick}
                 disabled={isScanning}
@@ -1880,22 +1847,25 @@ export function EntityDetailPage() {
                 </p>
               )}
 
-              {shownScanMessage?.kind === "success" && (
-                <p
-                  role="status"
-                  aria-live="polite"
-                  className="text-sm text-green-700 bg-green-50 border border-green-200 rounded-md px-3 py-1.5"
-                >
-                  {shownScanMessage.text}
-                </p>
-              )}
-              {shownScanMessage?.kind === "error" && (
-                <p
-                  role="alert"
-                  className="text-sm text-red-700 bg-red-50 border border-red-200 rounded-md px-3 py-1.5"
-                >
-                  {shownScanMessage.text}
-                </p>
+              {scanOutcome && (
+                <ScanMessage
+                  jobId={scanOutcome.jobId}
+                  kind={scanOutcome.kind}
+                  text={scanText}
+                  className={`text-sm border rounded-md px-3 py-1.5 ${
+                    scanOutcome.kind === "success"
+                      ? "text-green-700 bg-green-50 border-green-200"
+                      : "text-red-700 bg-red-50 border-red-200"
+                  }`}
+                  onDismiss={
+                    isScanning
+                      ? undefined
+                      : () => {
+                          dismissScan();
+                          scanButtonRef.current?.focus();
+                        }
+                  }
+                />
               )}
             </div>
           </div>

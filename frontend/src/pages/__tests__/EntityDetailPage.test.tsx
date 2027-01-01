@@ -25,14 +25,12 @@
  */
 
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import { render, screen, fireEvent, within, act } from "@testing-library/react";
+import { render, screen, fireEvent, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import {
   MemoryRouter,
   Routes,
   Route,
-  useNavigate,
-  type NavigateFunction,
 } from "react-router-dom";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 
@@ -53,20 +51,16 @@ vi.mock("../../hooks/useEntityMentions", () => ({
     isSuccess: false,
   })),
   useScanEntity: vi.fn(() => ({
-    mutate: vi.fn(),
-    isPending: false,
-    isError: false,
-    error: null,
-    data: null,
-    reset: vi.fn(),
+    isScanning: false,
+    outcome: null,
+    scan: vi.fn(),
+    dismiss: vi.fn(),
   })),
   useScanVideoEntities: vi.fn(() => ({
-    mutate: vi.fn(),
-    isPending: false,
-    isError: false,
-    error: null,
-    data: null,
-    reset: vi.fn(),
+    isScanning: false,
+    outcome: null,
+    scan: vi.fn(),
+    dismiss: vi.fn(),
   })),
   useUpdateEntity: vi.fn(() => ({
     mutate: vi.fn(),
@@ -204,6 +198,39 @@ function renderPage(entityId = "entity-uuid-001") {
   );
 }
 
+
+type ScanState = ReturnType<typeof useScanEntity>;
+
+function mockScan(state: Partial<ScanState> = {}): ScanState {
+  const value: ScanState = {
+    isScanning: false,
+    outcome: null,
+    scan: vi.fn(),
+    dismiss: vi.fn(),
+    ...state,
+  };
+  vi.mocked(useScanEntity).mockReturnValue(value);
+  return value;
+}
+
+const succeeded = (counts: Record<string, unknown>): ScanState["outcome"] => ({
+  jobId: "job-1",
+  kind: "success",
+  result: counts as unknown as Extract<
+    NonNullable<ScanState["outcome"]>,
+    { kind: "success" }
+  >["result"],
+});
+
+const failed = (error: {
+  status?: number;
+  message: string;
+}): ScanState["outcome"] => ({
+  jobId: "job-1",
+  kind: "error",
+  error: { type: "server", ...error },
+});
+
 // ---------------------------------------------------------------------------
 // Setup
 // ---------------------------------------------------------------------------
@@ -211,25 +238,7 @@ function renderPage(entityId = "entity-uuid-001") {
 beforeEach(() => {
   vi.clearAllMocks();
 
-  // Default: scan mutation in idle state
-  vi.mocked(useScanEntity).mockReturnValue({
-    mutate: vi.fn(),
-    isPending: false,
-    isError: false,
-    error: null,
-    data: undefined,
-    reset: vi.fn(),
-    mutateAsync: vi.fn(),
-    isSuccess: false,
-    isIdle: true,
-    status: "idle",
-    variables: undefined,
-    context: undefined,
-    failureCount: 0,
-    failureReason: null,
-    isPaused: false,
-    submittedAt: 0,
-  } as ReturnType<typeof useScanEntity>);
+  mockScan();
 
   // Default: entity loads successfully
   vi.mocked(useQuery).mockReturnValue({
@@ -711,36 +720,16 @@ describe("EntityDetailPage", () => {
       // matches it should have retracted in place. The scan then reports
       // success while the wrong mentions survive, which is worse than an
       // error. Renaming the button would pass every other test in this file.
-      const mockMutate = vi.fn();
-      vi.mocked(useScanEntity).mockReturnValue({
-        mutate: mockMutate,
-        isPending: false,
-        isError: false,
-        error: null,
-        data: undefined,
-        reset: vi.fn(),
-        mutateAsync: vi.fn(),
-        isSuccess: false,
-        isIdle: true,
-        status: "idle",
-        variables: undefined,
-        context: undefined,
-        failureCount: 0,
-        failureReason: null,
-        isPaused: false,
-        submittedAt: 0,
-      } as ReturnType<typeof useScanEntity>);
+      const { scan } = mockScan();
 
       renderPage();
       fireEvent.click(screen.getByRole("button", { name: /scan for mentions/i }));
 
-      expect(mockMutate).toHaveBeenCalledTimes(1);
-      const [variables] = mockMutate.mock.calls[0] as [
-        { options?: { full_rescan?: boolean; sources?: string[] } },
-      ];
-      expect(variables.options?.full_rescan).toBe(true);
+      expect(scan).toHaveBeenCalledTimes(1);
+      const [options] = vi.mocked(scan).mock.calls[0]!;
+      expect(options?.full_rescan).toBe(true);
       // All three sources, or a "rebuild" silently skips two of them.
-      expect(variables.options?.sources).toEqual([
+      expect(options?.sources).toEqual([
         "transcript",
         "title",
         "description",
@@ -764,87 +753,29 @@ describe("EntityDetailPage", () => {
       expect(button).not.toBeDisabled();
     });
 
-    it("button is disabled and shows 'Scanning...' text when isPending is true", () => {
-      vi.mocked(useScanEntity).mockReturnValue({
-        mutate: vi.fn(),
-        isPending: true,
-        isError: false,
-        error: null,
-        data: undefined,
-        reset: vi.fn(),
-        // Required mutation shape fields
-        mutateAsync: vi.fn(),
-        isSuccess: false,
-        isIdle: false,
-        status: "pending",
-        variables: { entityId: "test-entity-id" },
-        context: undefined,
-        failureCount: 0,
-        failureReason: null,
-        isPaused: false,
-        submittedAt: Date.now(),
-      } as ReturnType<typeof useScanEntity>);
+    it("button is disabled and shows 'Scanning...' text while a scan is running", () => {
+      mockScan({ isScanning: true });
 
       renderPage();
-      // Pending is shown only for the target whose scan was launched here.
-      fireEvent.click(screen.getByRole("button", { name: /scan for mentions/i }));
 
       const button = screen.getByRole("button", { name: /scanning/i });
       expect(button).toBeDisabled();
       expect(button).toHaveTextContent(/scanning/i);
     });
 
-    it("button has aria-busy='true' when isPending is true", () => {
-      vi.mocked(useScanEntity).mockReturnValue({
-        mutate: vi.fn(),
-        isPending: true,
-        isError: false,
-        error: null,
-        data: undefined,
-        reset: vi.fn(),
-        mutateAsync: vi.fn(),
-        isSuccess: false,
-        isIdle: false,
-        status: "pending",
-        variables: { entityId: "test-entity-id" },
-        context: undefined,
-        failureCount: 0,
-        failureReason: null,
-        isPaused: false,
-        submittedAt: Date.now(),
-      } as ReturnType<typeof useScanEntity>);
+    it("button has aria-busy='true' while a scan is running", () => {
+      mockScan({ isScanning: true });
 
       renderPage();
-      // Pending is shown only for the target whose scan was launched here.
-      fireEvent.click(screen.getByRole("button", { name: /scan for mentions/i }));
 
       const button = screen.getByRole("button", { name: /scanning/i });
       expect(button).toHaveAttribute("aria-busy", "true");
     });
 
-    it("button has tooltip 'A scan is already running' when isPending is true", () => {
-      vi.mocked(useScanEntity).mockReturnValue({
-        mutate: vi.fn(),
-        isPending: true,
-        isError: false,
-        error: null,
-        data: undefined,
-        reset: vi.fn(),
-        mutateAsync: vi.fn(),
-        isSuccess: false,
-        isIdle: false,
-        status: "pending",
-        variables: { entityId: "test-entity-id" },
-        context: undefined,
-        failureCount: 0,
-        failureReason: null,
-        isPaused: false,
-        submittedAt: Date.now(),
-      } as ReturnType<typeof useScanEntity>);
+    it("button has tooltip 'A scan is already running' while a scan is running", () => {
+      mockScan({ isScanning: true });
 
       renderPage();
-      // Pending is shown only for the target whose scan was launched here.
-      fireEvent.click(screen.getByRole("button", { name: /scan for mentions/i }));
 
       const button = screen.getByRole("button", { name: /scanning/i });
       expect(button).toHaveAttribute("title", "A scan is already running");
@@ -856,124 +787,50 @@ describe("EntityDetailPage", () => {
       expect(button).not.toHaveAttribute("title");
     });
 
-    it("calls scanMutation.mutate with the entityId when the scan button is clicked", () => {
-      const mockMutate = vi.fn();
-      vi.mocked(useScanEntity).mockReturnValue({
-        mutate: mockMutate,
-        isPending: false,
-        isError: false,
-        error: null,
-        data: undefined,
-        reset: vi.fn(),
-        mutateAsync: vi.fn(),
-        isSuccess: false,
-        isIdle: true,
-        status: "idle",
-        variables: undefined,
-        context: undefined,
-        failureCount: 0,
-        failureReason: null,
-        isPaused: false,
-        submittedAt: 0,
-      } as ReturnType<typeof useScanEntity>);
+    it("starts the scan of this entity when the scan button is clicked", () => {
+      const { scan } = mockScan();
 
       renderPage("entity-uuid-001");
 
       const button = screen.getByRole("button", { name: /scan for mentions/i });
       fireEvent.click(button);
 
-      expect(mockMutate).toHaveBeenCalledOnce();
-      expect(mockMutate).toHaveBeenCalledWith(
-        expect.objectContaining({ entityId: "entity-uuid-001" }),
-        expect.any(Object)
-      );
+      expect(scan).toHaveBeenCalledOnce();
+      expect(useScanEntity).toHaveBeenCalledWith("entity-uuid-001");
     });
 
     it("success message with the video count appears after a scan finds results", () => {
-      // Simulate the component having received scan result data by rendering
-      // with a mutate that immediately calls onSuccess in the click handler.
-      // We verify the component shows success message text patterns that match
-      // the actual implementation strings: "Scan complete. Found in N video(s)."
-      const mockMutate = vi.fn().mockImplementation((_vars, callbacks) => {
-        // Simulate an immediate onSuccess callback
-        callbacks?.onSuccess?.({
-          data: {
-            mentions_found: 7,
-            unique_videos: 3,
-            segments_scanned: 100,
-            mentions_skipped: 0,
-            unique_entities: 1,
-            duration_seconds: 0.5,
-            dry_run: false,
-          },
-        });
+      mockScan({
+        outcome: succeeded({
+          mentions_found: 7,
+          unique_videos: 3,
+          segments_scanned: 100,
+          mentions_skipped: 0,
+          unique_entities: 1,
+          duration_seconds: 0.5,
+          dry_run: false,
+        }),
       });
 
-      vi.mocked(useScanEntity).mockReturnValue({
-        mutate: mockMutate,
-        isPending: false,
-        isError: false,
-        error: null,
-        data: undefined,
-        reset: vi.fn(),
-        mutateAsync: vi.fn(),
-        isSuccess: false,
-        isIdle: true,
-        status: "idle",
-        variables: undefined,
-        context: undefined,
-        failureCount: 0,
-        failureReason: null,
-        isPaused: false,
-        submittedAt: 0,
-      } as ReturnType<typeof useScanEntity>);
-
       renderPage();
-
-      const button = screen.getByRole("button", { name: /scan for mentions/i });
-      fireEvent.click(button);
 
       expect(screen.getByText("Scan complete. Found in 3 videos.")).toBeInTheDocument();
     });
 
     it("success message 'No entity mentions found.' appears when scan returns zero results", () => {
-      const mockMutate = vi.fn().mockImplementation((_vars, callbacks) => {
-        callbacks?.onSuccess?.({
-          data: {
-            mentions_found: 0,
-            unique_videos: 0,
-            segments_scanned: 80,
-            mentions_skipped: 0,
-            unique_entities: 0,
-            duration_seconds: 0.2,
-            dry_run: false,
-          },
-        });
+      mockScan({
+        outcome: succeeded({
+          mentions_found: 0,
+          unique_videos: 0,
+          segments_scanned: 80,
+          mentions_skipped: 0,
+          unique_entities: 0,
+          duration_seconds: 0.2,
+          dry_run: false,
+        }),
       });
 
-      vi.mocked(useScanEntity).mockReturnValue({
-        mutate: mockMutate,
-        isPending: false,
-        isError: false,
-        error: null,
-        data: undefined,
-        reset: vi.fn(),
-        mutateAsync: vi.fn(),
-        isSuccess: false,
-        isIdle: true,
-        status: "idle",
-        variables: undefined,
-        context: undefined,
-        failureCount: 0,
-        failureReason: null,
-        isPaused: false,
-        submittedAt: 0,
-      } as ReturnType<typeof useScanEntity>);
-
       renderPage();
-
-      const button = screen.getByRole("button", { name: /scan for mentions/i });
-      fireEvent.click(button);
 
       expect(screen.getByText("No entity mentions found.")).toBeInTheDocument();
     });
@@ -984,41 +841,19 @@ describe("EntityDetailPage", () => {
     ])(
       "reports the scan as complete when %i video(s) matched but no mention was newly written",
       (uniqueVideos, expected) => {
-        const mockMutate = vi.fn().mockImplementation((_vars, callbacks) => {
-          callbacks?.onSuccess?.({
-            data: {
-              mentions_found: 0,
-              unique_videos: uniqueVideos,
-              segments_scanned: 80,
-              mentions_skipped: 0,
-              unique_entities: 1,
-              duration_seconds: 0.2,
-              dry_run: false,
-            },
-          });
+        mockScan({
+          outcome: succeeded({
+            mentions_found: 0,
+            unique_videos: uniqueVideos,
+            segments_scanned: 80,
+            mentions_skipped: 0,
+            unique_entities: 1,
+            duration_seconds: 0.2,
+            dry_run: false,
+          }),
         });
 
-        vi.mocked(useScanEntity).mockReturnValue({
-          mutate: mockMutate,
-          isPending: false,
-          isError: false,
-          error: null,
-          data: undefined,
-          reset: vi.fn(),
-          mutateAsync: vi.fn(),
-          isSuccess: false,
-          isIdle: true,
-          status: "idle",
-          variables: undefined,
-          context: undefined,
-          failureCount: 0,
-          failureReason: null,
-          isPaused: false,
-          submittedAt: 0,
-        } as ReturnType<typeof useScanEntity>);
-
         renderPage();
-        fireEvent.click(screen.getByRole("button", { name: /scan for mentions/i }));
 
         // Exact text: the message carries no mention count.
         expect(screen.getByText(expected)).toBeInTheDocument();
@@ -1027,42 +862,19 @@ describe("EntityDetailPage", () => {
     );
 
     it("success message uses role='status' for polite announcement", () => {
-      const mockMutate = vi.fn().mockImplementation((_vars, callbacks) => {
-        callbacks?.onSuccess?.({
-          data: {
-            mentions_found: 5,
-            unique_videos: 2,
-            segments_scanned: 100,
-            mentions_skipped: 0,
-            unique_entities: 1,
-            duration_seconds: 0.3,
-            dry_run: false,
-          },
-        });
+      mockScan({
+        outcome: succeeded({
+          mentions_found: 5,
+          unique_videos: 2,
+          segments_scanned: 100,
+          mentions_skipped: 0,
+          unique_entities: 1,
+          duration_seconds: 0.3,
+          dry_run: false,
+        }),
       });
 
-      vi.mocked(useScanEntity).mockReturnValue({
-        mutate: mockMutate,
-        isPending: false,
-        isError: false,
-        error: null,
-        data: undefined,
-        reset: vi.fn(),
-        mutateAsync: vi.fn(),
-        isSuccess: false,
-        isIdle: true,
-        status: "idle",
-        variables: undefined,
-        context: undefined,
-        failureCount: 0,
-        failureReason: null,
-        isPaused: false,
-        submittedAt: 0,
-      } as ReturnType<typeof useScanEntity>);
-
       renderPage();
-
-      fireEvent.click(screen.getByRole("button", { name: /scan for mentions/i }));
 
       // Other panels on the page (e.g. "Referenced by" empty state) also use role=status.
       const statusEl = screen
@@ -1072,32 +884,9 @@ describe("EntityDetailPage", () => {
     });
 
     it("error message appears with role='alert' when scan fails", () => {
-      const mockMutate = vi.fn().mockImplementation((_vars, callbacks) => {
-        callbacks?.onError?.({ status: 500, message: "Internal server error" });
-      });
-
-      vi.mocked(useScanEntity).mockReturnValue({
-        mutate: mockMutate,
-        isPending: false,
-        isError: false,
-        error: null,
-        data: undefined,
-        reset: vi.fn(),
-        mutateAsync: vi.fn(),
-        isSuccess: false,
-        isIdle: true,
-        status: "idle",
-        variables: undefined,
-        context: undefined,
-        failureCount: 0,
-        failureReason: null,
-        isPaused: false,
-        submittedAt: 0,
-      } as ReturnType<typeof useScanEntity>);
+      mockScan({ outcome: failed({ status: 500, message: "Internal server error" }) });
 
       renderPage();
-
-      fireEvent.click(screen.getByRole("button", { name: /scan for mentions/i }));
 
       const alertEl = screen.getByRole("alert");
       expect(alertEl).toBeInTheDocument();
@@ -1105,96 +894,27 @@ describe("EntityDetailPage", () => {
     });
 
     it("shows 404-specific error message when entity is not found during scan", () => {
-      const mockMutate = vi.fn().mockImplementation((_vars, callbacks) => {
-        callbacks?.onError?.({ status: 404, message: "Entity not found" });
-      });
-
-      vi.mocked(useScanEntity).mockReturnValue({
-        mutate: mockMutate,
-        isPending: false,
-        isError: false,
-        error: null,
-        data: undefined,
-        reset: vi.fn(),
-        mutateAsync: vi.fn(),
-        isSuccess: false,
-        isIdle: true,
-        status: "idle",
-        variables: undefined,
-        context: undefined,
-        failureCount: 0,
-        failureReason: null,
-        isPaused: false,
-        submittedAt: 0,
-      } as ReturnType<typeof useScanEntity>);
+      mockScan({ outcome: failed({ status: 404, message: "Entity not found" }) });
 
       renderPage();
-
-      fireEvent.click(screen.getByRole("button", { name: /scan for mentions/i }));
 
       expect(screen.getByRole("alert")).toHaveTextContent(/entity not found/i);
     });
 
     it("shows a distinct 'already running' message on a 409 launch conflict", () => {
-      const mockMutate = vi.fn().mockImplementation((_vars, callbacks) => {
-        callbacks?.onError?.({ status: 409, message: "A scan is already in progress for this entity" });
-      });
-
-      vi.mocked(useScanEntity).mockReturnValue({
-        mutate: mockMutate,
-        isPending: false,
-        isError: false,
-        error: null,
-        data: undefined,
-        reset: vi.fn(),
-        mutateAsync: vi.fn(),
-        isSuccess: false,
-        isIdle: true,
-        status: "idle",
-        variables: undefined,
-        context: undefined,
-        failureCount: 0,
-        failureReason: null,
-        isPaused: false,
-        submittedAt: 0,
-      } as ReturnType<typeof useScanEntity>);
+      mockScan({ outcome: failed({ status: 409, message: "A scan is already in progress for this entity" }) });
 
       renderPage();
-
-      fireEvent.click(screen.getByRole("button", { name: /scan for mentions/i }));
 
       expect(screen.getByRole("alert")).toHaveTextContent(/already running/i);
     });
 
     it("shows the job's real failure reason (not a generic message) when the async scan job fails", () => {
-      // A job that fails asynchronously (after launch succeeded) surfaces via
-      // onError with no HTTP status — just the backend's real error string.
-      const mockMutate = vi.fn().mockImplementation((_vars, callbacks) => {
-        callbacks?.onError?.({ message: "Database connection lost during scan" });
-      });
+      // A failed job has no HTTP status, only the backend's error string.
 
-      vi.mocked(useScanEntity).mockReturnValue({
-        mutate: mockMutate,
-        isPending: false,
-        isError: false,
-        error: null,
-        data: undefined,
-        reset: vi.fn(),
-        mutateAsync: vi.fn(),
-        isSuccess: false,
-        isIdle: true,
-        status: "idle",
-        variables: undefined,
-        context: undefined,
-        failureCount: 0,
-        failureReason: null,
-        isPaused: false,
-        submittedAt: 0,
-      } as ReturnType<typeof useScanEntity>);
+      mockScan({ outcome: failed({ message: "Database connection lost during scan" }) });
 
       renderPage();
-
-      fireEvent.click(screen.getByRole("button", { name: /scan for mentions/i }));
 
       expect(screen.getByRole("alert")).toHaveTextContent(
         "Database connection lost during scan"
@@ -1202,28 +922,9 @@ describe("EntityDetailPage", () => {
     });
 
     it("shows a 'Scanning… (this can take a few minutes)' status message while the job is running", () => {
-      vi.mocked(useScanEntity).mockReturnValue({
-        mutate: vi.fn(),
-        isPending: true,
-        isError: false,
-        error: null,
-        data: undefined,
-        reset: vi.fn(),
-        mutateAsync: vi.fn(),
-        isSuccess: false,
-        isIdle: false,
-        status: "pending",
-        variables: { entityId: "entity-uuid-001" },
-        context: undefined,
-        failureCount: 0,
-        failureReason: null,
-        isPaused: false,
-        submittedAt: Date.now(),
-      } as ReturnType<typeof useScanEntity>);
+      mockScan({ isScanning: true });
 
       renderPage();
-      // Pending is shown only for the target whose scan was launched here.
-      fireEvent.click(screen.getByRole("button", { name: /scan for mentions/i }));
 
       expect(
         screen.getByText(/scanning.*this can take a few minutes/i)
@@ -1577,103 +1278,5 @@ describe("EntityDetailPage", () => {
         expect(group.contains(heading)).toBe(true);
       }
     });
-  });
-});
-
-// ---------------------------------------------------------------------------
-// The page instance is reused across entities; scan state must not follow
-// ---------------------------------------------------------------------------
-
-describe("EntityDetailPage scan state across entities", () => {
-  const FIRST = "entity-uuid-001";
-  const SECOND = "entity-uuid-002";
-
-  let navigate: NavigateFunction;
-  let pending: boolean;
-  let callbacks: {
-    onSuccess?: (data: unknown) => void;
-    onError?: (error: unknown) => void;
-  };
-
-  function CaptureNavigate() {
-    navigate = useNavigate();
-    return null;
-  }
-
-  function startScanOnFirst() {
-    render(
-      <QueryClientProvider client={new QueryClient()}>
-        <MemoryRouter initialEntries={[`/entities/${FIRST}`]}>
-          <CaptureNavigate />
-          <Routes>
-            <Route path="/entities/:entityId" element={<EntityDetailPage />} />
-          </Routes>
-        </MemoryRouter>
-      </QueryClientProvider>
-    );
-    fireEvent.click(screen.getByRole("button", { name: /scan for mentions/i }));
-  }
-
-  const goTo = (entityId: string) =>
-    act(() => {
-      void navigate(`/entities/${entityId}`);
-    });
-
-  beforeEach(() => {
-    pending = false;
-    vi.mocked(useScanEntity).mockImplementation(
-      () =>
-        ({
-          isPending: pending,
-          mutate: (_variables: unknown, next: typeof callbacks) => {
-            pending = true;
-            callbacks = next;
-          },
-        }) as unknown as ReturnType<typeof useScanEntity>
-    );
-  });
-
-  function expectIdle() {
-    const button = screen.getByRole("button", { name: /scan for mentions/i });
-    expect(button).toBeEnabled();
-    expect(button).not.toHaveAttribute("aria-busy");
-    expect(button).not.toHaveAttribute("title");
-    expect(screen.queryByText(/scanning/i)).not.toBeInTheDocument();
-  }
-
-  it("shows an idle button on another entity while the first one scans", () => {
-    startScanOnFirst();
-    goTo(SECOND);
-    expectIdle();
-  });
-
-  it("shows 'Scanning...' again on returning to the first entity mid-scan", () => {
-    startScanOnFirst();
-    goTo(SECOND);
-    expectIdle();
-    goTo(FIRST);
-    expect(screen.getByRole("button", { name: /scanning/i })).toBeDisabled();
-  });
-
-  it("does not show the first entity's success on the second", () => {
-    startScanOnFirst();
-    goTo(SECOND);
-    act(() => {
-      pending = false;
-      callbacks.onSuccess?.({ data: { unique_videos: 3 } });
-    });
-    expect(screen.queryByText(/scan complete/i)).not.toBeInTheDocument();
-  });
-
-  it("does not show the first entity's error on the second", () => {
-    startScanOnFirst();
-    goTo(SECOND);
-    act(() => {
-      pending = false;
-      callbacks.onError?.({ message: "Sample failure" });
-    });
-    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
-    goTo(FIRST);
-    expect(screen.getByRole("alert")).toHaveTextContent("Sample failure");
   });
 });

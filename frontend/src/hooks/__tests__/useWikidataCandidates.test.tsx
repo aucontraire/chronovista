@@ -45,7 +45,6 @@ vi.mock("../../api/entityMentions", () => ({
   updateEntity: vi.fn(),
   scanEntity: vi.fn(),
   scanVideoEntities: vi.fn(),
-  getScanJob: vi.fn(),
 }));
 
 const mockedFetchWikidataCandidates = vi.mocked(fetchWikidataCandidates);

@@ -91,6 +91,7 @@ from chronovista.api.schemas.entity_mentions import (
     ExclusionPatternRequest,
     ExistingEntityInfo,
     GroundingRequest,
+    LatestScanJobResponse,
     LinkedTagSummary,
     ManualAssociationResponse,
     MentionPreview,
@@ -3654,6 +3655,23 @@ def _prune_scan_jobs() -> None:
             del _scan_jobs[job_id]
 
 
+def _latest_scan_job(
+    kind: Literal["entity", "video"], target_id: str
+) -> ScanJobData | None:
+    """Return the most recently started scan job of a target, if any is retained.
+
+    Relies on ``dict`` insertion order, like :func:`_prune_scan_jobs`.
+    """
+    return next(
+        (
+            job
+            for job in reversed(_scan_jobs.values())
+            if job.kind == kind and job.target_id == target_id
+        ),
+        None,
+    )
+
+
 async def _run_scan_job(
     job_id: str,
     guard_key: str,
@@ -3817,6 +3835,23 @@ async def scan_entity(
     return ScanJobResponse(data=job)
 
 
+@router.get(
+    "/entities/{entity_id}/scan",
+    response_model=LatestScanJobResponse,
+    summary="Get the latest scan job of an entity",
+)
+async def get_latest_entity_scan(
+    entity_id: uuid.UUID = Path(..., description="Named entity UUID"),
+) -> LatestScanJobResponse:
+    """Return the entity's most recently started scan job, running or finished.
+
+    Lets a page that no longer has the job id find its scan again. ``data`` is
+    null when there is none, including for an unknown entity: jobs are held in
+    memory, so "no scan" is a normal answer and not an error.
+    """
+    return LatestScanJobResponse(data=_latest_scan_job("entity", str(entity_id)))
+
+
 # ═══════════════════════════════════════════════════════════════════════════
 # POST /videos/{video_id}/scan-entities
 # ═══════════════════════════════════════════════════════════════════════════
@@ -3891,6 +3926,21 @@ async def scan_video_entities(
         _scans_in_progress.discard(guard_key)
         raise
     return ScanJobResponse(data=job)
+
+
+@router.get(
+    "/videos/{video_id}/scan-entities",
+    response_model=LatestScanJobResponse,
+    summary="Get the latest entity scan job of a video",
+)
+async def get_latest_video_scan(
+    video_id: str = Path(..., description="YouTube video ID"),
+) -> LatestScanJobResponse:
+    """Return the video's most recently started scan job, running or finished.
+
+    ``data`` is null when there is none. See :func:`get_latest_entity_scan`.
+    """
+    return LatestScanJobResponse(data=_latest_scan_job("video", video_id))
 
 
 @router.get(

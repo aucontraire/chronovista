@@ -28,6 +28,7 @@ import { entityTypeColors } from "../constants/entityTypes";
 
 import type { VideoEntitySummary } from "../api/entityMentions";
 import { useEntitySearch } from "../hooks/useEntitySearch";
+import { ScanMessage } from "./ScanMessage";
 import {
   useCreateManualAssociation,
   useDeleteManualAssociation,
@@ -559,28 +560,27 @@ export function EntityMentionsPanel({
   const deleteMutation = useDeleteManualAssociation();
 
   // T012: Scan for entity mentions in this video's transcripts.
-  const scanMutation = useScanVideoEntities();
+  const scanButtonRef = useRef<HTMLButtonElement>(null);
+  const {
+    isScanning,
+    outcome: scanOutcome,
+    scan,
+    dismiss: dismissScan,
+  } = useScanVideoEntities(videoId);
 
-  // The panel is reused across videos, so both the launched scan and its
-  // result message record which video they belong to.
-  const [scanTargetId, setScanTargetId] = useState<string | null>(null);
-  const isScanning = scanMutation.isPending && scanTargetId === videoId;
-
-  const [scanMessage, setScanMessage] = useState<{
-    videoId: string;
-    text: string;
-    kind: "success" | "error";
-  } | null>(null);
-
-  // Auto-dismiss the success message after 3 seconds.
-  useEffect(() => {
-    if (scanMessage?.kind !== "success") return;
-    const timer = setTimeout(() => setScanMessage(null), 3000);
-    return () => clearTimeout(timer);
-  }, [scanMessage]);
-
-  const shownScanMessage =
-    scanMessage?.videoId === videoId ? scanMessage : null;
+  let scanText = "";
+  if (scanOutcome?.kind === "success") {
+    const { unique_entities } = scanOutcome.result;
+    scanText =
+      unique_entities === 0
+        ? "No entity mentions found."
+        : `Scan complete. ${unique_entities.toLocaleString()} ${unique_entities === 1 ? "entity" : "entities"} found in this video.`;
+  } else if (scanOutcome) {
+    scanText =
+      scanOutcome.error.status === 409
+        ? "A scan is already running for this video."
+        : scanOutcome.error.message || "Scan failed. Please try again.";
+  }
 
   // Show skeleton while loading
   if (isLoading) {
@@ -677,54 +677,27 @@ export function EntityMentionsPanel({
             className="inline-block"
           >
             <button
+              ref={scanButtonRef}
               type="button"
               disabled={isScanning}
               aria-disabled={isScanning}
               aria-busy={isScanning ? "true" : undefined}
               onClick={() => {
-                setScanTargetId(videoId);
-                setScanMessage(null);
-                scanMutation.mutate(
-                  {
-                    videoId,
-                    options: {
-                      sources: ["transcript", "title", "description"],
-                      // Always a rebuild, never incremental. An incremental
-                      // scan only ADDS, so the action a user takes right after
-                      // curating an entity — adding an exclusion pattern,
-                      // registering a longer competing entity — cannot remove
-                      // the mentions that motivated the curation. The scan then
-                      // reports success while the wrong rows survive.
-                      //
-                      // Scoped to this video: the delete filters on
-                      // video_id IN (…) AND detection_method='rule_match', so
-                      // other videos are untouched and hand-curated mentions
-                      // survive everywhere.
-                      full_rescan: true,
-                    },
-                  },
-                  {
-                    onSuccess: (result) => {
-                      const { unique_entities } = result.data;
-                      setScanMessage({
-                        videoId,
-                        text:
-                          unique_entities === 0
-                            ? "No entity mentions found."
-                            : `Scan complete. ${unique_entities.toLocaleString()} ${unique_entities === 1 ? "entity" : "entities"} found in this video.`,
-                        kind: "success",
-                      });
-                    },
-                    onError: (err) => {
-                      const status = (err as { status?: number } | null)?.status;
-                      const text =
-                        status === 409
-                          ? "A scan is already running for this video."
-                          : err.message || "Scan failed. Please try again.";
-                      setScanMessage({ videoId, text, kind: "error" });
-                    },
-                  }
-                );
+                scan({
+                  sources: ["transcript", "title", "description"],
+                  // Always a rebuild, never incremental. An incremental
+                  // scan only ADDS, so the action a user takes right after
+                  // curating an entity — adding an exclusion pattern,
+                  // registering a longer competing entity — cannot remove
+                  // the mentions that motivated the curation. The scan then
+                  // reports success while the wrong rows survive.
+                  //
+                  // Scoped to this video: the delete filters on
+                  // video_id IN (…) AND detection_method='rule_match', so
+                  // other videos are untouched and hand-curated mentions
+                  // survive everywhere.
+                  full_rescan: true,
+                });
               }}
               className={`inline-flex items-center px-4 py-2 text-sm font-medium rounded-lg focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:ring-offset-2 transition-colors ${
                 isScanning
@@ -765,18 +738,25 @@ export function EntityMentionsPanel({
           )}
 
           {/* Inline result message */}
-          {shownScanMessage !== null && (
-            <p
-              role={shownScanMessage.kind === "error" ? "alert" : "status"}
-              aria-live={shownScanMessage.kind === "error" ? undefined : "polite"}
+          {scanOutcome && (
+            <ScanMessage
+              jobId={scanOutcome.jobId}
+              kind={scanOutcome.kind}
+              text={scanText}
               className={`text-sm font-medium ${
-                shownScanMessage.kind === "success"
+                scanOutcome.kind === "success"
                   ? "text-green-700"
                   : "text-red-700"
               }`}
-            >
-              {shownScanMessage.text}
-            </p>
+              onDismiss={
+                isScanning
+                  ? undefined
+                  : () => {
+                      dismissScan();
+                      scanButtonRef.current?.focus();
+                    }
+              }
+            />
           )}
         </div>
       )}

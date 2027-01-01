@@ -14,6 +14,7 @@ import { Link, Outlet } from "react-router-dom";
 
 import { ErrorBoundary } from "../ErrorBoundary";
 import { AuthErrorState } from "../AuthErrorState";
+import { ScanJobWatcher } from "../ScanJobWatcher";
 import { Header } from "./Header";
 import { Sidebar } from "./Sidebar";
 import { useRecoveryStore } from "../../stores/recoveryStore";
@@ -215,6 +216,7 @@ export function AppShell() {
     <div className="grid grid-cols-[auto_1fr] min-h-screen">
       {/* Sidebar with main navigation */}
       <Sidebar />
+      <ScanJobWatcher />
 
       {/* Main content area */}
       <div className="flex flex-col min-h-screen">

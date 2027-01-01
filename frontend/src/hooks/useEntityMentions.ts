@@ -8,9 +8,9 @@
 
 import {
   useQuery,
-  useQueries,
   useInfiniteQuery,
   useMutation,
+  useIsMutating,
   useQueryClient,
 } from "@tanstack/react-query";
 import { useCallback, useEffect, useRef, useState } from "react";
@@ -27,7 +27,6 @@ import {
   updateEntity,
   scanEntity,
   scanVideoEntities,
-  getScanJob,
   fetchWikidataCandidates,
   fetchWikidataCandidateByQid,
   fetchWikidataEntityMap,
@@ -48,8 +47,9 @@ import type {
   CreateEntityResponse,
   UpdateEntityRequest,
   ScanRequest,
-  ScanResultResponse,
+  ScanResultData,
   ScanJob,
+  ScanJobKind,
   ApprovedIdentifier,
   WikidataCandidate,
   WikidataCandidatesData,
@@ -57,6 +57,16 @@ import type {
   WikidataEntityMapEntry,
 } from "../api/entityMentions";
 import type { ApiError } from "../types/video";
+import {
+  invalidateAfterScan,
+  latestScanKey,
+  latestScanQuery,
+} from "../lib/scanJobs";
+import {
+  readSeenScans,
+  recordSeenScan,
+  useScanStore,
+} from "../stores/scanStore";
 
 // ---------------------------------------------------------------------------
 // useVideoEntities
@@ -995,313 +1005,162 @@ export function useWikidataEntityMap(qids: string[]): UseWikidataEntityMapResult
 }
 
 // ---------------------------------------------------------------------------
-// Scan job polling (shared launch→poll flow for entity/video scans)
+// Scans
 // ---------------------------------------------------------------------------
 //
-// Entity-mention scans are launched as an async background job on the
-// backend (202) rather than blocking the request for the scan's full
-// duration, which can exceed the client timeout on large corpora. The flow
-// is:
-//   1. `mutate()` POSTs to launch the scan and receives a job_id.
-//   2. A polling query fetches GET /scan-jobs/{job_id} every 2s while the
-//      job's status is "running".
-//   3. Once the job reaches a terminal status, the relevant caches are
-//      invalidated (once per job) and the caller's onSuccess/onError
-//      callback fires with a shape matching the old synchronous response.
+// A scan runs as a background job on the server (202). The page does not hold
+// the job id: it asks for the latest scan of its target, so leaving, reloading
+// or opening another tab finds the same job.
 
-/** Poll interval, in milliseconds, while a scan job is running. */
-const SCAN_POLL_INTERVAL_MS = 2000;
+/** What there is to tell the user about the target's scan. */
+export type ScanOutcome = {
+  /** Null for a launch error, which has no job. */
+  jobId: string | null;
+} & (
+  | { kind: "success"; result: ScanResultData }
+  | { kind: "error"; error: ApiError }
+);
 
-/** Query key for a scan job's polled status. */
-function scanJobKey(jobId: string | null) {
-  return ["scan-job", jobId] as const;
+export interface UseScanResult {
+  /** True from the click until the target's job is no longer running. */
+  isScanning: boolean;
+  outcome: ScanOutcome | null;
+  scan: (options?: ScanRequest) => void;
+  /** Clears the current outcome for good. */
+  dismiss: () => void;
 }
 
-/**
- * Polls GET /scan-jobs/{jobId} every `SCAN_POLL_INTERVAL_MS` while the job's
- * status is "running". Disabled when `jobId` is null.
- */
-function scanJobQuery(jobId: string | null) {
-  return {
-    queryKey: scanJobKey(jobId),
-    // FR-004/FR-005: TanStack Query provides signal; cancelled on key change or unmount.
-    queryFn: ({ signal }: { signal: AbortSignal }) =>
-      getScanJob(jobId as string, signal),
-    enabled: jobId !== null,
-    refetchInterval: (query: { state: { data?: ScanJob | undefined } }) => {
-      const status = query.state.data?.status;
-      return status === "running" ? SCAN_POLL_INTERVAL_MS : false;
+interface LaunchVariables {
+  targetId: string;
+  options: ScanRequest | undefined;
+  /** The finished job on screen at the click, if any. */
+  previousJobId: string | undefined;
+}
+
+function newVisit(targetId: string) {
+  return { targetId, hidden: readSeenScans() };
+}
+
+function useTargetScan(kind: ScanJobKind, targetId: string): UseScanResult {
+  const queryClient = useQueryClient();
+  const { data: job } = useQuery({
+    ...latestScanQuery(kind, targetId),
+    enabled: targetId !== "",
+  });
+  const isLaunching =
+    useIsMutating({ mutationKey: ["launch-scan", kind, targetId] }) > 0;
+
+  // Read once per visit, so that showing a result does not hide it.
+  const [visit, setVisit] = useState(() => newVisit(targetId));
+  if (visit.targetId !== targetId) setVisit(newVisit(targetId));
+
+  const [launchError, setLaunchError] = useState<
+    (LaunchVariables & { error: ApiError }) | null
+  >(null);
+
+  const { mutate } = useMutation<ScanJob, ApiError, LaunchVariables>({
+    mutationKey: ["launch-scan", kind, targetId],
+    mutationFn: ({ targetId: id, options }) =>
+      kind === "entity"
+        ? scanEntity(id, options)
+        : scanVideoEntities(id, options),
+    onSuccess: async (started, { targetId: id }) => {
+      const queryKey = latestScanKey(kind, id);
+      // An older lookup still in flight must not overwrite the new job.
+      await queryClient.cancelQueries({ queryKey, exact: true });
+      queryClient.setQueryData(queryKey, started);
+      useScanStore.getState().track(started);
     },
-    staleTime: SCAN_POLL_INTERVAL_MS,
-    gcTime: 5 * 60 * 1000,
-    retry: false as const,
+    onError: (error, variables) => {
+      setLaunchError({ ...variables, error });
+      if (error.status === 409) {
+        // Attach to the scan that is already running.
+        void queryClient.refetchQueries({
+          queryKey: latestScanKey(kind, variables.targetId),
+          exact: true,
+        });
+      }
+    },
+  });
+
+  const finished = job && job.status !== "running" ? job : null;
+  const isHidden = finished !== null && visit.hidden.has(finished.job_id);
+
+  // The "already running" refusal gives way to that scan's result.
+  const isSuperseded =
+    launchError?.targetId === targetId &&
+    launchError.error.status === 409 &&
+    finished !== null &&
+    finished.job_id !== launchError.previousJobId;
+
+  useEffect(() => {
+    if (isSuperseded) setLaunchError(null);
+  }, [isSuperseded]);
+
+  // For a scan that ended while nothing was watching it.
+  useEffect(() => {
+    if (finished && !isHidden) invalidateAfterScan(queryClient, finished);
+  }, [finished, isHidden, queryClient]);
+
+  let outcome: ScanOutcome | null = null;
+  if (!isLaunching) {
+    if (launchError?.targetId === targetId && !isSuperseded) {
+      outcome = { jobId: null, kind: "error", error: launchError.error };
+    } else if (finished && !isHidden && !finished.result?.dry_run) {
+      if (finished.status === "failed") {
+        outcome = {
+          jobId: finished.job_id,
+          kind: "error",
+          error: { type: "server", message: finished.error ?? "Scan failed." },
+        };
+      } else if (finished.result) {
+        outcome = {
+          jobId: finished.job_id,
+          kind: "success",
+          result: finished.result,
+        };
+      }
+    }
+  }
+
+  function dismiss() {
+    setLaunchError(null);
+    if (!finished) return;
+    recordSeenScan(finished.job_id);
+    setVisit((current) => ({
+      ...current,
+      hidden: new Set(current.hidden).add(finished.job_id),
+    }));
+  }
+
+  function scan(options?: ScanRequest) {
+    if (targetId === "") return;
+    dismiss();
+    mutate({ targetId, options, previousJobId: finished?.job_id });
+  }
+
+  return {
+    isScanning: isLaunching || job?.status === "running",
+    outcome,
+    scan,
+    dismiss,
   };
 }
 
-function useScanJobPoll(jobId: string | null) {
-  return useQuery<ScanJob, ApiError>(scanJobQuery(jobId));
-}
-
-/** Callbacks invoked once a launched scan job reaches a terminal status. */
-export interface ScanFlowCallbacks {
-  /** Fired when the job succeeds; `data` mirrors the pre-async ScanResultResponse shape. */
-  onSuccess?: (data: ScanResultResponse) => void;
-  /** Fired when the job fails, or when the launch request itself fails (e.g. 404/409). */
-  onError?: (error: ApiError) => void;
-}
-
-/** Public shape returned by useScanEntity / useScanVideoEntities. */
-export interface UseScanFlowResult<TVariables> {
-  /** Launches the scan; `callbacks` fire once the job reaches a terminal status. */
-  mutate: (variables: TVariables, callbacks?: ScanFlowCallbacks) => void;
-  /** True from the moment `mutate` is called until the job reaches a terminal status. */
-  isPending: boolean;
-  isSuccess: boolean;
-  isError: boolean;
-  /** The launch error, or a synthesized ApiError from a failed job's `error` string. */
-  error: ApiError | null;
-  /** The terminal scan result, once the job has succeeded. */
-  data: ScanResultResponse | undefined;
-  /** Resets the flow back to idle (e.g. before retrying). */
-  reset: () => void;
-}
-
 /**
- * Internal factory shared by useScanEntity and useScanVideoEntities.
- *
- * Wraps a launch mutation and a job-status polling query behind a
- * mutation-like interface so call sites barely change from the previous
- * synchronous mutation: `mutate(variables, { onSuccess, onError })`,
- * `isPending`, `data`, `error`.
- *
- * The result and callbacks follow the latest `mutate` only. A job replaced by
- * a later `mutate` is still polled so that its caches get invalidated.
- *
- * @param launch - Fetcher that POSTs the scan request and returns the job_id
- * @param getInvalidationKeys - Given the job's target_id, returns the query
- *   keys to invalidate once the job succeeds
- */
-function useScanJobFlow<TVariables>(
-  launch: (variables: TVariables) => Promise<ScanJob>,
-  getInvalidationKeys: (targetId: string) => readonly (readonly unknown[])[]
-): UseScanFlowResult<TVariables> {
-  const queryClient = useQueryClient();
-  const [activeJobId, setActiveJobId] = useState<string | null>(null);
-  const callbacksRef = useRef<ScanFlowCallbacks | null>(null);
-  // Guards against firing the terminal callback/invalidation more than once
-  // for the same job (the poll query can re-render with the same terminal
-  // status multiple times).
-  const settledJobIdRef = useRef<string | null>(null);
-  const latestVariablesRef = useRef<TVariables | null>(null);
-  const [replacedJobIds, setReplacedJobIds] = useState<string[]>([]);
-  const invalidatedJobIdsRef = useRef(new Set<string>());
-
-  const launchMutation = useMutation<ScanJob, ApiError, TVariables>({
-    mutationFn: launch,
-    onSuccess: (job, variables) => {
-      if (variables !== latestVariablesRef.current) {
-        setReplacedJobIds((ids) => [...ids, job.job_id]);
-        return;
-      }
-      settledJobIdRef.current = null;
-      setActiveJobId(job.job_id);
-    },
-    onError: (err, variables) => {
-      if (variables !== latestVariablesRef.current) return;
-      const callbacks = callbacksRef.current;
-      callbacksRef.current = null;
-      callbacks?.onError?.(err);
-    },
-  });
-
-  const { data: job } = useScanJobPoll(activeJobId);
-  const replacedJobs = useQueries({
-    queries: replacedJobIds.map(scanJobQuery),
-  });
-
-  useEffect(() => {
-    for (const { data } of replacedJobs) {
-      if (data?.status !== "succeeded") continue;
-      if (invalidatedJobIdsRef.current.has(data.job_id)) continue;
-      invalidatedJobIdsRef.current.add(data.job_id);
-      for (const queryKey of getInvalidationKeys(data.target_id)) {
-        void queryClient.invalidateQueries({ queryKey: queryKey as unknown[] });
-      }
-    }
-  }, [replacedJobs, queryClient, getInvalidationKeys]);
-
-  useEffect(() => {
-    if (!job || job.status === "running") return;
-    if (activeJobId === null || settledJobIdRef.current === activeJobId) return;
-    settledJobIdRef.current = activeJobId;
-
-    const callbacks = callbacksRef.current;
-    callbacksRef.current = null;
-
-    if (job.status === "succeeded") {
-      for (const queryKey of getInvalidationKeys(job.target_id)) {
-        void queryClient.invalidateQueries({ queryKey: queryKey as unknown[] });
-      }
-      if (job.result) {
-        callbacks?.onSuccess?.({ data: job.result });
-      }
-    } else {
-      callbacks?.onError?.({
-        type: "server",
-        message: job.error ?? "Scan failed.",
-      });
-    }
-  }, [job, activeJobId, queryClient, getInvalidationKeys]);
-
-  const mutate = useCallback(
-    (variables: TVariables, callbacks?: ScanFlowCallbacks) => {
-      if (activeJobId !== null && settledJobIdRef.current !== activeJobId) {
-        setReplacedJobIds((ids) => [...ids, activeJobId]);
-      }
-      latestVariablesRef.current = variables;
-      callbacksRef.current = callbacks ?? null;
-      settledJobIdRef.current = null;
-      setActiveJobId(null);
-      launchMutation.mutate(variables);
-    },
-    [activeJobId, launchMutation]
-  );
-
-  const reset = useCallback(() => {
-    setActiveJobId(null);
-    settledJobIdRef.current = null;
-    callbacksRef.current = null;
-    launchMutation.reset();
-  }, [launchMutation]);
-
-  const isPending =
-    launchMutation.isPending ||
-    (activeJobId !== null && (job === undefined || job.status === "running"));
-  const isSuccess = job?.status === "succeeded";
-  const isError = launchMutation.isError || job?.status === "failed";
-  const error: ApiError | null =
-    launchMutation.error ??
-    (job?.status === "failed"
-      ? { type: "server", message: job.error ?? "Scan failed." }
-      : null);
-  const data: ScanResultResponse | undefined =
-    job?.status === "succeeded" && job.result ? { data: job.result } : undefined;
-
-  return { mutate, isPending, isSuccess, isError, error, data, reset };
-}
-
-// ---------------------------------------------------------------------------
-// useScanEntity
-// ---------------------------------------------------------------------------
-
-/** Variables passed to the scan entity mutation. */
-export interface ScanEntityVariables {
-  /** UUID of the named entity to scan for */
-  entityId: string;
-  /** Optional scan parameters (language filter, dry_run, full_rescan) */
-  options?: ScanRequest;
-}
-
-/**
- * Launch→poll hook that triggers an async transcript scan for a single named
- * entity across all videos, then polls the job to completion.
- *
- * The scan runs as a background job on the backend (202 response). This
- * hook polls `GET /scan-jobs/{job_id}` every 2s while the job is running and
- * resolves via the `onSuccess`/`onError` callbacks once it reaches a
- * terminal status — mirroring the ergonomics of a single long-running
- * mutation without holding the HTTP connection open.
- *
- * On success, invalidates caches for:
- * - `entity-detail` (so the entity header reflects updated mention counts)
- * - `entity-videos` (so the entity-to-videos list refreshes)
- * - `video-entities` family (an entity scan can create/remove associations
- *   for any video, so every mounted EntityMentionsPanel must refresh)
- * - `entities` / `entitySearch` (aggregate mention counts shown elsewhere)
- *
- * A 409 launch error ("scan already in progress") and a failed job both
- * surface via `onError` — inspect `error.status` (409 for "already running")
- * vs. `error.message` (the job's real failure reason) to distinguish them.
- *
- * @returns `{ mutate({ entityId, options? }, { onSuccess, onError }), isPending, data, error, ... }`
+ * The transcript scan for one named entity across all videos.
  *
  * @example
  * ```tsx
- * const scan = useScanEntity();
- * scan.mutate(
- *   { entityId: "ent-uuid" },
- *   {
- *     onSuccess: (data) => console.log(data.data.mentions_found),
- *     onError: (err) => console.error(err.message),
- *   }
- * );
+ * const { isScanning, outcome, scan, dismiss } = useScanEntity(entityId);
+ * scan({ full_rescan: true });
  * ```
  */
-export function useScanEntity(): UseScanFlowResult<ScanEntityVariables> {
-  const launch = useCallback(
-    ({ entityId, options }: ScanEntityVariables) => scanEntity(entityId, options),
-    []
-  );
-  const getInvalidationKeys = useCallback(
-    (targetId: string) => [
-      ["entity-detail", targetId],
-      ["entity-videos", targetId],
-      ["video-entities"],
-      ["entities"],
-      ["entitySearch"],
-    ],
-    []
-  );
-  return useScanJobFlow(launch, getInvalidationKeys);
+export function useScanEntity(entityId: string): UseScanResult {
+  return useTargetScan("entity", entityId);
 }
 
-// ---------------------------------------------------------------------------
-// useScanVideoEntities
-// ---------------------------------------------------------------------------
-
-/** Variables passed to the scan video entities mutation. */
-export interface ScanVideoEntitiesVariables {
-  /** YouTube video ID whose transcripts should be scanned */
-  videoId: string;
-  /** Optional scan parameters (language filter, dry_run, full_rescan) */
-  options?: ScanRequest;
-}
-
-/**
- * Launch→poll hook that triggers an async entity scan across all known
- * entities for a single video's transcripts, then polls the job to
- * completion.
- *
- * See `useScanEntity` for the shared launch→poll behaviour. On success,
- * invalidates caches for:
- * - `video-entities` (so the EntityMentionsPanel refreshes with new detections)
- * - `entity-videos` / `entity-detail` families (a video scan can create/remove
- *   associations for any entity, so every mounted entity view must refresh)
- * - `entities` / `entitySearch` (aggregate mention counts shown elsewhere)
- *
- * @returns `{ mutate({ videoId, options? }, { onSuccess, onError }), isPending, data, error, ... }`
- *
- * @example
- * ```tsx
- * const scan = useScanVideoEntities();
- * scan.mutate({ videoId: "dQw4w9WgXcQ" }, { onSuccess: (data) => { ... } });
- * ```
- */
-export function useScanVideoEntities(): UseScanFlowResult<ScanVideoEntitiesVariables> {
-  const launch = useCallback(
-    ({ videoId, options }: ScanVideoEntitiesVariables) =>
-      scanVideoEntities(videoId, options),
-    []
-  );
-  const getInvalidationKeys = useCallback(
-    (targetId: string) => [
-      ["video-entities", targetId],
-      ["entity-videos"],
-      ["entity-detail"],
-      ["entities"],
-      ["entitySearch"],
-    ],
-    []
-  );
-  return useScanJobFlow(launch, getInvalidationKeys);
+/** The scan for every known entity in one video. */
+export function useScanVideoEntities(videoId: string): UseScanResult {
+  return useTargetScan("video", videoId);
 }

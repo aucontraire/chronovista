@@ -1248,6 +1248,18 @@ class ScanJobResponse(BaseModel):
     data: ScanJobData
 
 
+class LatestScanJobResponse(BaseModel):
+    """Response envelope for the latest scan job of one entity or video.
+
+    ``data`` is null when the server knows of no scan for the target: none has
+    run, or the server has restarted since.
+    """
+
+    model_config = ConfigDict(strict=True)
+
+    data: ScanJobData | None
+
+
 class CooccurringEntity(BaseModel):
     """An entity that shares videos with the subject entity (Feature 062).
 

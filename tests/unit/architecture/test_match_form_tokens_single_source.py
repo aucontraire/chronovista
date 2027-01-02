@@ -32,6 +32,7 @@ SANCTIONED ``_tokens(...)`` CALLERS -- each exempt for a STATED reason:
   ``_any_form_tokenless``  the ``always_run`` predicate for the pre-filters: "is any
                            match form (name OR fold) token-empty?" -- total over the
                            home's form set, a companion to it, not a per-entity set.
+  ``passes``               TEXT side: ``_SplitNameTest``, the words of one segment.
   ``<module>``             ``_FILLER_TOKENS_BY_LANG``: disfluency fillers, not entity
                            forms.
 Text-side tokenisation (``_TOKEN_RE.findall(folded_text...)`` over transcript text in the
@@ -67,6 +68,7 @@ _SANCTIONED_TOKENS_CALLERS = frozenset(
         "_any_form_tokenless",
         "gap_form_seqs",
         "_asr_form_admissible",
+        "passes",  # TEXT side
         "<module>",
     }
 )

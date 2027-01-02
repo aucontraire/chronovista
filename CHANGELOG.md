@@ -7,6 +7,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.144.11] - 2027-01-01
+
+Scanning one entity takes seconds instead of minutes.
+
+### Changed
+
+- **A scan of one or a few entities reads only the text that could hold their names.** It read every
+  transcript segment in the library. On a library of 4.2 million segments, the transcript part of a
+  one-entity scan went from about 210 seconds to about 4, and for the most-mentioned entity from
+  560 to about 73. It finds the same mentions. A resumed scan, a language filter and a full rescan
+  work as before.
+- **Every scan spends less time preparing text and checking exclusion patterns.** Exclusion patterns
+  were searched for again for each match, which was slow for an entity with many mentions in one
+  video.
+- **The "skipped" totals of a one-entity scan can be lower.** Names skipped for a longer name or an
+  exclusion pattern were counted again when the scan looked for names split across segments, and
+  fewer transcripts are now read for that.
+- **While such a scan runs, its segment count covers only the text it reads.** It shows the whole
+  library once the scan completes.
+- **The entity and video pages say that a scan is "usually under a minute".** They said that it can
+  take a few minutes.
+
+### Upgrade
+
+No migration, and no rescan needed. Rebuild the app container.
+
 ## [0.144.10] - 2027-01-01
 
 A scan that missed some of your text says so.

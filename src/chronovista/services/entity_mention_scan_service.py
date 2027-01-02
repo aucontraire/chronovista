@@ -10,18 +10,32 @@ Feature 038 -- Entity Mention Detection
 
 from __future__ import annotations
 
+import asyncio
+import bisect
 import logging
 import re
+import sys
 import time
 import unicodedata
 import uuid
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
-from functools import cached_property
+from functools import cached_property, lru_cache
 from types import SimpleNamespace
 from typing import Any, NamedTuple, cast
 
-from sqlalchemy import Select, func, or_, select, text
+from sqlalchemy import (
+    ColumnElement,
+    Select,
+    and_,
+    case,
+    false,
+    func,
+    or_,
+    select,
+    text,
+)
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from chronovista.db.models import EntityAlias as EntityAliasDB
@@ -68,6 +82,10 @@ _MIN_ALIAS_LENGTH = 3
 # pagination cannot skip a batch it never received, so the choice is retry or
 # stop; this bounds the retry.
 _MAX_FETCH_RETRIES = 3
+
+# Above this many anchor words a scan reads every segment. The database search takes
+# about half a second per word on 4.2M segments, and more names leave less to skip.
+_MAX_ANCHOR_WORDS = 50
 
 # Apostrophe look-alikes folded to "'" by the match fold: exactly the characters
 # Postgres ``unaccent`` maps to "'", so detection and the ``lower(unaccent(...))``
@@ -182,6 +200,9 @@ _COMMON_WORDS: frozenset[str] = _STOPWORDS | _ES_COMMON_WORDS
 # would not, and would wrongly prune the entity.
 _TOKEN_RE = re.compile(r"\w+")
 
+# Printable ASCII words one space apart: text the fold leaves as it is.
+_UNFOLDED_RUN_RE = re.compile(r"[!-~]+(?: [!-~]+)*")
+
 
 def _fold_diacritics(raw: str) -> tuple[str, list[int]]:
     """Fold a string for matching and map folded positions back to raw ones.
@@ -230,7 +251,17 @@ def _fold_diacritics(raw: str) -> tuple[str, list[int]]:
     folded_chars: list[str] = []
     offset_map: list[int] = []
     prev_was_space = False
-    for raw_index, char in enumerate(raw):
+    next_index = 0
+    while next_index < len(raw):
+        # Whole transcripts are folded, so copy what does not change in one step.
+        if run := _UNFOLDED_RUN_RE.match(raw, next_index):
+            folded_chars.append(run.group())
+            offset_map.extend(range(next_index, run.end()))
+            next_index = run.end()
+            prev_was_space = False
+            continue
+        raw_index, char = next_index, raw[next_index]
+        next_index += 1
         if ord(char) in INVISIBLE_CPS:
             continue
         if char.isspace():
@@ -815,6 +846,209 @@ class _PatternMatcher:
         return [self.compiled[i] for i in sorted(positions)]
 
 
+def _words_of_each_form(pattern: _EntityPattern) -> list[tuple[str, set[str]]]:
+    """Every form ``pattern`` matches, mishearings included, folded, with its words.
+
+    Kept per form: what a scan can leave unread depends on which words belong to the
+    same form.
+    """
+    forms = [
+        (_fold_diacritics(name)[0], _match_form_tokens([name]))
+        for name in (pattern.canonical_name, *pattern.alias_names)
+    ]
+    # Folded already. Folding "\u0149" twice gives another word than folding it once.
+    forms.extend(
+        (fold, _match_form_tokens((), [fold])) for fold in sorted(pattern.asr_folds)
+    )
+    return [
+        (
+            _PatternMatcher._key(form.casefold()),
+            {_PatternMatcher._key(word) for word in words},
+        )
+        for form, words in forms
+    ]
+
+
+def _anchor_words(patterns: Iterable[_EntityPattern]) -> set[str] | None:
+    """Words of which every match of ``patterns`` contains at least one.
+
+    A match, stumbled or split across segments included, holds every word of the form
+    it matched, so one word per form is enough; the longest is usually the rarest.
+
+    Returns
+    -------
+    set[str] | None
+        The words, keyed as :meth:`_PatternMatcher._key` does, or ``None`` when a form
+        has no word to search for.
+    """
+    forms: list[set[str]] = []
+    for pattern in patterns:
+        forms.extend(words for _, words in _words_of_each_form(pattern))
+    if not all(forms):
+        return None
+    anchors: set[str] = set()
+    for words in sorted(forms, key=len):
+        if not words & anchors:
+            anchors.add(max(words, key=lambda word: (len(word), word)))
+    return anchors
+
+
+class _InverseFold(NamedTuple):
+    """The match fold read backwards: what each folded character is written as."""
+
+    written_as: dict[str, str]
+    dropped: str
+    expanding: dict[str, str]
+
+
+@lru_cache(maxsize=1)
+def _inverse_fold() -> _InverseFold:
+    """Invert :func:`_fold_diacritics` + casefold over all of Unicode.
+
+    Derived from the fold, never written by hand, so a change to the fold cannot leave
+    the database search behind it.
+    """
+    written_as: dict[str, list[str]] = {}
+    dropped: list[int] = []
+    expanding: dict[str, str] = {}
+    # From 1: Postgres text cannot hold NUL. Surrogates are not characters.
+    for code in (*range(1, 0xD800), *range(0xE000, sys.maxunicode + 1)):
+        char = chr(code)
+        folded = _PatternMatcher._key(_fold_diacritics(char)[0].casefold())
+        if not folded:
+            dropped.append(code)
+        elif len(folded) > 1:
+            expanding[char] = folded
+        elif folded != char:
+            written_as.setdefault(folded, []).append(char)
+    return _InverseFold(
+        {folded: "".join(chars) for folded, chars in written_as.items()},
+        _regex_ranges(dropped),
+        expanding,
+    )
+
+
+def _regex_ranges(codes: Iterable[int]) -> str:
+    """Character-class body for ``codes``, with consecutive ones written as ranges."""
+    ranges: list[tuple[int, int]] = []
+    for code in sorted(codes):
+        if ranges and code == ranges[-1][1] + 1:
+            ranges[-1] = (ranges[-1][0], code)
+        else:
+            ranges.append((code, code))
+    return "".join(
+        chr(first) if first == last else f"{chr(first)}-{chr(last)}"
+        for first, last in ranges
+    )
+
+
+def _may_contain_sql(
+    effective_text: ColumnElement[str], anchors: set[str]
+) -> ColumnElement[bool]:
+    """SQL condition that holds for every text in which an anchor word can be matched.
+
+    It may also hold for a text that has none of them (a word inside a longer one): the
+    matcher decides, this only saves it from reading the rest. The anchors are expanded
+    to every spelling the fold accepts; folding each stored text in SQL instead is far
+    slower, and ``unaccent`` folds differently.
+    """
+    inverse = _inverse_fold()
+
+    def spelled(anchor: str, between: str) -> str:
+        return between.join(
+            f"[{char}{inverse.written_as.get(char, '')}]" for char in anchor
+        )
+
+    words = sorted(anchors)
+    plain = [spelled(word, "") for word in words]
+    # A character such as "ß" folds to several letters, so it lines up with no single
+    # one. Texts holding one that could be part of an anchor are always read.
+    letters = set().union(*words)
+    expanding = [
+        ord(char) for char, folded in inverse.expanding.items() if letters & set(folded)
+    ]
+    if expanding:
+        plain.append(f"[{_regex_ranges(expanding)}]")
+
+    # Combining marks and invisible characters can sit inside a word. Allowing for them
+    # is slow, so only the few texts that have any are searched that way.
+    dropped = f"[{inverse.dropped}]"
+    return case(
+        (
+            func.octet_length(effective_text) == func.char_length(effective_text),
+            or_(
+                false(),
+                *(
+                    func.lower(effective_text).contains(word, autoescape=True)
+                    for word in words
+                    if word.isascii()
+                ),
+            ),
+        ),
+        else_=or_(
+            effective_text.regexp_match("|".join(plain)),
+            and_(
+                effective_text.regexp_match(dropped),
+                effective_text.regexp_match(
+                    "|".join(spelled(word, f"{dropped}*") for word in words)
+                ),
+            ),
+        ),
+    )
+
+
+class _SplitNameTest:
+    """Tells whether a name split across segments can have its anchor in a segment.
+
+    Such a name runs on into the next segment or the previous one, so on that side
+    nothing but words of the name, or of a stumble in it, lies between the anchor and the
+    segment's edge. Only transcripts with a segment that passes need the split-name pass.
+    """
+
+    def __init__(self, patterns: Iterable[_EntityPattern], anchors: set[str]) -> None:
+        words: set[str] = set()
+        for pattern in patterns:
+            for form, form_words in _words_of_each_form(pattern):
+                # Only a bare word cannot be split: "C ++" has one word and can be.
+                if form_words != {form}:
+                    words.update(form_words)
+        self._anchors = anchors & words
+        # Every stumble _find_gap_spans admits: a repeat is a word of the name already.
+        self._inside_name = (
+            words
+            | {word[:end] for word in words for end in range(2, len(word))}
+            | {
+                _PatternMatcher._key(token)
+                for phrases in _FILLER_TOKENS_BY_LANG.values()
+                for phrase in phrases
+                for token in phrase
+            }
+        )
+
+    def passes(self, effective_text: str) -> bool:
+        tokens = [_PatternMatcher._key(token) for token in _tokens(effective_text)]
+        anchored = [i for i, token in enumerate(tokens) if token in self._anchors]
+        if not anchored:
+            return False
+        return self._inside_name.issuperset(
+            tokens[: anchored[0]]
+        ) or self._inside_name.issuperset(tokens[anchored[-1] + 1 :])
+
+
+class _SegmentsToRead(NamedTuple):
+    """The part of the library a scan of few entities has to read.
+
+    ``transcripts`` are the ones the split-name pass has to read. Segments added after
+    ``newest_id``, such as a transcript downloaded again during the scan, were not
+    searched and are all read.
+    """
+
+    segment_ids: list[int]
+    transcripts: set[tuple[str, str]]
+    segments_in_scope: int
+    newest_id: int
+
+
 def _build_entity_pattern(
     *,
     entity_id: uuid.UUID,
@@ -1224,6 +1458,34 @@ class EntityMentionScanService:
             #    below — so an interrupt never leaves segments deleted-but-not-
             #    re-detected. No global upfront delete.
 
+            # Few names: let the database find the segments that can hold one. A scan
+            # of named videos reads little enough already.
+            to_read: _SegmentsToRead | None = None
+            anchors = _anchor_words(patterns) if video_ids is None else None
+            if (
+                anchors is not None
+                and len(anchors) <= _MAX_ANCHOR_WORDS
+                # A single letter is in nearly every segment.
+                and all(len(anchor) > 1 for anchor in anchors)
+            ):
+                try:
+                    to_read = await self._find_segments_to_read(
+                        session,
+                        patterns=patterns,
+                        anchors=anchors,
+                        language_code=language_code,
+                        after_id=resume_from or 0,
+                        stored_for=scoped_entity_ids if full_rescan else [],
+                    )
+                except DBAPIError:
+                    # One long statement, so it can hit the statement timeout. It only
+                    # saves time: without it the scan reads everything.
+                    logger.warning(
+                        "Could not search for the segments to read; reading all of them",
+                        exc_info=True,
+                    )
+                    await session.rollback()
+
             # 3. Process segments in batches
             result = ScanResult(dry_run=dry_run)
             if dry_run:
@@ -1241,6 +1503,7 @@ class EntityMentionScanService:
                         language_code=language_code,
                         batch_size=batch_size,
                         after_id=last_id,
+                        to_read=to_read,
                     )
                 except Exception:
                     # Under OFFSET pagination a failed fetch could be skipped by
@@ -1271,9 +1534,18 @@ class EntityMentionScanService:
 
                 if not batch_rows:
                     exhausted = True
+                    if to_read is not None:
+                        # The database searched the rest.
+                        result.segments_scanned = to_read.segments_in_scope
                     break
 
                 result.segments_scanned += len(batch_rows)
+                if to_read is not None:
+                    to_read.transcripts.update(
+                        (row.video_id, row.language_code)
+                        for row in batch_rows
+                        if row.id > to_read.newest_id
+                    )
                 recorded: set[tuple[uuid.UUID, str]] = set()
 
                 try:
@@ -1453,6 +1725,7 @@ class EntityMentionScanService:
                 dry_run=dry_run,
                 limit=limit,
                 result=result,
+                transcripts=to_read.transcripts if to_read is not None else None,
             )
 
             # 4/5. (#291) Counter recompute and commit are now per batch (see the
@@ -1570,6 +1843,7 @@ class EntityMentionScanService:
         dry_run: bool,
         limit: int | None,
         result: ScanResult,
+        transcripts: set[tuple[str, str]] | None = None,
     ) -> None:
         """Per-transcript pass detecting names split across segments (081 + 111 US4).
 
@@ -1588,6 +1862,9 @@ class EntityMentionScanService:
         coordinates). A non-overlapping in-segment mention overlaps no spanning span
         and is always kept. Under ``full_rescan`` it also deletes and re-inserts
         spanning mentions per transcript (FR-012 scoping).
+
+        ``transcripts``, when given, are the only ones that can hold a match; the
+        others are not read.
         """
         matcher = _PatternMatcher(patterns)
         if not matcher.compiled:
@@ -1614,6 +1891,8 @@ class EntityMentionScanService:
         for video_id, lang in await self._fetch_transcripts_in_scope(
             session, video_ids, language_code
         ):
+            if transcripts is not None and (video_id, lang) not in transcripts:
+                continue
             segs = await self._fetch_transcript_segments(session, video_id, lang)
             if len(segs) < 2:
                 continue  # no boundary to span
@@ -2903,6 +3182,113 @@ class EntityMentionScanService:
         )
         return patterns
 
+    async def _find_segments_to_read(
+        self,
+        session: AsyncSession,
+        *,
+        patterns: list[_EntityPattern],
+        anchors: set[str],
+        language_code: str | None,
+        after_id: int,
+        stored_for: list[uuid.UUID],
+    ) -> _SegmentsToRead:
+        """Find the segments that can hold a match of the scanned entities.
+
+        Parameters
+        ----------
+        session : AsyncSession
+            Database session.
+        patterns : list[_EntityPattern]
+            The scanned entities.
+        anchors : set[str]
+            The words to search for (:func:`_anchor_words`).
+        language_code : str | None
+            Optional language filter.
+        after_id : int
+            Exclusive lower bound on segment id, where a resumed scan starts.
+        stored_for : list[uuid.UUID]
+            Entities whose stored scan mentions are re-derived. Their segments are read
+            even when no name is left in them, or a stale mention would never go.
+
+        Returns
+        -------
+        _SegmentsToRead
+            The segments and transcripts to read, and the number of segments in scope.
+        """
+        in_scope: list[ColumnElement[bool]] = []
+        if language_code is not None:
+            in_scope.append(
+                language_code_matches(TranscriptSegmentDB.language_code, language_code)
+            )
+        effective_text = effective_text_sql(
+            TranscriptSegmentDB.text,
+            TranscriptSegmentDB.corrected_text,
+            TranscriptSegmentDB.has_correction,
+        )
+        # Built in a thread: it takes most of a second, once per process.
+        await asyncio.to_thread(_inverse_fold)
+        newest_id = await session.scalar(select(func.max(TranscriptSegmentDB.id))) or 0
+        # A resumed scan still covers every transcript in the split-name pass, so the
+        # segments before ``after_id`` are dropped below and not in the query.
+        matching = (
+            await session.execute(
+                select(
+                    TranscriptSegmentDB.id,
+                    TranscriptSegmentDB.video_id,
+                    TranscriptSegmentDB.language_code,
+                    effective_text.label("effective_text"),
+                ).where(_may_contain_sql(effective_text, anchors), *in_scope)
+            )
+        ).all()
+        segment_ids = {row.id for row in matching}
+        split_name_test = _SplitNameTest(patterns, anchors)
+        transcripts: set[tuple[str, str]] = set()
+        for position, row in enumerate(matching):
+            # A short name can match hundreds of thousands: let other requests run.
+            if position % 1000 == 0:
+                await asyncio.sleep(0)
+            if split_name_test.passes(row.effective_text):
+                transcripts.add((row.video_id, row.language_code))
+        if stored_for:
+            stored = (
+                await session.execute(
+                    select(
+                        EntityMentionDB.segment_id,
+                        EntityMentionDB.end_segment_id,
+                        TranscriptSegmentDB.video_id,
+                        TranscriptSegmentDB.language_code,
+                    )
+                    .join(
+                        TranscriptSegmentDB,
+                        TranscriptSegmentDB.id == EntityMentionDB.segment_id,
+                    )
+                    .where(
+                        EntityMentionDB.entity_id.in_(stored_for),
+                        EntityMentionDB.detection_method.in_(
+                            sorted(SCAN_DETECTION_METHODS)
+                        ),
+                        *in_scope,
+                    )
+                )
+            ).all()
+            segment_ids.update(row.segment_id for row in stored)
+            transcripts.update(
+                (row.video_id, row.language_code)
+                for row in stored
+                if row.end_segment_id is not None
+            )
+        total = await session.scalar(
+            select(func.count())
+            .select_from(TranscriptSegmentDB)
+            .where(TranscriptSegmentDB.id > after_id, *in_scope)
+        )
+        return _SegmentsToRead(
+            segment_ids=sorted(i for i in segment_ids if after_id < i <= newest_id),
+            transcripts=transcripts,
+            segments_in_scope=total or 0,
+            newest_id=newest_id,
+        )
+
     async def _fetch_segment_batch(
         self,
         session: AsyncSession,
@@ -2910,6 +3296,7 @@ class EntityMentionScanService:
         language_code: str | None,
         batch_size: int,
         after_id: int,
+        to_read: _SegmentsToRead | None = None,
     ) -> list[Any]:
         """Fetch a batch of transcript segments with effective text.
 
@@ -2934,6 +3321,8 @@ class EntityMentionScanService:
             Exclusive lower bound on segment id; pass 0 to start. Ids are a
             monotonic sequence, so ordering by id and seeking past the last id
             of the previous batch visits every row exactly once.
+        to_read : _SegmentsToRead | None
+            When given, read only its segments, then any added after the search.
 
         Returns
         -------
@@ -2961,10 +3350,20 @@ class EntityMentionScanService:
                 language_code_matches(TranscriptSegmentDB.language_code, language_code)
             )
 
-        stmt = stmt.where(TranscriptSegmentDB.id > after_id)
         stmt = stmt.order_by(TranscriptSegmentDB.id.asc())
-        stmt = stmt.limit(batch_size)
+        if to_read is not None:
+            # An empty batch ends the scan, so step over ids deleted since the search.
+            start = bisect.bisect_right(to_read.segment_ids, after_id)
+            for first in range(start, len(to_read.segment_ids), batch_size):
+                ids = to_read.segment_ids[first : first + batch_size]
+                result = await session.execute(
+                    stmt.where(TranscriptSegmentDB.id.in_(ids))
+                )
+                if rows := list(result.all()):
+                    return rows
+            after_id = max(after_id, to_read.newest_id)
 
+        stmt = stmt.where(TranscriptSegmentDB.id > after_id).limit(batch_size)
         result = await session.execute(stmt)
         return list(result.all())
 
@@ -3568,68 +3967,63 @@ class EntityMentionScanService:
         final: list[tuple[uuid.UUID, int, int, str, _EntityPattern]] = []
         skip_count = 0
 
-        # Fold the segment text once; exclusion matches are found in folded
-        # space and mapped back to RAW offsets to compare against RAW match
-        # offsets.
-        folded_text, offset_map = _fold_diacritics(segment_text)
+        folded: tuple[str, list[int]] | None = None
+        spans_by_entity: dict[uuid.UUID, list[tuple[int, int, str]]] = {}
 
         for entity_id, m_start, m_end, matched_text, pattern in matches:
-            ep = pattern_by_entity.get(entity_id)
-            exclusions = ep.exclusion_patterns if ep else []
-
-            suppressed = False
-            for excl_pattern_text in exclusions:
-                # Find all accent- and case-insensitive occurrences of the
-                # exclusion pattern in the folded segment text.
-                folded_excl = _fold_diacritics(excl_pattern_text)[0]
-                if not folded_excl:
-                    continue
-                try:
-                    excl_regex = re.compile(re.escape(folded_excl), re.IGNORECASE)
-                except re.error:
-                    logger.warning(
-                        "Invalid exclusion pattern '%s' for entity %s, skipping",
-                        excl_pattern_text,
-                        entity_id,
-                    )
-                    continue
-
-                for excl_match in excl_regex.finditer(folded_text):
-                    f_start, f_end = excl_match.start(), excl_match.end()
-                    if f_end <= f_start:
+            # Found once per entity, not per match: a whole transcript can hold
+            # hundreds of matches of one entity.
+            spans = spans_by_entity.get(entity_id)
+            if spans is None:
+                spans = spans_by_entity[entity_id] = []
+                ep = pattern_by_entity.get(entity_id)
+                for excl_pattern_text in ep.exclusion_patterns if ep else []:
+                    folded_excl = _fold_diacritics(excl_pattern_text)[0]
+                    if not folded_excl:
                         continue
-                    pattern_start = offset_map[f_start]
-                    pattern_end = offset_map[f_end - 1] + 1
-                    # Overlap check: pattern_start < match_end AND pattern_end > match_start
-                    if pattern_start < m_end and pattern_end > m_start:
-                        suppressed = True
-                        skip_count += 1
-                        if dry_run:
-                            logger.info(
-                                '[DRY RUN] Segment %d: "%s" at %d-%d → SKIPPED '
-                                '(exclusion pattern: "%s")',
-                                row.id,
-                                matched_text,
-                                m_start,
-                                m_end,
-                                excl_pattern_text,
-                            )
-                        else:
-                            logger.debug(
-                                'Segment %d: "%s" at %d-%d suppressed by '
-                                'exclusion pattern "%s"',
-                                row.id,
-                                matched_text,
-                                m_start,
-                                m_end,
-                                excl_pattern_text,
-                            )
-                        break  # One overlap is enough to suppress
-                if suppressed:
-                    break
+                    # Exclusions are found in folded space and mapped back to RAW
+                    # offsets, to compare against the RAW match offsets.
+                    if folded is None:
+                        folded = _fold_diacritics(segment_text)
+                    folded_text, offset_map = folded
+                    spans.extend(
+                        (
+                            offset_map[found.start()],
+                            offset_map[found.end() - 1] + 1,
+                            excl_pattern_text,
+                        )
+                        for found in re.finditer(
+                            re.escape(folded_excl), folded_text, re.IGNORECASE
+                        )
+                    )
 
-            if not suppressed:
+            excluded_by = next(
+                (text for start, end, text in spans if start < m_end and end > m_start),
+                None,
+            )
+            if excluded_by is None:
                 final.append((entity_id, m_start, m_end, matched_text, pattern))
+                continue
+            skip_count += 1
+            if dry_run:
+                logger.info(
+                    '[DRY RUN] Segment %d: "%s" at %d-%d → SKIPPED '
+                    '(exclusion pattern: "%s")',
+                    row.id,
+                    matched_text,
+                    m_start,
+                    m_end,
+                    excluded_by,
+                )
+            else:
+                logger.debug(
+                    'Segment %d: "%s" at %d-%d suppressed by exclusion pattern "%s"',
+                    row.id,
+                    matched_text,
+                    m_start,
+                    m_end,
+                    excluded_by,
+                )
 
         return final, skip_count
 

@@ -740,7 +740,7 @@ export function EntityMentionsPanel({
               aria-live="polite"
               className="text-sm font-medium text-gray-500"
             >
-              Scanning… (this can take a few minutes)
+              Scanning… (usually under a minute)
             </p>
           )}
 

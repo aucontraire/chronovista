@@ -55,7 +55,7 @@ MATCHES_CALLS: dict[str, int] = {
     "repositories/transcript_correction_repository.py": 3,
     "repositories/user_language_preference_repository.py": 3,
     "repositories/entity_mention_repository.py": 5,
-    "services/entity_mention_scan_service.py": 2,
+    "services/entity_mention_scan_service.py": 3,
 }
 
 #: Every surface that takes a language from outside, with the test that drives it with a

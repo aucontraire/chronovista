@@ -54,6 +54,15 @@ def _noop_cross_segment_pass() -> Any:
 
 
 @pytest.fixture(autouse=True)
+def _read_every_segment() -> Any:
+    """These tests feed the batches themselves, so the database picks no segments."""
+    with patch(
+        "chronovista.services.entity_mention_scan_service._MAX_ANCHOR_WORDS", -1
+    ):
+        yield
+
+
+@pytest.fixture(autouse=True)
 def _no_recorded_non_scan_mentions() -> Any:
     """#426: a full rescan looks up mentions that survive its delete; these tests'
     mocked sessions have none."""
@@ -731,6 +740,7 @@ class TestFilterParameters:
             language_code: str | None,
             batch_size: int,
             after_id: int,
+            to_read: object | None,
         ) -> list[Any]:
             captured.append({"video_ids": video_ids, "language_code": language_code})
             return []  # End loop
@@ -767,6 +777,7 @@ class TestFilterParameters:
             language_code: str | None,
             batch_size: int,
             after_id: int,
+            to_read: object | None,
         ) -> list[Any]:
             captured.append({"language_code": language_code})
             return []
@@ -848,6 +859,7 @@ class TestBatchProcessing:
             language_code: Any,
             batch_size: int,
             after_id: int,
+            to_read: object | None,
         ) -> list[Any]:
             nonlocal batch_idx
             result = batches[batch_idx] if batch_idx < len(batches) else []
@@ -3198,6 +3210,7 @@ class TestKeysetPagination:
             language_code: Any,
             batch_size: int,
             after_id: int,
+            to_read: object | None,
         ) -> list[Any]:
             nonlocal batch_idx
             seen_after_ids.append(after_id)

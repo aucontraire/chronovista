@@ -957,13 +957,13 @@ describe("EntityDetailPage", () => {
       );
     });
 
-    it("shows a 'Scanning… (this can take a few minutes)' status message while the job is running", () => {
+    it("shows a 'Scanning… (usually under a minute)' status message while the job is running", () => {
       mockScan({ isScanning: true });
 
       renderPage();
 
       expect(
-        screen.getByText(/scanning.*this can take a few minutes/i)
+        screen.getByText(/scanning.*usually under a minute/i)
       ).toBeInTheDocument();
     });
   });

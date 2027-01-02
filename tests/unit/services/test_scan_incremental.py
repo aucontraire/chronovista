@@ -89,6 +89,15 @@ def _wire(svc: Any) -> None:
     )
 
 
+@pytest.fixture(autouse=True)
+def _read_every_segment() -> Any:
+    """These tests feed the batches themselves, so the database picks no segments."""
+    with patch(
+        "chronovista.services.entity_mention_scan_service._MAX_ANCHOR_WORDS", -1
+    ):
+        yield
+
+
 class TestResumeFrom:
     async def test_resume_from_used_as_first_cursor(self) -> None:
         import uuid

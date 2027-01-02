@@ -185,8 +185,9 @@ chronovista entities scan --full --entity-id <entity-uuid> \
     so a scan that stops partway keeps what it finished and leaves the rest as
     it was. Scan again to complete it.
 
-Expect minutes rather than seconds: transcript segments are not indexed by
-entity, so even a single-entity rescan reads all of them.
+A scan of one entity usually takes seconds: the database first finds the text
+that could hold one of its names, and only that is read. An entity mentioned tens
+of thousands of times can take a minute or more.
 
 You can leave the page while it runs. The scan runs on the server, and the page
 picks it up again when you come back or reload. Its result stays until you

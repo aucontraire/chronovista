@@ -1850,7 +1850,7 @@ export function EntityDetailPage() {
                   aria-live="polite"
                   className="text-sm text-slate-600 bg-slate-50 border border-slate-200 rounded-md px-3 py-1.5"
                 >
-                  Scanning… (this can take a few minutes)
+                  Scanning… (usually under a minute)
                 </p>
               )}
 

@@ -1,6 +1,6 @@
 # System invariants
 
-*Created 2026-11-25 · Last updated 2026-12-31*
+*Created 2026-11-25 · Last updated 2027-01-01*
 
 This page lists what must stay true in chronovista, whatever a feature changes. Each entry says what the rule is, why
 we know it matters, what enforces it, and how to check it on the data.
@@ -82,7 +82,10 @@ ASR forms and longest-match-wins arbitration.
 - **Home:** `EntityMentionScanService.detect_in_text`. Arbitration has its own single ranker.
 - **Status:** Enforced: `test_mention_single_source_fitness.py` and `tests/unit/architecture/test_shadowing_invariant.py`.
   The scan skips entities that share no word with a text (`_PatternMatcher`); `tests/unit/services/test_scan_prefilter.py`
-  checks that skipping them never changes the answer.
+  checks that skipping them never changes the answer. A scan of few entities also reads only the segments the database
+  picks (`_may_contain_sql`, derived from the match fold over all of Unicode);
+  `tests/integration/services/test_scan_narrowing.py` checks that it finds what the matcher matches, and that the scan
+  stores what a full read stores.
 - **Check:** none on data; the guards above.
 - **Receipt:** #426. Corrections used a plain case-insensitive search that disagreed with the scan, so a corrected name
   and a rescan produced different rows.

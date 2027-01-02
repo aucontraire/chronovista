@@ -117,6 +117,7 @@ SITES: frozenset[tuple[str, str]] = frozenset(
         # No caller in src (the batched variant replaced it); kept, and on the rule.
         ("services/cross_segment_discovery.py", "_find_adjacent_pairs"),
         ("services/entity_mention_scan_service.py", "_fetch_segment_batch"),
+        ("services/entity_mention_scan_service.py", "_find_segments_to_read"),
         ("services/phonetic_matcher.py", "match_entity"),
         ("services/transcript_correction_service.py", "apply_correction"),
         ("services/transcript_correction_service.py", "revert_correction"),
@@ -138,7 +139,7 @@ CALLS: dict[tuple[str, str], int] = {
     ("services/batch_correction_service.py", "segment_effective_text"): 12,
     ("services/cross_segment_discovery.py", "effective_text_sql"): 2,
     ("services/cross_segment_discovery.py", "segment_effective_text"): 1,
-    ("services/entity_mention_scan_service.py", "effective_text_sql"): 1,
+    ("services/entity_mention_scan_service.py", "effective_text_sql"): 2,
     ("services/phonetic_matcher.py", "segment_effective_text"): 1,
     # +3 (Feature 125): the history repair reads the segment's text now (the planner's
     # no-op repair records), and its reset reads the text before and after

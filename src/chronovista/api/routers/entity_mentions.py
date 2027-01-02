@@ -241,6 +241,13 @@ _scans_in_progress: set[str] = set()
 # lost scan is simply re-run). If durability is ever needed, back this with a
 # jobs table.
 _scan_jobs: dict[str, ScanJobData] = {}
+
+# Shown to the user. The exception itself can hold SQL and library text, so it is
+# only logged.
+_SCAN_FAILED_MESSAGE = (
+    "The scan stopped because of an error. Anything it already saved is kept. "
+    "Please scan again."
+)
 # Strong references to running background scan tasks so the event loop does not
 # garbage-collect them mid-run.
 _scan_tasks: set[asyncio.Task[None]] = set()
@@ -3705,10 +3712,10 @@ async def _run_scan_job(
         )
         job.result = _scan_result_to_data(result)
         job.status = "succeeded"
-    except Exception as exc:  # noqa: BLE001 - surface any failure via the job
+    except Exception:  # noqa: BLE001 - surface any failure via the job
         logger.exception("Scan job %s failed", job_id)
         job.status = "failed"
-        job.error = str(exc)
+        job.error = _SCAN_FAILED_MESSAGE
     finally:
         job.finished_at = datetime.now(UTC)
         _scans_in_progress.discard(guard_key)

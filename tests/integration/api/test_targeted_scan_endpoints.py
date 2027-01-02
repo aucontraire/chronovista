@@ -636,8 +636,7 @@ class TestEntityScanEndpoint:
 
         assert data["status"] == "failed"
         assert data["result"] is None
-        assert data["error"] is not None
-        assert "scan failed" in data["error"]
+        assert data["error"] == em_router._SCAN_FAILED_MESSAGE
         assert (
             guard_key not in em_router._scans_in_progress
         ), f"Guard key {guard_key!r} still present after scan failure"
@@ -945,8 +944,7 @@ class TestVideoScanEndpoint:
 
         assert data["status"] == "failed"
         assert data["result"] is None
-        assert data["error"] is not None
-        assert "scan exploded" in data["error"]
+        assert data["error"] == em_router._SCAN_FAILED_MESSAGE
         assert (
             guard_key not in em_router._scans_in_progress
         ), f"Guard key {guard_key!r} still present after scan failure"

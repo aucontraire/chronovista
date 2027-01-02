@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.144.12] - 2027-01-01
+
+A scan that fails partway updates the page and explains itself.
+
+### Fixed
+
+- **After a failed scan, the page shows what the scan had already saved.** A scan saves one batch at
+  a time, but the page refreshed its counts only after a scan that succeeded, so it could show the
+  old ones for up to five minutes. The same goes for a scan lost to a server restart.
+- **A failed scan no longer shows raw database text.** The page says that the scan stopped and asks
+  you to scan again. The full error is in the server log.
+
+### Upgrade
+
+No migration, and no rescan needed. Rebuild the app container.
+
 ## [0.144.11] - 2027-01-01
 
 Scanning one entity takes seconds instead of minutes.

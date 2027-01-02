@@ -293,18 +293,26 @@ describe("coming back to a scan", () => {
     expect(next.invalidate).not.toHaveBeenCalled();
   });
 
-  it("shows a failure that happened meanwhile, and refreshes nothing", async () => {
-    const view = openApp(A);
-    await tick();
-    await clickScan();
-    await go("/other");
-    fail("entity", "entity-a", "Sample failure");
-    await tick(2100);
-    await go(A);
+  it.each([
+    ["entity", "on the page", "entity-a", A, ["entity-detail", "entity-a"]],
+    ["entity", "while away", "entity-a", A, ["entity-detail", "entity-a"]],
+    ["video", "on the page", "video-1", VIDEO, ["video-entities", "video-1"]],
+    ["video", "while away", "video-1", VIDEO, ["video-entities", "video-1"]],
+  ] as const)(
+    "shows a failed %s scan (%s) and refreshes once",
+    async (kind, where, id, path, key) => {
+      const view = openApp(path);
+      await tick();
+      await clickScan();
+      if (where === "while away") await go("/other");
+      fail(kind, id, "Sample failure");
+      await tick(2100);
+      if (where === "while away") await go(path);
 
-    expect(screen.getByRole("alert")).toHaveTextContent("Sample failure");
-    expect(view.invalidate).not.toHaveBeenCalled();
-  });
+      expect(screen.getByRole("alert")).toHaveTextContent("Sample failure");
+      expect(view.refreshes([...key])).toBe(1);
+    }
+  );
 
   it("keeps two running scans on their own pages", async () => {
     openApp(A);
@@ -432,7 +440,7 @@ describe("a server that goes away", () => {
 
       expect(screen.getByRole("alert")).toHaveTextContent(SCAN_LOST_MESSAGE);
       expectIdle();
-      expect(view.invalidate).not.toHaveBeenCalled();
+      expect(view.refreshes(["entity-detail", "entity-a"])).toBe(1);
     }
   );
 

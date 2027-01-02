@@ -1,6 +1,6 @@
 /**
  * The "latest scan of this target" query, shared by the pages and the
- * app-level watcher, and the cache refresh a successful scan calls for.
+ * app-level watcher, and the cache refresh a finished scan calls for.
  */
 import type { QueryClient, QueryFunctionContext } from "@tanstack/react-query";
 
@@ -59,9 +59,12 @@ export function latestScanQuery(kind: ScanJobKind, targetId: string) {
 
 const invalidated = new WeakMap<QueryClient, Set<string>>();
 
-/** Refreshes what a successful scan changed. Acts once per job and client. */
+/**
+ * Refreshes what a finished scan may have changed; a failed or lost one keeps
+ * what it had already saved. Acts once per job and client.
+ */
 export function invalidateAfterScan(client: QueryClient, job: ScanJob): void {
-  if (job.status !== "succeeded") return;
+  if (job.status === "running") return;
   const done = invalidated.get(client) ?? new Set<string>();
   invalidated.set(client, done);
   if (done.has(job.job_id)) return;

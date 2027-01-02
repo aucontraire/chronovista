@@ -198,6 +198,10 @@ scan, so press the button again after a restart.
 reach is saved, and mentions in the rest are as they were before, so scan again.
 If it keeps happening, the server log says which batch failed and why.
 
+If the page says that the scan **stopped because of an error**, it did not reach
+the end. What it had saved is kept and the page shows the new counts, so scan
+again. The server log has the full error.
+
 ## Step 4 — confirm
 
 Re-read the contexts from Step 1. The false positives should be gone and the

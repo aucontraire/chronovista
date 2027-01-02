@@ -185,7 +185,7 @@ describe.each(CASES)(
       expect(keys()).toEqual(invalidated);
     });
 
-    it("reports a failed job's own reason and refreshes nothing", async () => {
+    it("reports a failed job's own reason and still refreshes", async () => {
       const { result, keys } = await run({
         status: "failed",
         error: "Sample failure",
@@ -194,7 +194,7 @@ describe.each(CASES)(
         kind: "error",
         error: { message: "Sample failure" },
       });
-      expect(keys()).toEqual([]);
+      expect(keys()).toEqual(invalidated);
     });
 
     it.each([404, 409, 500])(

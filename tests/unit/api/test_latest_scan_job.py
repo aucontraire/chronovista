@@ -6,9 +6,11 @@ import uuid
 from collections.abc import AsyncGenerator
 from datetime import UTC, datetime
 from typing import Literal
+from unittest.mock import AsyncMock
 
 import pytest
 from httpx import ASGITransport, AsyncClient
+from sqlalchemy.exc import OperationalError
 
 import chronovista.api.routers.entity_mentions as em_router
 from chronovista.api.deps import require_auth
@@ -98,6 +100,24 @@ async def test_video_lookup_ignores_an_entity_job_with_the_same_target(
     data = (await client.get("/api/v1/videos/video-1/scan-entities")).json()["data"]
     assert (data["job_id"], data["status"]) == (video_job, "failed")
     assert data["error"] == "it broke"
+
+
+async def test_a_failed_scan_logs_the_error_and_reports_none_of_it(
+    jobs: dict[str, ScanJobData],
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    error = OperationalError(
+        "SELECT secret_column", {"name": "Sample Name"}, Exception("lost connection")
+    )
+    monkeypatch.setattr(em_router, "_dispatch_scan", AsyncMock(side_effect=error))
+    job_id = _add(jobs, "entity", ENTITY_A)
+
+    await em_router._run_scan_job(job_id, "guard", sources=["transcript"])
+
+    assert jobs[job_id].status == "failed"
+    assert jobs[job_id].error == em_router._SCAN_FAILED_MESSAGE
+    assert "lost connection" in caplog.text
 
 
 async def test_entity_id_is_matched_however_it_is_written(
